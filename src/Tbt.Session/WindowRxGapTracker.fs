@@ -29,13 +29,27 @@ type WindowRxGapTracker() =
             true
 
     /// Advance only after the decoder has established a contiguous frontier.
+    ///
+    /// This tracker only mirrors the decoder's frontier; the decoder is authoritative. A
+    /// block-aligned custody front can step BACK when a block loses a slot, and refusing
+    /// that step left the mirror above the real hole: TryRange then only reported holes
+    /// past the mirror, the hole that blocked delivery was never requested, and the
+    /// frontier stopped for good. A live 5 %-loss run showed rx_ack == rx_base for many
+    /// consecutive seconds while the erasure window read 0/0:0:0 and the decoder held no
+    /// pending rows, so nothing in the system could ask for the missing step.
+    ///
+    /// A retreat keeps `since` so a hole that has already waited out the debounce is
+    /// reported at once; `next > seenEnd` stays refused because a decoder cannot deliver
+    /// a step that was never observed.
     member _.Advance(next: uint64, nowNs: int64) =
-        if nowNs < lastNow || next < frontier || next > seenEnd then false
+        if nowNs < lastNow || next > seenEnd then false
         else
             lastNow <- nowNs
             if next > frontier then
                 frontier <- next
                 since <- nowNs
+            elif next < frontier then
+                frontier <- next
             timing <- frontier < seenEnd
             true
 
@@ -46,7 +60,12 @@ type WindowRxGapTracker() =
         else
             lastNow <- nowNs
             if not timing || frontier >= seenEnd then false
-            elif seenEnd - frontier < 66UL && nowNs - since < 20_000_000L then false
+            // Any hole is worth a range: the caller rate-limits NACKs (10 ms poll) and
+            // the repair ledger de-duplicates per (step, slot), so suppressing a small
+            // gap only delayed the repair until data ran out. A 4-step cap held repair
+            // throughput to ~200 steps/s (4 steps / 20 ms), i.e. ~37 Mbit/s on a single
+            // flow regardless of RTT, which is exactly the plateau seen on lossy links.
+            elif seenEnd - frontier < 66UL && nowNs - since < 5_000_000L then false
             else
-                span <- int (min 4UL (seenEnd - frontier))
+                span <- int (min (uint64 Tbt.Wire.WinAck.NackSpanWindow) (seenEnd - frontier))
                 true

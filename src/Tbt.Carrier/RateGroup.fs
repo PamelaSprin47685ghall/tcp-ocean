@@ -524,16 +524,22 @@ type PathBudget() =
         struct (pass1, pass2)
 
 /// Optional per-5-tuple pacer for the client uplink (e.g. a tested 4 Mbit profile).
-/// Off when rateMbit <= 0 so the 20 ms / 200 Mbit matrix is not capped per path.
-/// Paces at 1.25× the configured rate; burst depth is about 1.25 BDP, or 4 frames
-/// before a min-RTT sample exists.
+/// --tuple-mbit is a known, fixed five-tuple bucket ceiling, not an unknown capacity to
+/// probe: refill at 1.0x the configured rate so a fixed-rate tuple is not driven into its
+/// own tail drop (1.25x on a 4 Mbit/s policer produced ~22% self-inflicted loss). Off when
+/// rateMbit <= 0 so the 20 ms / 200 Mbit matrix is not capped per path. Initial 4-frame
+/// burst and the 1.25 BDP depth ceiling are unchanged.
 [<Sealed>]
 type PathPacer(rateMbit: float) =
     let bytesPerNs = rateMbit / 8000.0
-    let pace = 1.25 * bytesPerNs
+    let pace = bytesPerNs
     let mutable tokens = 0.0
     let mutable tokensNs = 0L
     let mutable minRttNs = Int64.MaxValue
+
+    /// IPv4 (20 B) + TCP (20 B) header bytes added to the payload frame length to get
+    /// wire bytes, matching Packet.fs and the TunPath pacer's on-wire accounting.
+    static member WireOverheadBytes = 40
 
     member _.RateMbit = rateMbit
 

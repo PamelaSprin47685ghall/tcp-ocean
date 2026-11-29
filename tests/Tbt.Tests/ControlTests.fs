@@ -404,6 +404,7 @@ let ``path close: AddPath after PATH_CLOSED calls NotePathJoined and the id can 
             member _.Backlog with set (_: int) = ()
             member _.Watch(_, _) = ()
             member _.Receive(_) = ()
+            member _.CanBeginFrame = true
             member _.TryBeginFrame(_) = false
             member _.CommitFrame() = ()
             member _.Close() = ()
@@ -436,6 +437,7 @@ let private stubPath (id: uint16) =
         member _.Backlog with set (_: int) = ()
         member _.Watch(_, _) = ()
         member _.Receive(_) = ()
+        member _.CanBeginFrame = true
         member _.TryBeginFrame(_) = false
         member _.CommitFrame() = ()
         member _.Close() = ()
@@ -702,6 +704,7 @@ type private HealthStubPath(id: uint16, initialUnsent: int, initialHealth: PathH
         member _.Watch(_, _) = ()
         member _.Receive(_) = ()
         member p.UnsentBytes = p.Unsent
+        member _.CanBeginFrame = true
         member p.TryBeginFrame(frame: byref<Span<byte>>) =
             frame <- Span(buf, 0, frameLength)
             true
@@ -843,9 +846,11 @@ let ``elastic active working set holds at 32 when healthy and expands when pass 
     Assert.Equal(initial, carrier.ActivePathTarget)
     let tailFramesBefore = [| for i in initial .. 47 -> stubs.[i].Frames |] |> Array.sum
     Assert.Equal(0, tailFramesBefore)
-    // A 2 MiB/s sample opens pass 1 to 16 KiB. Saturation is notSent above that ceiling,
-    // not the old 4 KiB constant.
-    for i in 0 .. initial - 1 do stubs.[i].Unsent <- 20_000
+    // Saturation is notSent above the pass-1 ceiling, and that ceiling is no longer the bare
+    // 12 ms sample: pass 1 is also floored at the kernel cwnd (32 KiB here, from CwndBytes
+    // 131 072), because a starved path measured slow and the slow rate kept it starved. Park
+    // 40 KiB on every active path so it exceeds that floor and the cloud still expands.
+    for i in 0 .. initial - 1 do stubs.[i].Unsent <- 40_000
     let sent2 = carrier.WriteBatch 32
     Assert.True(sent2 > 0)
     Assert.True(carrier.ActivePathTarget > initial,

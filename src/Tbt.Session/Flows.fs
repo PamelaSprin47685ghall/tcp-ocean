@@ -261,6 +261,13 @@ type Flow(index: int) =
     /// The peer's FIN is taken but the reserve still holds bytes: finish when it drains.
     member val RxFinPending = false with get, set
     member val Pending = PriorityQueue<PendingSource, FlowKey>()
+    /// Stream offset of the oldest queued source, or `UInt64.MaxValue` when the queue is empty.
+    /// Read only from the periodic `Describe` snapshot: with `Reserve.Count = 0`, a head above
+    /// `RxDelivered` means this stream waits on an earlier byte rather than on a slow reader.
+    member this.PendingHeadOffset =
+        let mutable src = Unchecked.defaultof<PendingSource>
+        let mutable key = Unchecked.defaultof<FlowKey>
+        if this.Pending.TryPeek(&src, &key) then src.Offset else System.UInt64.MaxValue
     /// Peer's absolute byte limit for this end's tx (C0 until the first report).
     member val TxLimit = 0UL with get, set
     member val TxCreditEpoch = 0u with get, set
@@ -294,6 +301,20 @@ type Flow(index: int) =
     /// Shared-pool bytes this flow holds beyond its C0 (spec 6.10b.4 budget).
     member val Charged = 0L with get, set
     member val Reserve: ByteQueue = ByteQueue(0) with get, set
+    /// Local monotonic ns of the last byte progress, or of the last time this flow carried
+    /// pending or reserved bytes. 0 = not sampled yet.
+    ///
+    /// A flow whose two ends never finish leaks its slot AND its share of the shared credit
+    /// pool: tryClose requires both RxDone and TxDone, and neither arrives when the local
+    /// socket is gone but the peer never sends FIN. Live: 55 slots stayed Active with zero
+    /// established sockets on the listen port, each still holding its C0 of the pool, so a live
+    /// flow could never be promised more than C0, the carrier receive buffer filled to 80-95 %,
+    /// the peer's advertised window fell to 14-45 KiB and its cwnd collapsed to 1-2 MSS.
+    /// Reaping is keyed on this timestamp and refreshed by byte progress, so a genuinely slow
+    /// flow is never cut.
+    member val IdleSinceNs = 0L with get, set
+    /// Byte progress seen at the last Reap sample; used only to detect movement.
+    member val LastProgress = 0UL with get, set
 
     member f.Active = f.Gen <> 0u
 
@@ -325,6 +346,8 @@ type Flow(index: int) =
         f.TxDeliveredRegressions <- 0L
         f.RxLimit <- uint64 credit.Initial
         f.ReportsDue <- 0
+        f.IdleSinceNs <- 0L
+        f.LastProgress <- 0UL
         if f.Reserve.Cap <> credit.FlowWindowMax then
             // Clear before replacing: the old ring must give its chunks back to the pool.
             f.Reserve.Clear()
@@ -353,6 +376,8 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
     /// Flows with an open rx side: they share the credit pool.
     let mutable rxActive = 0
     let mutable reportsDue = 0
+    /// Slots reclaimed by Reap because neither end ever finished.
+    let mutable reaped = 0L
     // Pool (spec 6.10b.4, DECISIONS D8): C0 of every slot is reserved up front; the shared
     // rest is charged per flow as RxLimit - consumed - C0, and released only by consumption
     // or close (a promise is never taken back).
@@ -421,12 +446,27 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
             // bytes already promised and in flight keep their right to arrive. The floor is
             // C0 because Start already promised it; retracting it would break custody.
             let cap = max c0 (int64 (windowCap ()))
+            // The divisor is at least twice the number of open flows, so all promises together
+            // hold at most half the pool. Splitting by rxActive alone spends the pool exactly,
+            // and a promise is irrevocable, so the first flows keep theirs forever and a
+            // newcomer finds free = 0 and stays at C0 (a live download got 32 KiB, then stalled).
+            let divisor = max 2L (2L * int64 (max 1 rxActive))
+            let taken = consumed f
+            let held = int64 f.Reserve.Count
+            let fair = c0 + sharedPool / divisor
+            // A flow that is alone keeps the full promise (FlowWindowMax, the single-flow rate).
+            // Once others are open, a newcomer starts at an eighth of its fair share and doubles
+            // with the bytes it actually holds (taken or held in reserve), up to the share. An
+            // idle flow thus cannot pin a big promise while the pool has to feed a real one.
+            let seed = if rxActive <= 1 then fair else c0 + sharedPool / (4L * divisor)
+            let grown = 2L * (int64 taken + held) + c0
             let window =
                 int (max (int64 credit.Initial)
                          (min (min (int64 credit.FlowWindowMax) cap)
-                              (c0 + sharedPool / int64 (max 1 rxActive))))
-            let taken = consumed f
-            let free = sharedPool - poolUsed
+                              (min fair (max seed grown))))
+            // poolUsed never exceeds sharedPool now, but a negative free would wrap when cast
+            // to uint64 and turn the limit into a huge promise.
+            let free = max 0L (sharedPool - poolUsed)
             let limit = min (taken + uint64 window) (taken + uint64 (c0 + f.Charged + free))
             // Report when an eighth of the window (capped at 256 KiB) is free again, floored
             // at C0/2. A 24 MiB window would be 3 MiB on the uncapped rule, too silent for
@@ -617,6 +657,62 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
             else FlowLifecycle.Open
         { State = state; FlowSlot = slot; FlowGeneration = f.Gen; DeliveredOffset = f.RxDelivered
           CreditBytes = uint32 (min (f.RxLimit - min f.RxLimit f.RxDelivered) (uint64 UInt32.MaxValue)) }
+
+    /// Drain every flow that still holds reserved bytes.
+    ///
+    /// `Pump` is the only caller of `drainReserve`, and `Pump` is reached from three places:
+    /// a newly delivered source, an ack that closes a flow, and `OnWritable`. The last one
+    /// only runs for slots in the bridge's writable set, which never contains a slot merely
+    /// because its reserve is non-empty. So once a reserve filled while the reader was slow,
+    /// nothing could drain it: the peer is out of credit so no source arrives, no ack closes
+    /// the flow, and the slot is not writable. Data froze while control frames kept flowing.
+    /// The owner thread calls this once per service round; the slot space is small (255).
+    member this.PumpReserved() =
+        for i in 0 .. flows.Length - 1 do
+            let f = flows.[i]
+            if f.Active && f.Reserve.Count > 0 then drainReserve f |> ignore
+
+    /// True when at least one flow holds reserved bytes.
+    member _.HasReserve = flows |> Array.exists (fun f -> f.Active && f.Reserve.Count > 0)
+
+    /// Reclaim half-open flows that stopped making progress.
+    ///
+    /// tryClose requires BOTH directions done. When the local socket disappears while the peer
+    /// never sends FIN (proxy-side DNS probes and short connections do exactly this), nothing ever
+    /// finishes: the slot stays Active for the life of the process and keeps its C0 of the
+    /// shared pool charged. Live: flows=55 with zero established sockets on the listen port;
+    /// the pool starved, a live flow could not be promised above its C0, the carrier receive
+    /// buffer filled, the peer's window fell to 14-45 KiB and its cwnd to 1-2 MSS (retrans
+    /// 0/699 and 2/1006), and the downlink ran at 26-79 kbit/s.
+    ///
+    /// Only a flow with no pending source and no reserved byte is a candidate, so no user data
+    /// is discarded here, and any byte progress refreshes the timestamp, so a slow but live flow
+    /// is never cut. One idle interval is far above the 4.7 s worst carrier RTT seen live.
+    member this.Reap(nowNs: int64, idleNs: int64) =
+        for i in 0 .. flows.Length - 1 do
+            let f = flows.[i]
+            if f.Active && not (f.RxDone && f.TxDone) then
+                let progress = f.TxOffset + f.RxDelivered
+                if progress <> f.LastProgress || f.Pending.Count > 0 || f.Reserve.Count > 0 then
+                    f.LastProgress <- progress
+                    f.IdleSinceNs <- nowNs
+                elif f.IdleSinceNs = 0L then
+                    f.IdleSinceNs <- nowNs
+                elif nowNs - f.IdleSinceNs >= idleNs then
+                    // Both flags first, then tryClose: the guard above already proved the flow
+                    // carries no undelivered source and no reserved byte.
+                    f.RxDone <- true
+                    f.TxDone <- true
+                    f.RxFinPending <- false
+                    if tryClose f then reaped <- reaped + 1L
+
+    /// Slots reclaimed as idle half-open flows. A number that keeps growing on an idle session
+    /// means the peer is dropping connections without a FIN.
+    member _.Reaped = reaped
+
+    /// Shared-pool size, paired with the existing PoolUsed above. When the two meet, a live
+    /// flow can only be promised its C0, which is the starvation signature described on Reap.
+    member _.SharedPool = sharedPool
 
     /// True when slot is an open rx flow that a snapshot lists.
     member _.Reportable(slot: int) = flows.[slot].Active && flows.[slot].RxOpened

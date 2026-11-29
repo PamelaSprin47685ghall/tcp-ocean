@@ -463,6 +463,13 @@ type TunPath(output: ITunOutput, counters: TunCounters, localIp: uint32, localPo
             not grace || below
 
     /// Read the first gap without changing its timer or the receive frontier.
+    ///
+    /// The grace stays a constant. Scaling it to the measured srtt was tried and reverted:
+    /// in the 5 %-loss matrix it held holes longer without preventing the swallow that ends
+    /// them, and swallowed bytes rose from 3.01 MB to 4.25 MB instead of falling. The holes
+    /// it kept open also outlived the session close handshake, which made the matrix fail
+    /// with "the server did not log a close by the peer". Until the held range itself can be
+    /// delivered after a late arrival, a longer grace only delays the loss.
     let firstGapAction (now: int64) =
         if state <> TunState.Established || ivCount = 0 || not (leaseValid ()) then struct (false, false)
         else
@@ -1305,6 +1312,14 @@ type TunPath(output: ITunOutput, counters: TunCounters, localIp: uint32, localPo
         member _.Watch(_, _) = ()
         member _.Receive(_) = ()
         member _.UnsentBytes = 0
+
+        /// Sound but not complete: only the refusals that need no side effect. Anything that
+        /// drains repairs, catches the clock up, refills tokens or takes the group's permit
+        /// stays inside TryBeginFrame, so this can never promise a frame the send path would
+        /// then refuse.
+        member _.CanBeginFrame =
+            state = TunState.Established && attached && frameLength <= peerMss
+            && int (sndNxt + uint64 frameLength - sndUna) <= peerWnd
 
         member _.TryBeginFrame(frame) =
             // A send stamps the ring with now, so the stall shift must happen first: a frame

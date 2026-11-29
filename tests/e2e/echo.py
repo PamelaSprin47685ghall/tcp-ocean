@@ -17,17 +17,85 @@ Exit status 0 only when every check matched, and for ping/pingbulk when every pl
 probe succeeded on time under proven load (zero in-load samples is a failure)."""
 import os, socket, struct, sys, threading, time
 
-def serve(port, stop=None):
+class _ProbeReceipt:
+    """Append-only receipt for the opt-in probe observation (`PROBE_RECEIPT_TRACE`).
+
+    The header carries `boot` and `timens`: a monotonic time from the other end's file may only
+    be subtracted from this one when both match. Rows carry the frame's digest, never its bytes -
+    60 of the 64 are random per probe, and a testbed log must not become a copy of what it
+    measures. No connection id is written, because the two ends cannot agree on one without
+    putting it on the wire; the digest is what pairs a client write with the peer's read.
+    """
+
+    def __init__(self, path, role):
+        self.path = path
+        self.role = role
+        self._head = False
+        # An observer, not a participant: a filesystem failure disables this end's receipts
+        # and says so once. It must never become a probe verdict - a full, correct echo with
+        # an unwritable receipt file is still a full, correct echo.
+        self.enabled = True
+        self._warned = False
+
+    def _disable(self, err):
+        self.enabled = False
+        if self._warned:
+            return
+        self._warned = True
+        # Nothing else in this process shares the diagnostic; keep it to one line, name the
+        # end that lost its observation, and never let reporting itself raise.
+        try:
+            print(f"probe receipt unavailable: {self.role} {self.path}: {err}",
+                  file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def add(self, text):
+        if not self.enabled:
+            return
+        # Everything below is observer I/O, so any failure here is an observation failure.
+        # The caller's send/recv path is outside this method and keeps its own exceptions.
+        try:
+            with open(self.path, "a") as f:
+                # One header per FILE, not per instance: a second `ping` in the same process
+                # opens the same path again, and a header in the middle would make the tail of
+                # the file look like a new run to a reader that skips the first line.
+                if not self._head:
+                    self._head = True
+                    if f.tell() == 0:
+                        f.write(f"# role={self.role} boot={_boot_id()} timens={_time_ns_id()}\n")
+                f.write(text + "\n")
+        except Exception as err:  # includes a close-time flush failure
+            self._disable(err)
+
+
+def _probe_digest(frame):
+    """Short digest of one 64-byte probe frame."""
+    import hashlib
+
+    return hashlib.sha256(bytes(frame)).hexdigest()[:16]
+
+
+def serve(port, stop=None, bound=None, ready=None):
     """Accept until `stop` is set. `stop` is how a test host closes a server it started:
     without it the accept loop outlives the test, and every test that starts one leaks a
-    socket and a thread for the life of the process."""
+    socket and a thread for the life of the process.
+
+    `port=0` asks the kernel for a free port; `bound` receives it and `ready` is set once the
+    listener is up. A test that starts this in a thread uses both instead of probing for a free
+    port and closing it again, which races another process for the same port."""
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", port))
     s.listen(256)
+    if bound is not None:
+        bound.append(s.getsockname()[1])
+    if ready is not None:
+        ready.set()
     block = os.urandom(65536)
     def one(c):
         with c:
+            ph = None
             mode = c.recv(1)
             if mode == b"E":
                 while True:
@@ -35,6 +103,40 @@ def serve(port, stop=None):
                     if not d:
                         break
                     c.sendall(d)
+            elif mode == b"P":
+                # Opt-in probe receipts. Echoes exactly as `E` does - one write per received
+                # chunk, never waiting for a whole frame - and records each complete frame's
+                # digest before its answer and again once a write covering it has returned. A
+                # read is therefore recorded even when the answer never leaves.
+                prefix = os.environ.get("PROBE_RECEIPT_TRACE")
+                rec = _ProbeReceipt(prefix + ".server", "server") if prefix else None
+                acc = bytearray()
+                frames = 0
+                while True:
+                    d = c.recv(65536)
+                    if not d:
+                        break
+                    # `sendall` below is synchronous, so this chunk is written once it
+                    # returns. Frames completed here are the only ones whose write row can
+                    # be claimed now; a frame whose tail has not arrived stays pending until
+                    # the chunk that completes it. So no digest history and no running byte
+                    # offset are needed: the tail plus this chunk's frames say it all.
+                    ready = []
+                    if rec is not None and rec.enabled:
+                        acc += d
+                        while len(acc) >= 64:
+                            digest = _probe_digest(acc[:64])
+                            del acc[:64]
+                            rec.add(f"{frames} stage=read_ok bytes=64 "
+                                    f"ns={time.perf_counter_ns()} digest={digest}")
+                            ready.append(digest)
+                            frames += 1
+                    c.sendall(d)
+                    if ready and rec is not None and rec.enabled:
+                        first = frames - len(ready)
+                        for k, digest in enumerate(ready):
+                            rec.add(f"{first + k} stage=write_ok "
+                                    f"ns={time.perf_counter_ns()} digest={digest}")
             elif mode == b"S":
                 n = 0
                 while True:
@@ -49,15 +151,28 @@ def serve(port, stop=None):
                 try:
                     run_generator(c.sendall, seconds, block, phases=ph)
                 except OSError:
-                    pass
-                _append_phase(ph)
+                    # The exception policy is unchanged: a failed generator is swallowed
+                    # here. What is new is that the record says so instead of being written
+                    # before the failure could be known.
+                    if ph is not None:
+                        ph.add("generator", "OSError")
+                else:
+                    if ph is not None:
+                        ph.add("generator", "returned")
+            # One half-close for every mode, recorded after the attempt. The generator's
+            # return and this call are separate end events: a record taken before the attempt
+            # cannot say which one ended the stream, and "no record" is not "still sending".
+            half_close = "ok"
             try:
                 c.shutdown(socket.SHUT_WR)
             except OSError:
                 # The peer may already have closed its half (a probe that timed out and
                 # went away). Nothing is left to signal, and a traceback here would be
                 # printed by the thread runtime into the caller's output.
-                pass
+                half_close = "OSError"
+            if ph is not None:
+                ph.add("shutdown", half_close)
+                _append_phase(ph)
     s.settimeout(0.1)
     try:
         while stop is None or not stop.is_set():
@@ -69,9 +184,18 @@ def serve(port, stop=None):
     finally:
         s.close()
 
-def recv_exact(c, n):
+def recv_exact(c, n, deadline=None):
     b = bytearray()
     while len(b) < n:
+        if deadline is not None:
+            # One budget for the whole frame. settimeout bounds each blocking call on its
+            # own, so four partial reads of 0.7 s finished a 64-byte answer at 2.8 s against
+            # a 2 s probe. Each read now gets only what is left; when nothing is left the
+            # read fails instead of starting another full-length wait.
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise socket.timeout("frame deadline exhausted")
+            c.settimeout(remaining)
         d = c.recv(n - len(b))
         if not d:
             raise EOFError("short read")
@@ -216,6 +340,25 @@ def _unset(v):
     return -1 if v is None else v
 
 
+def _probe_num(v):
+    """Probe-log cell for a value that only a probe that ran can have.
+
+    `-` is that file's own absence marker, already used for a missing `kind`; a fabricated
+    `0.000` reads as a measured round trip of zero, which is a different claim.
+    """
+    return "-" if v is None else f"{v:.3f}"
+
+
+def _probe_flag(v):
+    """Probe-log cell for a load flag. Unknown is `-`, not `0` and not `1`."""
+    return "-" if v is None else str(int(v))
+
+
+def _trace_flag(v):
+    """Ping-trace load flag. That file marks absence `-1`, as it already does for bytes."""
+    return -1 if v is None else int(v)
+
+
 def _boot_id():
     """This boot's identity. Necessary but NOT sufficient for clock comparability.
 
@@ -321,6 +464,117 @@ class BulkPhases:
         for k in sorted(self.fields):
             parts.append(f"{k}={self.fields[k]}")
         return " ".join(parts)
+
+
+class RxProgress:
+    """Opt-in per-sample record of bytes the APPLICATION has received on a downlink.
+
+    A total cannot say whether the receiver ever stopped, and a periodic timer that emitted a
+    row for every elapsed period would answer "no progress" for periods it never observed.
+    So a row exists only for a real observation: `sample` is called from the existing receive
+    loop and from its 200 ms timeout branch, and `final` closes the run with the same total
+    the caller prints. A gap between `mono_ns` values therefore means *unobserved*, not
+    *zero progress*.
+
+    `mono_ns` is comparable only inside one clock domain (`same_clock_domain`); `unix_ns` is
+    there to line a row up with the tunnel's own `--stats-s 1` lines. Rows are written with
+    the same atomic append and `nbytes` self-check as `_append_phase`, so a torn row is
+    rejectable rather than readable as a fact.
+    """
+
+    def __init__(self, period_ns, start_ns=0, path=None, role="client-rx",
+                 boot=None, tens=None, wall_ns=None):
+        self.period_ns = max(1, int(period_ns))
+        self.path = path if path is not None else os.environ.get("BULK_RX_PROGRESS")
+        self.role = role
+        self.boot = boot if boot is not None else _boot_id()
+        self.timens = tens if tens is not None else _time_ns_id()
+        self._wall_ns = wall_ns if wall_ns is not None else time.time_ns
+        self._last_ns = int(start_ns)
+        self._last_bytes = 0
+        self._seq = 0
+        self._done = False
+
+    @classmethod
+    def from_env(cls):
+        """A recorder when `BULK_RX_PROGRESS` names a file, otherwise None.
+
+        None is the normal case: with the switch off the data path is unchanged, down to the
+        transition being taken no sooner than it always was.
+        """
+        path = os.environ.get("BULK_RX_PROGRESS")
+        if not path:
+            return None
+        period_ns = 1_000_000_000
+        raw = os.environ.get("BULK_RX_PROGRESS_S")
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                value = 1.0
+            # inf/nan are not periods, and neither is a finite value whose nanosecond
+            # conversion overflows: either would raise out of the receive path and make
+            # the run look like "no observations" instead of a bad request.
+            if 0 < value < float("inf"):
+                try:
+                    period_ns = int(value * 1e9)
+                except (OverflowError, ValueError):
+                    pass
+        # Start the clock where the recorder starts, so a row's period means "since the
+        # previous observation", not "since an arbitrary zero".
+        return cls(period_ns, start_ns=time.monotonic_ns(), path=path)
+
+    def sample(self, total, now_ns):
+        """Record one observation, or nothing if the period has not elapsed.
+
+        Missed periods are never back-filled: one callback produces at most one row.
+        """
+        if self._done or now_ns - self._last_ns < self.period_ns:
+            return []
+        return [self._row(total, now_ns)]
+
+    def final(self, total, now_ns):
+        """Close the run with the total that will be reported. Idempotent."""
+        if self._done:
+            return []
+        return [self._row(total, now_ns, closing=True)]
+
+    def _row(self, total, now_ns, closing=False):
+        delta = total - self._last_bytes
+        self._last_ns = now_ns
+        self._last_bytes = total
+        self._seq += 1
+        if closing:
+            self._done = True
+        body = (f"role={self.role} boot={self.boot} timens={self.timens} "
+                f"seq={self._seq} period_ns={self.period_ns} "
+                f"mono_ns={now_ns} unix_ns={self._wall_ns()} "
+                f"bytes={total} delta={delta}")
+        line = f"{body} nbytes={len(body)}\n"
+        self._append(line)
+        return line.rstrip("\n")
+
+    def _append(self, line):
+        path = self.path
+        if not path:
+            return
+        data = line.encode()
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                # One append syscall, never a retry: a second write would land after any
+                # record another writer appended meanwhile and split this line around it.
+                n = os.write(fd, data)
+                if n != len(data):
+                    sys.stderr.write(
+                        f"echo.py: BULK_RX_PROGRESS={path} row torn ({n} of {len(data)} "
+                        f"bytes, not retried; readers must reject it via nbytes)\n")
+                    sys.stderr.flush()
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            sys.stderr.write(f"echo.py: BULK_RX_PROGRESS={path} write failed: {exc}\n")
+            sys.stderr.flush()
 
 
 def _bulk_phases(role):
@@ -469,8 +723,8 @@ def _write_ping_trace(path, records, watch, joined=True):
                     f"stop_ns={_unset(snap[3])} bytes={snap[1]} "
                     f"error={snap[5] or '-'} {joined_key}\n")
         for r in records:
-            f.write(f"{r['i']} {_unset(r['send_ns'])} {r['rtt_ms']:.3f} {r['status']} "
-                    f"send={int(r['bulk_at_send'])} recv={int(r['bulk_at_recv'])} "
+            f.write(f"{r['i']} {_unset(r['send_ns'])} {_probe_num(r['rtt_ms'])} {r['status']} "
+                    f"send={_trace_flag(r['bulk_at_send'])} recv={_trace_flag(r['bulk_at_recv'])} "
                     f"send_bytes={_unset(r.get('bytes_at_send'))} "
                     f"recv_bytes={_unset(r.get('bytes_at_recv'))}\n")
 
@@ -489,9 +743,21 @@ def ping(host, port, count, label="ping", watch=None, probe_timeout=2.0, records
     # (kind `desync`) so the denominator stays `count` and no further probe is judged on a
     # stream whose boundaries can no longer be trusted.
     torn = None
+    # Opt-in, testbed-only receipts. The probe stream greets with `P` only when a private
+    # prefix was handed to this end and the label is the loaded one; every other run, and
+    # every other echo user, keeps the `E` stream byte for byte.
+    receipt_prefix = (os.environ.get("PROBE_RECEIPT_TRACE")
+                      if label == "ping-under-bulk" else None)
+    receipt = (_ProbeReceipt(receipt_prefix + ".client", "client")
+               if receipt_prefix else None)
+    source_port = None
     with socket.create_connection((host, port), timeout=30) as c:
+        # The ephemeral source port exists only after connect returns. This is one
+        # connection-level value for the opt-in loopback join: no address and no payload.
+        if receipt is not None and hasattr(c, "getsockname"):
+            source_port = c.getsockname()[1]
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        c.sendall(b"E")
+        c.sendall(b"P" if receipt is not None else b"E")
         for i in range(count):
             msg = struct.pack("<I", i) + os.urandom(60)
             t0 = time.perf_counter()
@@ -500,18 +766,52 @@ def ping(host, port, count, label="ping", watch=None, probe_timeout=2.0, records
             bytes_at_send = snap_send[1] if snap_send is not None else None
             status = "ok"
             kind = ""
+            # Which call is in flight, so a timeout can say which half of the exchange ended
+            # it. Set before the write and advanced only after `sendall` returns.
+            stage = "send"
+            # Reset for every probe. A probe that fails before it is sent must report no send
+            # time at all; carrying the previous probe's value would point a reader at the
+            # wrong moment of the load, which is worse than reporting nothing.
+            send_ns = None
+            # One deadline for the whole exchange, from t0: the write and every partial
+            # read spend the same budget. A call that would start with no time left fails
+            # in its own stage instead of beginning another full-length wait.
+            deadline = t0 + probe_timeout
             try:
-                c.settimeout(probe_timeout)
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise socket.timeout("probe budget exhausted")
+                c.settimeout(remaining)
+                c.sendall(msg)
+                if receipt is not None:
+                    # Written as soon as the write returns, before the answer is awaited: a
+                    # probe whose answer never comes still leaves the fact that it was sent.
+                    # deadline_ns is the deadline this probe actually applied, taken from
+                    # the value already computed above - never the write-return time plus a
+                    # guessed budget. Comparing it with the peer's receipt compares the real
+                    # instant, not a bound.
+                    sport_field = f" sport={source_port}" if source_port is not None else ""
+                    receipt.add(f"{i} stage=write_ok deadline_ns={int(deadline * 1e9)} "
+                                f"{sport_field} ns={time.perf_counter_ns()} "
+                                f"digest={_probe_digest(msg)}")
+                # Taken only after the whole frame is handed to the socket. A write that failed
+                # part-way never left a frame boundary, so it reports no send time at all
+                # rather than the instant a doomed write began.
                 if os.environ.get("PING_TRACE") and label == "ping-under-bulk":
                     send_ns = time.perf_counter_ns()
-                else:
-                    send_ns = None
-                c.sendall(msg)
-                got = recv_exact(c, 64)
+                stage = "recv"
+                got = recv_exact(c, 64, deadline)
                 t1 = time.perf_counter()
                 if got != msg:
                     status = "mismatch"
                     kind = "mismatch"
+                elif t1 > deadline:
+                    # Complete and correct, but past the budget. Nothing was torn - the
+                    # peer's frame boundary is intact - so the stream stays usable and the
+                    # next probe runs normally. It missed the interactive deadline, so it
+                    # is not ok either.
+                    status = "late"
+                    kind = "late"
             except (socket.timeout, TimeoutError, EOFError, OSError) as e:
                 t1 = time.perf_counter()
                 status = "timeout" if isinstance(e, (socket.timeout, TimeoutError)) else "fail"
@@ -520,10 +820,20 @@ def ping(host, port, count, label="ping", watch=None, probe_timeout=2.0, records
                 # server vs local socket). The class name plus errno separates them
                 # without recording messages, addresses or payload.
                 kind = type(e).__name__
+                if status == "timeout":
+                    # `status=timeout` cannot mean "the request was written and the answer
+                    # never came": one `except` covers `settimeout`, `sendall` and
+                    # `recv_exact`, and the probe deadline applies to the write as well. A
+                    # timeout inside `sendall` leaves the write incomplete - possibly part of
+                    # the 64 bytes on the wire - so the peer's view of the frame boundary is
+                    # unknown. Naming the stage separates those cases in the log without
+                    # touching the status, the verdict, the deadline or the torn-stream rule.
+                    kind = f"{kind}:{stage}"
                 errno_ = getattr(e, "errno", None)
                 if status != "timeout" and errno_ is not None:
                     kind = f"{kind}:{errno_}"
-                send_ns = locals().get("send_ns")
+                # send_ns keeps whatever this probe actually recorded before the failure; a
+                # probe that never left the process still has None from the top of the loop.
             snap_recv = watch.snapshot_full() if watch is not None else None
             bulk_recv = snap_recv[0] if snap_recv is not None else True
             bytes_at_recv = snap_recv[1] if snap_recv is not None else None
@@ -541,27 +851,30 @@ def ping(host, port, count, label="ping", watch=None, probe_timeout=2.0, records
                 "kind": kind,
                 "send_ns": send_ns,
             })
-            if status != "ok":
-                # Frame boundary lost: stop probing this connection (see `torn` above).
+            if status not in ("ok", "late"):
+                # Frame boundary lost: stop probing this connection (see torn above).
+                # late is not torn: the frame arrived whole, only too slowly.
                 torn = (status, kind)
                 break
             time.sleep(0.02)
     if torn is not None:
         # Remain planned, never invented: `unrun` is reported separately and keeps `count` as
         # the denominator, so `ontime_rate` cannot improve just because the stream was lost.
-        active = watch.snapshot() if watch is not None else True
-        bytes_now = watch.snapshot_full()[1] if watch is not None else None
         for j in range(len(records), count):
+            # A probe that never ran has no round trip, no load sample and no byte count.
+            # Copying one snapshot taken *after* the failure gave these rows the shape of a
+            # real in-load measurement (`0.000 1 1 1`), so a reader that aggregated a column
+            # counted work that never happened. Unknown stays unknown.
             records.append({
                 "i": j,
-                "t_send": time.perf_counter(),
-                "t_recv": time.perf_counter(),
-                "rtt_ms": 0.0,
-                "bulk_at_send": active,
-                "bulk_at_recv": active,
-                "bytes_at_send": bytes_now,
-                "bytes_at_recv": bytes_now,
-                "inside_load": bool(active),
+                "t_send": None,
+                "t_recv": None,
+                "rtt_ms": None,
+                "bulk_at_send": None,
+                "bulk_at_recv": None,
+                "bytes_at_send": None,
+                "bytes_at_recv": None,
+                "inside_load": None,
                 "status": "unrun",
                 "kind": "desync",
                 "send_ns": None,
@@ -576,14 +889,16 @@ def ping(host, port, count, label="ping", watch=None, probe_timeout=2.0, records
 def _report_ping(label, count, records):
     ok = sum(1 for r in records if r["status"] == "ok")
     timeouts = sum(1 for r in records if r["status"] == "timeout")
+    lates = sum(1 for r in records if r["status"] == "late")
     unrun = sum(1 for r in records if r["status"] == "unrun")
-    fails = sum(1 for r in records if r["status"] not in ("ok", "timeout", "unrun"))
+    fails = sum(1 for r in records if r["status"] not in ("ok", "timeout", "late", "unrun"))
     loaded = [r for r in records if r["status"] == "ok" and r["inside_load"]]
     ontime_in_load = len(loaded)
     planned = count
     rate = (ontime_in_load / planned) if planned else 0.0
     rtts = sorted(r["rtt_ms"] for r in loaded)
-    parts = [f"{label} n={count} ok={ok} timeout={timeouts} fail={fails} unrun={unrun} denom={count}",
+    parts = [f"{label} n={count} ok={ok} timeout={timeouts} late={lates} fail={fails} "
+             f"unrun={unrun} denom={count}",
              f"under_load={ontime_in_load}",
              f"ontime_in_load={ontime_in_load}",
              f"planned={planned}",
@@ -607,8 +922,11 @@ def _report_ping(label, count, records):
                 # whitespace then sees six fields instead of seven and silently shifts
                 # every column after it, which is worse than a missing value.
                 kind = r.get("kind") or "-"
-                f.write(f"{r['i']} {r['status']} {kind} {r['rtt_ms']:.3f} "
-                        f"{int(r['bulk_at_send'])} {int(r['bulk_at_recv'])} {int(r['inside_load'])}\n")
+                f.write(f"{r['i']} {r['status']} {kind} "
+                        f"{_probe_num(r['rtt_ms'])} "
+                        f"{_probe_flag(r['bulk_at_send'])} "
+                        f"{_probe_flag(r['bulk_at_recv'])} "
+                        f"{_probe_flag(r['inside_load'])}\n")
     # Primary verdict: on-time success of every planned probe under proven load.
     # Zero in-load samples is a failure even if every idle probe succeeded.
     return 0 if planned and ontime_in_load == planned else 1
@@ -620,6 +938,9 @@ def bulk(host, port, direction, seconds, out=None, stop=None, watch=None):
         t0 = time.time()
         try:
             if direction == "up":
+                # The record is opt-in and mirrored on the down branch: with
+                # BULK_PHASE_TRACE unset this is None and the data path is unchanged.
+                ph = _bulk_phases("client")
                 c.sendall(b"S")
                 block = os.urandom(1 << 16)
                 while True:
@@ -634,9 +955,58 @@ def bulk(host, port, direction, seconds, out=None, stop=None, watch=None):
                         continue
                     if watch is not None:
                         watch.add_bytes(len(block))
-                c.shutdown(socket.SHUT_WR)
+                # Taken after the loop's last `sendall` returned, so this is real local
+                # write completion; a caller stop and the deadline both end the loop here.
+                # It is not the requested duration and not a planned time.
+                if ph is not None:
+                    ph.note("write_done_ns")
+                try:
+                    c.shutdown(socket.SHUT_WR)
+                    shutdown = "ok"
+                except OSError:
+                    # Recorded, then re-raised. The record must not turn a failed half-close
+                    # into a success, and the observation must not swallow the exception the
+                    # transfer would otherwise fail with.
+                    if ph is not None:
+                        ph.add("shutdown", "OSError")
+                        ph.note("shutdown_ns")
+                        _append_phase(ph)
+                    raise
+                if ph is not None:
+                    ph.add("shutdown", shutdown)
+                    ph.note("shutdown_ns")
                 c.settimeout(60)
-                n = struct.unpack("<Q", recv_exact(c, 8))[0]
+                if ph is not None:
+                    # Appended before the wait, so a run killed inside the 60 s window still
+                    # leaves the boundary it reached. The outcome line below carries every
+                    # field again; a reader that takes the last row per role sees the outcome.
+                    ph.note("reply_wait_ns")
+                    _append_phase(ph)
+                try:
+                    n = struct.unpack("<Q", recv_exact(c, 8))[0]
+                except socket.timeout:
+                    if ph is not None:
+                        ph.add("reply", "timeout")
+                        ph.note("reply_end_ns")
+                        _append_phase(ph)
+                    raise
+                except EOFError:
+                    if ph is not None:
+                        ph.add("reply", "EOFError")
+                        ph.note("reply_end_ns")
+                        _append_phase(ph)
+                    raise
+                except OSError:
+                    if ph is not None:
+                        ph.add("reply", "OSError")
+                        ph.note("reply_end_ns")
+                        _append_phase(ph)
+                    raise
+                if ph is not None:
+                    # `reply_ns` only on a real arrival: a timeout or EOF must never carry it.
+                    ph.add("reply", "ok")
+                    ph.note("reply_ns")
+                    _append_phase(ph)
             else:
                 # seconds=0: generate until this socket is closed (server G mode).
                 dur = 0 if (stop is not None or seconds == 0) else seconds
@@ -647,6 +1017,7 @@ def bulk(host, port, direction, seconds, out=None, stop=None, watch=None):
                 c.sendall(b"G" + struct.pack("<I", dur))
                 n = 0
                 saw_eof = False
+                rx = RxProgress.from_env()
                 while True:
                     if stop is not None and stop.is_set():
                         break
@@ -654,6 +1025,10 @@ def bulk(host, port, direction, seconds, out=None, stop=None, watch=None):
                     try:
                         d = c.recv(1 << 20)
                     except socket.timeout:
+                        # A wake with no bytes is itself an observation: the loop ran and the
+                        # receiver had received nothing new. It is recorded, not fabricated.
+                        if rx is not None:
+                            rx.sample(n, time.monotonic_ns())
                         continue
                     if not d:
                         saw_eof = True
@@ -664,8 +1039,14 @@ def bulk(host, port, direction, seconds, out=None, stop=None, watch=None):
                         # look the same in `seconds=`.
                         ph.note("first_ns")
                     n += len(d)
+                    if rx is not None:
+                        rx.sample(n, time.monotonic_ns())
                     if watch is not None:
                         watch.add_bytes(len(d))
+                if rx is not None:
+                    # Close the record with the same total this call reports; without it the
+                    # last row could sit below the printed byte count and read as a shortfall.
+                    rx.final(n, time.monotonic_ns())
                 if ph is not None:
                     # EOF and "the caller stopped us" are different facts and must not share a
                     # name: a stop means the peer never finished generating, so the client's

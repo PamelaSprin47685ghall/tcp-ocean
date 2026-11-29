@@ -39,8 +39,9 @@ let ``parity snapshot exposes missing step and delivers recovered symbols once``
 
 [<Fact>]
 let ``custody retains source while referenced and refuses old frames after release`` () =
+    // Capacity 2 reserves half of it as margin, so the grant spans one window = 4 steps.
     let rx = WindowCustody(32, 2, 1L <<< 20)
-    Assert.Equal(8us, rx.NextGrant())
+    Assert.Equal(4us, rx.NextGrant())
     for step in 0UL .. 3UL do
         let bytes = Array.create 32 (byte (step + 1UL))
         Assert.Equal(WindowCodec.AddOutcome.Innovative, rx.AddSource(step, 0, 1, bytes))
@@ -55,11 +56,11 @@ let ``custody retains source while referenced and refuses old frames after relea
     rx.Advance()
     Assert.Equal(4UL, rx.CustodyFrontier)
     // Advancing custody alone must not authorize newly opened steps.
+    Assert.Equal(4UL, rx.PublishedLimit)
+    Assert.Equal(WindowCodec.AddOutcome.Invalid, rx.AddSource(4UL, 0, 1, Array.zeroCreate 32))
+    Assert.Equal(4us, rx.NextGrant())
     Assert.Equal(8UL, rx.PublishedLimit)
-    Assert.Equal(WindowCodec.AddOutcome.Invalid, rx.AddSource(8UL, 0, 1, Array.zeroCreate 32))
-    Assert.Equal(8us, rx.NextGrant())
-    Assert.Equal(12UL, rx.PublishedLimit)
-    Assert.Equal(WindowCodec.AddOutcome.Innovative, rx.AddSource(8UL, 0, 1, Array.zeroCreate 32))
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, rx.AddSource(4UL, 0, 1, Array.zeroCreate 32))
     Assert.True((rx :> ISourceStore).Source(0UL, 0).IsEmpty)
     Assert.Equal(WindowCodec.AddOutcome.Stale, rx.AddSource(0UL, 0, 1, Array.zeroCreate 32))
 

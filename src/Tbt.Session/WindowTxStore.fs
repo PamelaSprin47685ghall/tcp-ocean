@@ -142,13 +142,18 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
             ValueSome meta
 
     /// Caller must establish absence of outstanding source references before release.
+    ///
+    /// One pass: the acknowledged windows are removed while the dictionary is enumerated.
+    /// .NET Core 3.0+ makes `Remove` of the current key a documented exception to "no mutation
+    /// during enumeration", and the enumerator is a struct, so this allocates no key
+    /// accumulator and holds none resident (verified on net10.0.14, same premise as the window
+    /// codec pool). Nothing in the loop touches `windows` other than that removal, and both
+    /// fences still short-circuit before any enumeration.
     member _.ReleaseThrough(peerAck: uint64, noPendingReferences: bool) =
         if noPendingReferences && reservedSlot < 0 then
             let before = peerAck / 4UL
-            let remove = ResizeArray<uint64>()
             for KeyValue(id, _) in windows do
-                if id < before then remove.Add id
-            for id in remove do windows.Remove id |> ignore
+                if id < before then windows.Remove id |> ignore
             releasedBefore <- max releasedBefore before
 
     interface ISourceStore with

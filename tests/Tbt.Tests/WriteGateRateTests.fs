@@ -6,8 +6,9 @@ open Tbt.Carrier
 
 [<Fact>]
 let ``a slow sampled path keeps a 40 ms queue, not a 64 KiB floor`` () =
-    // 131 KiB/s * 40 ms = 5240 B, raised to the 6 KiB floor.
-    let struct (pass1, pass2) = WriteGate.rateAwareLimits 262144 true 131_072L 0
+    // 131 KiB/s * 40 ms = 5240 B, raised to the 6 KiB floor. No cwnd sample, so the floor
+    // added for starved paths does not apply and the rate budget stands alone.
+    let struct (pass1, pass2) = WriteGate.rateAwareLimits 262144 true 131_072L 0 0u
     Assert.Equal(4096, pass1)
     Assert.Equal(6144, pass2)
     Assert.True(pass2 <= 8192)
@@ -17,27 +18,77 @@ let ``a slow sampled path keeps a 40 ms queue, not a 64 KiB floor`` () =
 [<Fact>]
 let ``a fast sampled path opens toward its 40 ms budget and stays capped`` () =
     // 1.3 MiB/s * 40 ms is about 54 KiB; well above the old slow-path floor and below 128 KiB.
-    let struct (pass1, pass2) = WriteGate.rateAwareLimits 262144 true (1_300_000L * 1024L / 1000L) 0
+    let struct (pass1, pass2) = WriteGate.rateAwareLimits 262144 true (1_300_000L * 1024L / 1000L) 0 0u
     Assert.True(pass1 > 4096 && pass1 <= 16384)
     Assert.True(pass2 >= 52_000 && pass2 <= 131072)
-    let struct (_, huge) = WriteGate.rateAwareLimits 262144 true Int64.MaxValue 0
+    let struct (_, huge) = WriteGate.rateAwareLimits 262144 true Int64.MaxValue 0 0u
     Assert.Equal(131072, huge)
 
 [<Fact>]
 let ``recovery tightens the gate and a missing sample stays a probe`` () =
-    let struct (_, recovering) = WriteGate.rateAwareLimits 262144 true 2_000_000L 3
+    let struct (_, recovering) = WriteGate.rateAwareLimits 262144 true 2_000_000L 3 0u
     Assert.True(recovering <= 8192)
-    let struct (cold1, cold2) = WriteGate.rateAwareLimits 262144 false 0L 0
+    let struct (cold1, cold2) = WriteGate.rateAwareLimits 262144 false 0L 0 0u
     Assert.Equal(SocketTuning.GatePass1Limit, cold1)
     Assert.Equal(16384, cold2)
-    let struct (_, zeroRate) = WriteGate.rateAwareLimits 8192 true 0L 0
+    let struct (_, zeroRate) = WriteGate.rateAwareLimits 8192 true 0L 0 0u
     Assert.Equal(8192, zeroRate)
 
 [<Fact>]
 let ``configured ceiling and integer overflow cannot widen or wrap the gate`` () =
-    let struct (_, capped) = WriteGate.rateAwareLimits 8192 true 2_000_000L 0
+    let struct (_, capped) = WriteGate.rateAwareLimits 8192 true 2_000_000L 0 0u
     Assert.Equal(8192, capped)
-    let struct (pass1, pass2) = WriteGate.rateAwareLimits Int32.MaxValue true Int64.MaxValue 0
+    let struct (pass1, pass2) = WriteGate.rateAwareLimits Int32.MaxValue true Int64.MaxValue 0 0u
     Assert.True(pass1 > 0 && pass2 > 0)
     Assert.Equal(16384, pass1)
     Assert.Equal(131072, pass2)
+
+[<Fact>]
+let ``a starved path is floored at its cwnd so the rate budget cannot lock it out`` () =
+    // The 40 ms budget is priced at the path's own delivered rate, and that rate is produced
+    // by the ceiling it sets: a carrier held at 131 KiB/s measured 131 KiB/s and was therefore
+    // allowed 6 KiB of queue for ever. Live, a path with a 407 KiB cwnd at 435 ms RTT sent
+    // 1415 bytes in eight seconds and the tunnel ran at 13 Mbit/s on one of four carriers.
+    // The cwnd floor breaks the loop with a quantity the kernel measures on its own.
+    let struct (_, starved) = WriteGate.rateAwareLimits 262144 true 131_072L 0 407_232u
+    // The floor is capped at 32 KiB so the gate never admits much more per path than one
+    // frame of headroom: the 128 KiB floor produced beginFail 1 940 193 against gate1Pass
+    // 2 053 378, and every such failure aborted the batch.
+    Assert.Equal(32768, starved)
+    let struct (_, smallCwnd) = WriteGate.rateAwareLimits 262144 true 131_072L 0 20_000u
+    Assert.Equal(20000, smallCwnd) // the kernel's own cwnd, not a 32 KiB lift
+    let struct (_, noCwnd) = WriteGate.rateAwareLimits 262144 true 131_072L 0 0u
+    Assert.Equal(6144, noCwnd) // an absent sample adds no floor
+    let struct (_, configuredWins) = WriteGate.rateAwareLimits 8192 true 131_072L 0 407_232u
+    Assert.Equal(8192, configuredWins) // the operator ceiling still closes the gate
+
+[<Fact>]
+let ``pass 1 is floored at the kernel cwnd, not only pass 2`` () =
+    // Pass 1 is the gate a path meets first, and it used to be the bare 12 ms budget with no
+    // floor: at 5 % loss the sampled rate fell and the ceiling collapsed to 4-8 KiB, below the
+    // kernel socket's unsent bytes, so 96.8 % of admissions were refused while the uplink ran
+    // at 5 Mbit/s. The floor must apply here for the loop to break at all.
+    let struct (starved1, _) = WriteGate.rateAwareLimits 262144 true 131_072L 0 407_232u
+    Assert.Equal(32768, starved1)
+    let struct (smallCwnd1, _) = WriteGate.rateAwareLimits 262144 true 131_072L 0 20_000u
+    Assert.Equal(20000, smallCwnd1)
+    // No cwnd sample keeps the plain rate budget: an absent measurement adds no floor.
+    let struct (noCwnd1, _) = WriteGate.rateAwareLimits 262144 true 131_072L 0 0u
+    Assert.Equal(4096, noCwnd1)
+    // A healthy fast path reaches the pass-1 cap on its budget alone; no cwnd sample adds
+    // nothing, so the cap is what binds and the floor cannot widen it beyond 16 KiB.
+    let struct (fast1, _) = WriteGate.rateAwareLimits 262144 true 10_000_000L 0 0u
+    Assert.Equal(16384, fast1)
+
+[<Fact>]
+let ``effective delivery weights punish a path that retransmits more than it delivers`` () =
+    // `DeliveryRate` counts acknowledged bytes including retransmissions, so a path losing most
+    // of its segments still reports a healthy rate: live, one carrier had bytes_retrans /
+    // bytes_sent = 1.09 and won the largest deficit share while `healthRank` sorted it last.
+    let shareOf (rate: int64) (retransRate: float) =
+        let keep = 1.0 - min 1.0 retransRate
+        DeficitWheel.Share (int64 (float rate * keep)) 1000L
+    Assert.Equal(16, shareOf 16_000L 0.0)
+    Assert.Equal(8, shareOf 16_000L 0.5)
+    Assert.Equal(1, shareOf 16_000L 1.0)
+    Assert.Equal(1, shareOf 16_000L 1.09) // more retransmissions than payload: lowest share

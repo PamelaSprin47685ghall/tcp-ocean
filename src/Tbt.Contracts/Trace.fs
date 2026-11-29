@@ -150,6 +150,97 @@ module Trace =
     [<Literal>]
     let Truncated = 0
 
+    /// rx: the delivery frontier lacks rank, so a NACK is requested for the step at the
+    /// frontier. `step` = the step whose rank is missing, `aux` = the deficit reported.
+    ///
+    /// This is the local handoff decision (TryNack returned true), not proof that the frame
+    /// reached the wire: the ACK frame carrying it is rendered later. It exists because an
+    /// absent repair at the far end is otherwise indistinguishable from a NACK that was
+    /// never asked for.
+    ///
+    /// 12 and 13 are already Fill and Put, so the repair events take 14 onward; a duplicate
+    /// constant would silently relabel existing traffic as a repair.
+    [<Literal>]
+    let NackRequested = 14
+
+    /// tx: a cell rendered for a step came from the solicited repair queue (a BOOSTER, or a
+    /// DATA cell sent after the step's parity seeds were exhausted). `step` = the repaired
+    /// step, `aux` = 0 data, 1 parity, 2 booster.
+    ///
+    /// Deliberately separate from `Send`: `Send` only ever covered interactive steps, so a
+    /// bulk step's repair was invisible, and widening `Send` to every cell would have made
+    /// proactive parity look like a response to a NACK. A record here means a repair that a
+    /// NACK put in the queue was actually rendered for that step — not that the bytes reached
+    /// the peer, and not that the peer's rank is now sufficient.
+    [<Literal>]
+    let RepairRendered = 15
+
+    /// rx on the sender: an authenticated NACK was read from the peer and handed to the
+    /// transmit half. `step` = the step the peer asked for (`TLo`), `path` = its span,
+    /// `aux` = its deficit.
+    ///
+    /// This is the receive-side boundary of the sender, not a verdict: the transmit half may
+    /// still refuse the request (already satisfied, no room, deadline passed), so a
+    /// `NackReceived` with no later `RepairRendered` is a scheduler fact, not a lost packet.
+    /// It exists so "the peer never asked" and "the peer asked and we ignored it" stop looking
+    /// alike.
+    [<Literal>]
+    let NackReceived = 16
+
+    /// tx: a WIN_ACK header was sealed with the NACK bit set, carrying a repair request to the
+    /// peer. `step` = the TLo actually written, `path` = the Span actually written,
+    /// `aux` = the Deficit actually written.
+    ///
+    /// The gap this closes: kind 14 is the receiver's local decision, kind 16 is the peer's
+    /// authenticated receipt, and between them nothing said whether the request ever entered a
+    /// frame. A NACK rides a WIN_ACK, and the header write is the only honest observation point;
+    /// after that the bytes are just bytes. This is render, not delivery: it does not mean the
+    /// kernel accepted the frame, and it does not mean the peer saw it. A WIN_ACK without the
+    /// NACK bit records nothing, so an ordinary ack can never be read as a request.
+    [<Literal>]
+    let NackRendered = 17
+
+    /// tx: a window-code repair cell was actually rendered for a step. `step` = the repaired
+    /// step, `path` = the path it was rendered for, `aux` = the source slot that was sent.
+    ///
+    /// Kind 15 covers the legacy repair queue only, so on the default codec (window) it is
+    /// structurally silent: a post-mortem could see the request and a frozen frontier with no
+    /// way to tell whether a repair was ever rendered for that step. Two limits are deliberate:
+    /// the candidate carries no origin, so a row does **not** mean a NACK caused it (a deadline
+    /// top-up looks identical here), and proactive parity never passes through the repair queue,
+    /// so it can never produce a row. This is render, not delivery.
+    [<Literal>]
+    let WindowRepairRendered = 18
+
+    /// tx: a WIN_ACK frame carrying a repair request was sealed, and this is the counter it was
+    /// sealed under. `step` = that counter, `path` = the carrier, `aux` = 0.
+    ///
+    /// Kinds 17 (header written) and 20 (peer accepted) leave a gap: the header write says nothing
+    /// about which sealed frame carried it, and a WinAck is a state frame, so a later render
+    /// overwrites the earlier one. The sealer's counter is unique for the life of the session and
+    /// rides in the AEAD nonce, so it is the only exact identity available. Sealed is not sent:
+    /// the kernel may still refuse the bytes.
+    [<Literal>]
+    let NackFrameSealed = 19
+
+    /// rx: an authenticated frame was accepted with this counter and its WIN_ACK header carried a
+    /// repair request. `step` = the counter the sealer used, `path` = the carrier, `aux` = 0.
+    ///
+    /// Pairs one-to-one with 19 for the same direction only: counters are per-sender, so a
+    /// cross-direction set comparison would compare two independent number spaces. Accepted is
+    /// not repaired — the transmit half may still refuse the request — and neither event proves
+    /// the peer application received anything.
+    [<Literal>]
+    let NackFrameAccepted = 20
+
+    /// A paced carrier with a known per-path rate committed newly unique source symbols to a
+    /// path. `step` is 0: the frame is sealed and bare at that point, so the commit cannot name
+    /// the step. `path` is the committing link and `aux` is that commit's newly unique
+    /// rendered-symbol count (normally 1). This is a commit fact only: it is not a kernel write,
+    /// not a peer receipt, and never a repair render (15/18) or an encoder fill (12).
+    [<Literal>]
+    let PacedSourceCommitted = 21
+
     let private factor = 1_000_000_000.0 / float Stopwatch.Frequency
 
     let now () = int64 (float (Stopwatch.GetTimestamp()) * factor)

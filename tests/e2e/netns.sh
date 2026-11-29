@@ -34,6 +34,75 @@ acquire_lock() {
     export TBTUN_NETNS_LOCK_HELD=1
 }
 
+# >>> wanem readiness
+# Wait until the emulator itself reports that it loaded its configuration and opened the
+# TUN: it writes one complete stats line with `wanem_version` right after that and before
+# it starts forwarding. Only that line counts - not a longer sleep, not file existence,
+# and not `kill -0` alone. A child that exits keeps its own status and stderr tail, so a
+# bad configuration is reported as a configuration failure instead of turning into a
+# silent workload failure later. An unready child fails at the deadline.
+wait_wanem_ready() { # <pid> <workdir> <seconds>
+    local pid=$1 work=$2 limit=$3
+    local deadline rc
+    deadline=$((SECONDS + limit))
+    while :; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            rc=0
+            wait "$pid" || rc=$?
+            # Collected here, so drop the shared number: rollback must not address a
+            # PID that this shell has already reaped and the kernel may have reused.
+            wanem_pid=
+            echo "wanem exited during startup with status $rc" >&2
+            [ -f "$work/wanem.log" ] && sed -n '1,6p' "$work/wanem.log" >&2
+            return 1
+        fi
+        if [ -f "$work/wanem.stats" ] && grep -q 'wanem_version' "$work/wanem.stats" \
+            && [ "$work/wanem.stats" -nt "$work/wanem.start" ]; then
+            # A rejected configuration value can surface after the first stats write,
+            # so the line alone is not proof the emulator is still there. Accept only a
+            # child that is present and not a zombie (the launcher is `exec`ed wanem, so
+            # field 3 of its stat is the state); otherwise loop back into the exit check,
+            # which reaps it and prints its real status and diagnostic.
+            kill -0 "$pid" 2>/dev/null || continue
+            [ "$(cut -d' ' -f3 "/proc/$pid/stat" 2>/dev/null)" != Z ] || continue
+            return 0
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "wanem did not report startup within ${limit}s (still running)" >&2
+            [ -f "$work/wanem.log" ] && sed -n '1,6p' "$work/wanem.log" >&2
+            return 1
+        fi
+        sleep 0.05
+    done
+}
+# End the emulator this shell started. The signal itself is not sent from bash: a
+# numeric $! that has already been waited can name an unrelated process, and a bare
+# kill would then hit it. The guard proves the direct parentage over a pidfd and
+# signals only that handle ('terminate-child'). This shell keeps the single `wait`,
+# so the child's real status and diagnostic survive. A child already gone is
+# collected here and the shared PID cleared, so rollback cannot signal a stale
+# number; a still-live child is left to the guard's own per-run cleanup and is only
+# awaited after it is observed to exit, so nothing blocks without bound.
+wanem_terminate_owned() { # <pid> <seconds>
+    local pid=${1:-} limit=${2:-3} deadline
+    [ -n "$pid" ] || return 0
+    if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true
+        wanem_pid=
+        return 0
+    fi
+    "${guard[@]}" terminate-child "$pid" "$$" "$limit" || true
+    deadline=$((SECONDS + limit + 2))
+    while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 0.05
+    done
+    if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true
+        wanem_pid=
+    fi
+    return 0
+}
+# <<< wanem readiness
 down() {
     "${guard[@]}" down
 }
@@ -45,8 +114,13 @@ up() {
     [[ -f $work/wanem.conf ]] || printf 'owd_ms=10\nrate_mbit=1000\nloss=0\n' > "$work/wanem.conf"
     "${guard[@]}" begin $NEAR $WAN $FAR
     "${guard[@]}" record-work "$work"
+    # Empty until the emulator is launched. Rollback reaps only this shell's own
+    # direct child, so a failure before or after registration cannot leave it
+    # running or unreaped; the guard then deletes the namespaces it recorded.
+    wanem_pid=
     rollback() {
         echo "setup failed; cleaning only this run's recorded resources" >&2
+        wanem_terminate_owned "$wanem_pid" 3
         "${guard[@]}" down || echo "cleanup incomplete; owned manifest retained" >&2
     }
     trap rollback ERR
@@ -73,14 +147,22 @@ up() {
     # Start wanem as a direct child so the guard can record (pid, start-time, parent).
     # Close the lock fd in the child so it does not hold the flock after we exit.
     # exec in the subshell keeps $! equal to wanem (ip netns exec then execs wanem).
+    # Drop any previous stats and mark the instant, so a leftover file can never
+    # satisfy the readiness gate.
+    : > "$work/wanem.stats"
+    : > "$work/wanem.start"
     (
         exec 9>&- 2>/dev/null || true
         exec ip netns exec $WAN "$work/wanem" tbe0 "$work/wanem.conf" "$work/wanem.stats" \
             </dev/null >/dev/null 2>"$work/wanem.log"
     ) &
     wanem_pid=$!
+    # Gate before registration: on a fast bad-config failure the launcher can exit
+    # and disappear before the guard inspects /proc. The shell that owns $! must
+    # wait first, keep the child's real status and diagnostic, and only register
+    # a still-live process. Dead children need no signal cleanup.
+    wait_wanem_ready "$wanem_pid" "$work" "${WANEM_READY_SECONDS:-10}"
     "${guard[@]}" record-process wanem "$wanem_pid" "$$"
-    sleep 0.5
     ip -n $WAN link set tbe0 txqueuelen 20000
     ip -n $WAN link set tbe0 up
     ip -n $WAN rule add iif tbwn lookup 100 pref 100

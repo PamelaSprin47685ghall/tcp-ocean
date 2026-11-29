@@ -90,6 +90,12 @@ internal static class HostRuntime
     private static string _stats = "state=stopped";
     private static Thread? _thread;
     private static TunStack? _stack;
+    /// <summary>
+    /// Generation counter. Advanced inside <see cref="Gate"/> by every start
+    /// reservation and by every stop, so a registration or a failure cleanup
+    /// that belongs to an older attempt cannot touch a newer one.
+    /// </summary>
+    private static int _epoch;
 
     public static int SetProtect(IntPtr fn, IntPtr ctx)
     {
@@ -142,6 +148,16 @@ internal static class HostRuntime
             return TbtErr.Args;
         }
 
+        // A v2 real-client configuration with an invalid port or PSK must fail
+        // explicitly, not silently downgrade to smoke and report success.
+        if (version == ConfigVersion && (cfg.Flags & FlagSmoke) == 0)
+        {
+            if (v2.ServerPort <= 0 || v2.ServerPort > 65535
+                || v2.Psk == IntPtr.Zero || v2.PskLen != 32)
+                return TbtErr.Args;
+        }
+
+        int epoch;
         lock (Gate)
         {
             if (Running != 0 || _thread is not null)
@@ -151,6 +167,7 @@ internal static class HostRuntime
                 _protect = cfg.Protect;
                 _protectCtx = cfg.ProtectCtx;
             }
+            epoch = ++_epoch;
             Running = 1;
             _tunFd = tunFd;
             _stats = "state=starting tun_fd=" + tunFd;
@@ -184,16 +201,16 @@ internal static class HostRuntime
                     Psk = psk,
                     Host = host,
                 };
-                int rc = ClientHost.Start(opts);
+                int rc = ClientHost.Start(opts, epoch);
                 if (rc != TbtErr.Ok)
-                    ClearReservation();
+                    ClearReservation(epoch);
                 return rc;
             }
-            return StartSmoke(tunFd, cfg);
+            return StartSmoke(tunFd, cfg, epoch);
         }
         catch (Exception)
         {
-            ClearReservation();
+            ClearReservation(epoch);
             return TbtErr.Attach;
         }
     }
@@ -208,7 +225,7 @@ internal static class HostRuntime
         });
     }
 
-    private static int StartSmoke(int tunFd, TbtConfig cfg)
+    private static int StartSmoke(int tunFd, TbtConfig cfg, int epoch)
     {
         int port = cfg.LocalPort > 0 && cfg.LocalPort <= 65535 ? cfg.LocalPort : 8443;
         var local = new IPEndPoint(Ipv4(cfg.LocalIpv4), port);
@@ -220,7 +237,7 @@ internal static class HostRuntime
             null);
         if (stack is null)
         {
-            ClearReservation();
+            ClearReservation(epoch);
             return TbtErr.Attach;
         }
         SetNonblock(tunFd);
@@ -228,48 +245,76 @@ internal static class HostRuntime
             CallProtectOnThrowawaySocket();
 
         var thread = new Thread(Worker) { IsBackground = true, Name = "tbt-host" };
-        lock (Gate)
-        {
-            if (_thread is not null)
-            {
-                ClearReservation();
-                return TbtErr.Busy;
-            }
-            _stack = stack;
-            _thread = thread;
-        }
         try
         {
-            thread.Start();
+            if (!RegisterAndStart(thread, tunFd, epoch, stack))
+            {
+                // A stop overtook this start while the protect callback ran.
+                // The stack is attached, not owned: Close only marks it unusable.
+                stack.Close();
+                return TbtErr.Busy;
+            }
         }
         catch (Exception)
         {
-            ClearReservation();
+            stack.Close();
             return TbtErr.Thread;
         }
         return TbtErr.Ok;
     }
 
-    internal static bool ArmWorker(Thread thread, int tunFd)
+    /// <summary>
+    /// Register the worker as the owner of generation <paramref name="epoch"/> and
+    /// start it, all inside <see cref="Gate"/>. A start that a stop already overtook
+    /// fails the epoch check and changes nothing; the caller then releases whatever
+    /// it built. Invariant: a non-null <see cref="_thread"/> has already been started.
+    /// </summary>
+    internal static bool RegisterAndStart(Thread thread, int tunFd, int epoch, TunStack? stack = null)
     {
         lock (Gate)
         {
-            if (_thread is not null)
+            if (epoch != _epoch || Running == 0 || _thread is not null)
                 return false;
             _tunFd = tunFd;
-            Running = 1;
+            _stack = stack;
             _thread = thread;
             _stats = "state=starting tun_fd=" + tunFd;
+            try
+            {
+                thread.Start();
+            }
+            catch (Exception)
+            {
+                _thread = null;
+                _stack = null;
+                _tunFd = -1;
+                Running = 0;
+                _stats = "state=stopped";
+                throw;
+            }
             return true;
         }
     }
 
-    internal static void DisarmWorker() => ClearReservation();
+    /// <summary>
+    /// True only while <paramref name="epoch"/> is still the current start
+    /// generation and that generation has not been stopped. Startup code calls
+    /// this at each stage so a stop that returned mid-handshake is observed
+    /// before any further resource is built or a worker is registered.
+    /// </summary>
+    internal static bool IsEpochActive(int epoch)
+    {
+        lock (Gate)
+            return epoch == _epoch && Running != 0;
+    }
 
-    private static void ClearReservation()
+    /// <summary>Clear a reservation only while it still belongs to <paramref name="epoch"/>.</summary>
+    internal static void ClearReservation(int epoch)
     {
         lock (Gate)
         {
+            if (epoch != _epoch)
+                return;
             Running = 0;
             _thread = null;
             _stack = null;
@@ -287,15 +332,27 @@ internal static class HostRuntime
     public static void Stop()
     {
         Thread? thread;
+        int stopEpoch;
         lock (Gate)
         {
             Running = 0;
+            // Invalidate every start still in flight: its registration now fails
+            // the epoch check instead of reviving the session after this stop.
+            stopEpoch = ++_epoch;
             thread = _thread;
         }
-        if (thread is not null && thread != Thread.CurrentThread)
+        // Only a started thread can be joined; a thread whose Start() never ran
+        // would throw ThreadStateException, and the caller asked for a stop.
+        if (thread is not null && thread != Thread.CurrentThread && thread.IsAlive)
             thread.Join(2000);
         lock (Gate)
         {
+            // Clear only the slot this stop owned. A newer generation that has
+            // registered meanwhile keeps its own state.
+            if (_epoch != stopEpoch)
+                return;
+            if (thread is not null && !ReferenceEquals(_thread, thread))
+                return;
             _thread = null;
             _stack = null;
             _tunFd = -1;

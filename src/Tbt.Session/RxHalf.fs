@@ -127,7 +127,13 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     /// whose last cell simply took a slow path was recorded as an erasure, and that reading fed
     /// rho. It stays a cap on *spread-derived* room, not a way to excuse a queued path: a cell
     /// delayed by a standing queue is still late and must still count.
-    let deadlineNs () = min 260_000_000L (max 90_000_000L (45_000_000L + 4L * spreadNs))
+    // The cap has to cover the slowest path in the set, not one link RTT. Cells of a step are
+    // spread over every carrier, so on a set with 190 ms and 1563 ms paths the slowest cell of
+    // a clean step arrives ~1.3 s after the median and is *not* late. At the old 260 ms cap
+    // every such cell was booked as `ErasureLateClock`, which inflated cell_loss (0.14 reported
+    // against 0.05 physical), drove rho up, and paid for repairs that were never missing. The
+    // spread term already tracks the multi-path skew; only the cap was in the way.
+    let deadlineNs () = min 1_200_000_000L (max 90_000_000L (45_000_000L + 4L * spreadNs))
     /// 10 ms windows of due and erased source cells. Spec 6.10 asks for the mean over the
     /// recent cells and the 95th percentile of the window series: a mean alone hides the
     /// bursts that FEC actually has to survive, one step at a time.
@@ -734,7 +740,14 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
 
     /// Receive pipeline steps 2..7 for one whole frame of path. Return the authenticated
     /// meta, or ValueNone when the frame was dropped (counted).
-    member _.Open(frame: Span<byte>, path: uint16) =
+    member this.Open(frame: Span<byte>, path: uint16) =
+        let mutable ignored = 0UL
+        this.OpenCounted(frame, path, &ignored)
+
+    /// `Open` that also hands back the counter this frame authenticated under. It is the same
+    /// value the sealer used (the AEAD nonce), so it identifies the frame exactly; a byref keeps
+    /// that free on the normal path and leaves the plain `Open` signature for other callers.
+    member _.OpenCounted(frame: Span<byte>, path: uint16, counterOut: byref<uint64>) =
         if not (FrameMath.checkFraming symbolSize (Span<byte>.op_Implicit frame)) then
             counters.FramingErrors <- counters.FramingErrors + 1L
             ValueNone
@@ -748,6 +761,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                     ValueNone
                 else
                     counters.Cells <- counters.Cells + 1L
+                    counterOut <- c
                     ValueSome m
 
     /// Open for a frame an IO thread already authenticated and decrypted (counter c):
@@ -951,7 +965,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 let f = frontier ()
                 if f >= seenEnd () then false
                 else
-                    span <- int (min 4UL (seenEnd () - f))
+                    span <- int (min (uint64 Tbt.Wire.WinAck.NackSpanLegacy) (seenEnd () - f))
                     deficit <- decoder.Deficit(f, span)
                     deficit > 0
 
@@ -989,6 +1003,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
         member this.StepUndelivered(t, delta) = this.StepUndelivered(t, delta)
         member this.Release() = this.Release()
         member this.Open(frame, path) = this.Open(frame, path)
+        member this.OpenCounted(frame, path, counter) = this.OpenCounted(frame, path, &counter)
         member this.OpenPre(frame, counter) = this.OpenPre(frame, counter)
         member x.MissingBitmaps(t) = x.MissingBitmaps t
         member this.OnCoded(meta, symbol, path, now) = this.OnCoded(meta, symbol, path, now)

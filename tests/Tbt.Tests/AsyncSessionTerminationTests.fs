@@ -280,6 +280,7 @@ type private ParkingClosePath(id: uint16) =
         member _.Watch(_poller: Poller, _sending: bool) = ()
         member _.Receive(_poller: Poller) = ()
         member _.UnsentBytes = 0
+        member _.CanBeginFrame = true
         member _.TryBeginFrame(frame: byref<Span<byte>>) = false
         member _.CommitFrame() = ()
         member _.Close() =

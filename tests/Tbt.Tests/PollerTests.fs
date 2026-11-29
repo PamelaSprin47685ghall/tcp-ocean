@@ -217,6 +217,62 @@ let ``async path: a frame committed while the IO thread blocks leaves at once`` 
         group.Stop()
         (channel :> IDisposable).Dispose()
 
+/// Pending bootstrap bytes must precede data frames after ownership transfers.
+[<Fact>]
+let ``async takeover preserves queued bootstrap bytes before the first frame`` () =
+    if not Platform.current.Value.HasEpoll then () else
+    let a, b = pair ()
+    use a = a
+    use b = b
+    b.ReceiveTimeout <- 5000
+    use channel = new RxChannel()
+    let group = new AsyncPollerGroup(1)
+    let link = PathLink(a, SocketTuning.probe())
+    let prefix = [| 1uy; 2uy; 3uy |]
+    // The pending response may be larger than one data frame or one TX slot.
+    let tail = Array.init 4096 (fun i -> byte (i % 251))
+    let payload = [| 8uy; 9uy; 10uy; 11uy |]
+    // The kernel has accepted the response prefix; the unsent suffix remains
+    // in the old owner's bounded queue when asynchronous ownership begins.
+    let mutable written = 0
+    while written < prefix.Length do
+        let n = a.Send(prefix, written, prefix.Length - written, SocketFlags.None)
+        Assert.True(n > 0)
+        written <- written + n
+    link.Queue(ReadOnlySpan tail)
+    link.FrameLength <- payload.Length
+    let path = AsyncPathLink.TakeOver(link, group, channel, 16)
+    group.Add(path :> IPathIo)
+    group.Start()
+    try
+        // No application frame exists yet. The transferred bootstrap suffix must
+        // wake the IO loop and reach the peer without relying on later traffic.
+        let expectedBootstrap = Array.append prefix tail
+        let actualBootstrap = Array.zeroCreate<byte> expectedBootstrap.Length
+        let mutable received = 0
+        while received < actualBootstrap.Length do
+            let n = b.Receive(actualBootstrap, received, actualBootstrap.Length - received, SocketFlags.None)
+            Assert.True(n > 0)
+            received <- received + n
+        Assert.Equal<byte[]>(expectedBootstrap, actualBootstrap)
+
+        let p = path :> IPath
+        let mutable frame = Span<byte>.Empty
+        Assert.True(p.TryBeginFrame(&frame))
+        payload.AsSpan().CopyTo frame
+        p.CommitFrame()
+        let actualFrame = Array.zeroCreate<byte> payload.Length
+        received <- 0
+        while received < actualFrame.Length do
+            let n = b.Receive(actualFrame, received, actualFrame.Length - received, SocketFlags.None)
+            Assert.True(n > 0)
+            received <- received + n
+        Assert.Equal<byte[]>(payload, actualFrame)
+        Assert.False(b.Poll(100_000, SelectMode.SelectRead), "bootstrap or frame bytes were duplicated")
+    finally
+        (path :> IPath).Close()
+        group.Stop()
+
 /// A peer that stops reading fills the kernel queue. Further scans must wait for writability
 /// instead of calling send on every pass; when the peer resumes, every committed byte arrives.
 [<Fact>]
@@ -289,3 +345,34 @@ let ``async path: a full send buffer waits for writability and resumes without l
         (path :> IPath).Close()
         group.Stop()
         (channel :> IDisposable).Dispose()
+
+[<Fact>]
+let ``poller: Wake releases a blocker in Wait(-1) and is safe after Dispose`` () =
+    if not Platform.current.Value.HasEpoll then () else
+        let p = new Poller(PollerBackend.Epoll)
+        try
+            // A watched descriptor with no input makes Wait(-1) block in epoll_wait;
+            // the SIGTERM path needs Wake() to break exactly that wait.
+            let a, b = pair ()
+            use a = a
+            use b = b
+            p.WatchRead b
+            use released = new ManualResetEventSlim(false)
+            let t =
+                Thread(fun () ->
+                    try
+                        p.Wait(-1)
+                    finally released.Set())
+            t.IsBackground <- true
+            t.Start()
+            let sw = Stopwatch.StartNew()
+            let mutable ok = false
+            while not ok && sw.Elapsed.TotalMilliseconds < 1000.0 do
+                p.Wake()
+                ok <- released.Wait 20
+            Assert.True(ok, "Wake did not release Wait(-1) within 1 s")
+            Assert.True(t.Join(2000), "the waiting thread did not finish")
+        finally
+            (p :> IDisposable).Dispose()
+            // A signal may arrive after shutdown; Wake must never throw then.
+            p.Wake()

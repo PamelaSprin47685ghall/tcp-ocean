@@ -46,6 +46,72 @@ let ``sparse active masks select only active distinct slots deterministically`` 
         let active = if count = 64 then UInt64.MaxValue else (1UL <<< count) - 1UL
         Assert.Equal(WindowCodec.coefficients count 1 42UL, WindowCodec.coefficientsFromMask active 1 42UL)
 
+// Guards skipping the back-substitution cascade when a commit changes no other row.
+// An unrelated unit source must leave a pending high-bit parity untouched, and adding the
+// high-bit source afterwards must solve the low bit too. Slot 63 is used deliberately so a
+// pivot mask cannot be mistaken for a terminator.
+[<Fact>]
+let ``an unrelated unit source leaves a pending high-bit parity alone and bit 63 resolves it`` () =
+    let src = sources 64 16 77
+    let d = WindowCodec.Decoder(64, 16, 1L <<< 20)
+    let dst = Array.zeroCreate<byte> 16
+    // One parity over the lowest and the highest slot: pivot is 0, slot 63 is the tail.
+    let wide = (1UL <<< 0) ||| (1UL <<< 63)
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(wide, ReadOnlySpan(xorSources src wide)))
+    Assert.Equal(1, d.Rank)
+    Assert.False(d.TryCopyKnown(0, Span dst))
+    Assert.False(d.TryCopyKnown(63, Span dst))
+    // Slot 5 is in no row yet, so committing it changes nothing else: both parity slots must
+    // stay unsolved and the committed source must be exact and readable.
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< 5, ReadOnlySpan src.[5]))
+    Assert.Equal(2, d.Rank)
+    Assert.False(d.TryCopyKnown(0, Span dst))
+    Assert.False(d.TryCopyKnown(63, Span dst))
+    Assert.True(d.TryCopyKnown(5, Span dst))
+    Assert.Equal<byte[]>(src.[5], dst)
+    // The high bit arrives as a unit source. Reducing the parity row by it collapses that row
+    // to the unit vector for slot 0, which is the propagation the cascade exists for.
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< 63, ReadOnlySpan src.[63]))
+    Assert.Equal(3, d.Rank)
+    for i in [| 0; 5; 63 |] do
+        Array.fill dst 0 16 0uy
+        Assert.True(d.TryCopyKnown(i, Span dst), sprintf "source %d stayed unsolved" i)
+        Assert.Equal<byte[]>(src.[i], dst)
+    // A repeat of the same consistent unit row must not move the rank or the solved bytes.
+    Assert.Equal(WindowCodec.AddOutcome.Duplicate, d.TryAdd(1UL <<< 63, ReadOnlySpan src.[63]))
+    Assert.Equal(3, d.Rank)
+    Array.fill dst 0 16 0uy
+    Assert.True(d.TryCopyKnown(0, Span dst))
+    Assert.Equal<byte[]>(src.[0], dst)
+
+// The same facts in the opposite arrival order. Here the wide row does not commit as a wide
+// row: forward elimination reduces it by an already solved source, so it reaches `Commit` with
+// a unit mask on the general path. That row is solved the moment it commits, and the cascade
+// skip must not leave it unsolved or its bytes wrong.
+[<Fact>]
+let ``a wide parity reduced by a known high source resolves the low slot on the general path`` () =
+    let src = sources 64 16 91
+    let d = WindowCodec.Decoder(64, 16, 1L <<< 20)
+    let dst = Array.zeroCreate<byte> 16
+    let wide = (1UL <<< 0) ||| (1UL <<< 63)
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< 63, ReadOnlySpan src.[63]))
+    Assert.Equal(1, d.Rank)
+    Assert.False(d.TryCopyKnown(0, Span dst))
+    // The wide row keeps only its low bit after elimination, so it commits as a unit row.
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(wide, ReadOnlySpan(xorSources src wide)))
+    Assert.Equal(2, d.Rank)
+    for i in [| 0; 63 |] do
+        Array.fill dst 0 16 0uy
+        Assert.True(d.TryCopyKnown(i, Span dst), sprintf "source %d stayed unsolved" i)
+        Assert.Equal<byte[]>(src.[i], dst)
+    // A second, independent wide row over the same tail must still reduce to its own low slot.
+    let other = (1UL <<< 7) ||| (1UL <<< 63)
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(other, ReadOnlySpan(xorSources src other)))
+    Assert.Equal(3, d.Rank)
+    Array.fill dst 0 16 0uy
+    Assert.True(d.TryCopyKnown(7, Span dst))
+    Assert.Equal<byte[]>(src.[7], dst)
+
 [<Fact>]
 let ``deterministic full rank burst recovery returns the original sources`` () =
     let src = sources 16 48 7
@@ -157,6 +223,41 @@ let ``160 full windows respect the decoder payload budget and backpressure`` () 
     Assert.Equal(expected, pool.AllocatedBytes)
 
 [<Fact>]
+let ``releasing at the ack frontier allocates no temporary list when nothing is due`` () =
+    // The receive side releases through the ack frontier whenever a window completes
+    // (WindowCustody / WindowBridge), not per frame - but every completed window goes through
+    // it, and the common case is an ack with nothing at or below it yet. Asking the pool to
+    // release must not build a throwaway collection for those calls.
+    let size = 32
+    let one = int64 8 * 8L + 9L * int64 size
+    let pool = WindowCodec.WindowCodecPool(size, 4, one * 4L)
+    for id in 1UL .. 3UL do
+        Assert.True(pool.TryOpen(id, 8))
+    // Warm the walk before measuring: the first call compiles the dictionary enumerator, and
+    // the first call after a fresh build can still land in a lower JIT tier. Both land on the
+    // measured thread, so warm twice and measure the third call.
+    pool.ReleaseThrough 0UL
+    pool.ReleaseThrough 0UL
+    let before = System.GC.GetAllocatedBytesForCurrentThread()
+    pool.ReleaseThrough 0UL
+    let idle = System.GC.GetAllocatedBytesForCurrentThread() - before
+    Assert.Equal(0L, idle)
+    // Nothing was due, so the survivors must be untouched: a walk that allocates nothing
+    // by skipping the work would otherwise look like a win.
+    Assert.Equal(3, pool.Count)
+    Assert.Equal(one * 3L, pool.AllocatedBytes)
+    // Dropping windows must cost the same: no scratch list on the way out either.
+    let beforeDrop = System.GC.GetAllocatedBytesForCurrentThread()
+    pool.ReleaseThrough 2UL
+    let dropCost = System.GC.GetAllocatedBytesForCurrentThread() - beforeDrop
+    Assert.Equal(0L, dropCost)
+    // And it must still drop exactly those, and only those.
+    Assert.Equal(1, pool.Count)
+    Assert.True(pool.TryGet 3UL |> ValueOption.isSome)
+    Assert.True(pool.TryGet 2UL |> ValueOption.isNone)
+    Assert.Equal(one, pool.AllocatedBytes)
+
+[<Fact>]
 let ``window pool enforces its window count and frees storage at the ack frontier`` () =
     let size = 32
     let one = int64 8 * 8L + 9L * int64 size
@@ -193,10 +294,78 @@ let ``TryAdd structural outcomes are atomic and never pollute stored rows`` () =
     bad.[0] <- bad.[0] ^^^ 1uy
     Assert.Equal(WindowCodec.AddOutcome.Invalid, d.TryAdd(mask, ReadOnlySpan bad))
     Assert.Equal(1, d.Rank)
+    // A residual that disagrees only in the last byte is still a contradiction: the scan has
+    // to cover the whole symbol, not a prefix.
+    let tail = Array.copy (xorSources src mask)
+    tail.[15] <- tail.[15] ^^^ 1uy
+    Assert.Equal(WindowCodec.AddOutcome.Invalid, d.TryAdd(mask, ReadOnlySpan tail))
+    Assert.Equal(1, d.Rank)
     // the original equation is still consistent: state was not polluted
     Assert.Equal(WindowCodec.AddOutcome.Duplicate, d.TryAdd(mask, ReadOnlySpan(xorSources src mask)))
     Assert.Equal(WindowCodec.AddOutcome.Invalid, d.TryAdd(0UL, ReadOnlySpan(Array.zeroCreate<byte> 16)))
     Assert.Equal(WindowCodec.AddOutcome.Invalid, d.TryAdd(UInt64.MaxValue, ReadOnlySpan(Array.zeroCreate<byte> 16)))
+
+// Guards the systematic fast path: a unit row lands in its own pivot slot with no forward
+// elimination, a pending parity is completed by back substitution once its erasure arrives,
+// and the stored bytes belong to the decoder rather than the caller's buffer.
+[<Fact>]
+let ``a fresh systematic source lands in its own slot and completes a pending parity`` () =
+  let src = sources 8 16 57
+  // A unit equation needs no forward elimination: its pivot is its own empty slot, so the
+  // bytes must be readable from that slot immediately after the add.
+  let d = WindowCodec.Decoder(8, 16, 1L <<< 16)
+  Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(4UL, ReadOnlySpan src.[2]))
+  Assert.Equal(1, d.Rank)
+  Assert.Equal(16, d.Source(2).Length)
+  let dst = Array.zeroCreate<byte> 16
+  let dst2 = Array.zeroCreate<byte> 16
+  Assert.True(d.TryCopyKnown(2, Span dst))
+  Assert.Equal<byte[]>(src.[2], dst)
+  // Re-offering the same consistent unit row must not move the rank.
+  Assert.Equal(WindowCodec.AddOutcome.Duplicate, d.TryAdd(4UL, ReadOnlySpan src.[2]))
+  Assert.Equal(1, d.Rank)
+  // A repeat that drifts anywhere contradicts the stored row; it must not be taken as a
+  // second copy of the same symbol, and the contradiction must not move the rank.
+  let drifted = Array.copy src.[2]
+  drifted.[15] <- drifted.[15] ^^^ 1uy
+  Assert.Equal(WindowCodec.AddOutcome.Invalid, d.TryAdd(4UL, ReadOnlySpan drifted))
+  Assert.Equal(1, d.Rank)
+  // A parity row that arrived before its erasure stays unresolved; delivering that source
+  // must solve both symbols, which only back substitution can do.
+  let p = WindowCodec.Decoder(8, 16, 1L <<< 16)
+  Assert.Equal(WindowCodec.AddOutcome.Innovative, p.TryAdd(3UL, ReadOnlySpan(xorSources src 3UL)))
+  Assert.False(p.TryCopyKnown(0, Span dst))
+  Assert.False(p.TryCopyKnown(1, Span dst))
+  Assert.Equal(WindowCodec.AddOutcome.Innovative, p.TryAdd(2UL, ReadOnlySpan src.[1]))
+  Assert.Equal(2, p.Rank)
+  Assert.True(p.TryCopyKnown(0, Span dst))
+  Assert.Equal<byte[]>(src.[0], dst)
+  Assert.True(p.TryCopyKnown(1, Span dst))
+  Assert.Equal<byte[]>(src.[1], dst)
+  // The decoder keeps its own copy, so a caller that recycles its frame buffer cannot
+  // change what was stored - that is what makes reusing the buffer after an add safe.
+  let caller = Array.copy src.[3]
+  Assert.Equal(WindowCodec.AddOutcome.Innovative, p.TryAdd(8UL, ReadOnlySpan caller))
+  Array.fill caller 0 16 0xA5uy
+  Array.fill dst2 0 16 0uy
+  Assert.True(p.TryCopyKnown(3, Span dst2))
+  Assert.Equal<byte[]>(src.[3], dst2)
+
+// A repeat of a solved unit row is a duplicate even when the window is full: the rank gate
+// belongs to the empty-pivot branch, never to the comparison.
+[<Fact>]
+let ``a repeated systematic source answers at full rank`` () =
+    let src = sources 4 16 91
+    let d = WindowCodec.Decoder(4, 16, 1L <<< 16)
+    for i = 0 to 3 do
+        Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< i, ReadOnlySpan src.[i]))
+    Assert.Equal(4, d.Rank)
+    Assert.Equal(WindowCodec.AddOutcome.Duplicate, d.TryAdd(2UL, ReadOnlySpan src.[1]))
+    Assert.Equal(4, d.Rank)
+    let drifted = Array.copy src.[1]
+    drifted.[15] <- drifted.[15] ^^^ 1uy
+    Assert.Equal(WindowCodec.AddOutcome.Invalid, d.TryAdd(2UL, ReadOnlySpan drifted))
+    Assert.Equal(4, d.Rank)
 
 [<Fact>]
 let ``TryCopyKnown copies solved symbols into caller span without allocating`` () =

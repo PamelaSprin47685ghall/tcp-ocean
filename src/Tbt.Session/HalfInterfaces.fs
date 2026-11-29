@@ -24,9 +24,19 @@ type ITxHalf =
     abstract UniqueAcked: int64
     abstract UniqueArrived: int64
     abstract UniqueRendered: int64
+    /// True when the last TryRenderNext actually rendered a solicited repair (legacy repair
+    /// queue or window repair). A repair attempt that Prepare invalidated and that fell through
+    /// to ordinary DATA reports false, so the unpaced repair budget is not reset by it.
+    abstract LastRenderedWasRepair: bool
     abstract CanFill: bool
     abstract CanFillUrgent: bool
     abstract CanFillClose: bool
+    /// One ordinary-source clause, exposed so a stats snapshot can name which resource
+    /// closed the gate without restating the expression and drifting from it.
+    abstract FillStepOpen: bool
+    abstract FillGrantRoom: bool
+    abstract FillEncoderRoom: bool
+    abstract FillQueueRoom: bool
     abstract NoteUrgentFull: unit -> unit
     abstract TryBeginSource: symbol: byref<Span<byte>> -> bool
     abstract TryBeginSource: symbol: byref<Span<byte>> * interactive: bool * ?forClose: bool -> bool
@@ -146,6 +156,9 @@ type IRxHalf =
     abstract StepUndelivered: uint64 * int -> unit
     abstract Release: unit -> unit
     abstract Open: Span<byte> * uint16 -> Meta voption
+    /// Open, also reporting the counter the frame authenticated under. The AEAD nonce carries
+    /// that counter, so it identifies the frame exactly; a byref keeps the plain Open free.
+    abstract OpenCounted: Span<byte> * uint16 * byref<uint64> -> Meta voption
     abstract OpenPre: Span<byte> * uint64 -> Meta voption
     abstract OnCoded: Meta * ReadOnlySpan<byte> * uint16 * int64 -> unit
     abstract Service: int64 -> unit

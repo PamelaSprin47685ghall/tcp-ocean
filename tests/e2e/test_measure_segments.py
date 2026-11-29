@@ -44,6 +44,58 @@ def run(seed="7", value=100, name="bulk_up", residual="kernel-unpaced"):
             "wanem_config": "loss=0\nseed=" + seed + "\n", "stamp": ["server_extra=''"]}
 
 
+PROBE_RECEIPT_ABSENT = "absent"
+
+
+def probe_run(seed, receipt="1", value=5.0, name="pingbulk"):
+    """A run whose segment is the receipt-sensitive `pingbulk`.
+
+    `receipt` is what run.sh's switch shows up as in `requested_options`: "1" for on,
+    None for a record where the variable was unset (run.sh tests
+    `${RECORD_PROBE_RECEIPT:-0} == 1`, so unset is off), or PROBE_RECEIPT_ABSENT for a run
+    recorded before the switch was captured at all. `probe_run` carries both pingbulk
+    metrics so a plain run can reach a verdict, not merely an insufficient one.
+    """
+    options = {}
+    if receipt is not PROBE_RECEIPT_ABSENT:
+        options["RECORD_PROBE_RECEIPT"] = receipt
+    base = run(seed, value, name)
+    base["requested_options"] = options
+    base["records"][0]["metrics"] = {"ontime_rate": 1.0, "goodput_mbit": value}
+    return base
+
+
+def probe_receipt_states(runs):
+    return [compare.scenario(row)["probe_receipt"] for row in runs]
+
+
+class SessionTagTests(unittest.TestCase):
+    """A per-session tag on the periodic stats line must be readable by the operator.
+
+    The tag is appended to the existing line, so heartbeat detection and segment
+    classification must stay identical for a tagged line and for an old untagged
+    line that coexists with it in the same captured file.
+
+    """
+
+    TAG = "0123456789abcdef0123456789abcdef"
+
+    def test_tagged_and_legacy_lines_keep_heartbeats_and_gaps(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            lines = [
+                "12:00:00.000 stats paths=4 session_tag=" + self.TAG + "\n",
+                "12:00:01.000 stats paths=4\n",
+                "12:00:02.000 stats paths=4 session_tag=" + self.TAG + "\n",
+                "12:00:03.000 stats paths=4 session_tag=" + "f" * 32 + "\n",
+            ]
+            (work / "client-mux.log").write_text("".join(lines))
+            log = measure.read_log(work / "client-mux.log", ANCHOR, 2.5)
+            self.assertEqual(len(log["heartbeats"]), 4)
+            self.assertEqual(log["events"], [])
+            self.assertEqual(len(log["groups"]), 0)
+
+
 class MeasurementTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -195,6 +247,68 @@ class MeasurementTests(unittest.TestCase):
         text = "[123.456] crng reseeded due to virtual machine fork\n"
         result = host_noise.quiet_gate(text, 4 * 1024 * 1024, BASE, ANCHOR.tzinfo)
         self.assertEqual(result["status"], "unknown")
+
+    def test_probe_receipt_state_comes_from_the_effective_switch(self):
+        # run.sh enables receipts only when RECORD_PROBE_RECEIPT is exactly `1`. The ambient
+        # PROBE_RECEIPT_TRACE in the same record is cleared inside the namespace and re-set by
+        # the two launch sites, so it says what the caller exported, never what ran.
+        self.assertEqual(probe_receipt_states([probe_run("7", "1")]), [1])
+        self.assertEqual(probe_receipt_states([probe_run("7", "0")]), [0])
+        self.assertEqual(probe_receipt_states([probe_run("7", None)]), [0])
+        # A record made before the switch was captured cannot say: not off, not on.
+        self.assertEqual(probe_receipt_states([probe_run("7", PROBE_RECEIPT_ABSENT)]),
+                         ["unknown"])
+
+    def test_receipt_enabled_pingbulk_is_never_certified(self):
+        both = [probe_run(seed, "1") for seed in ("7", "9")]
+        result = compare.compare(both, [probe_run(seed, "1") for seed in ("7", "9")])
+        self.assertTrue(result)
+        for group in result:
+            self.assertEqual(group["segment"], "pingbulk")
+            self.assertEqual(group["status"], "instrumentation_excluded", group["scenario"])
+            self.assertEqual(group["withheld"], "probe_receipt_enabled")
+            self.assertEqual(group["freeze_free"]["status"], "instrumentation_excluded")
+
+    def test_unmarked_history_is_unknown_and_not_certified(self):
+        runs = [probe_run(seed, PROBE_RECEIPT_ABSENT) for seed in ("7", "9")]
+        result = compare.compare(runs, [probe_run(seed, PROBE_RECEIPT_ABSENT)
+                                         for seed in ("7", "9")])
+        self.assertTrue(result)
+        for group in result:
+            self.assertEqual(group["status"], "instrumentation_excluded", group["scenario"])
+            self.assertEqual(group["withheld"], "probe_receipt_unknown")
+
+    def test_plain_pingbulk_and_other_segments_still_compare(self):
+        plain = [probe_run(seed, None) for seed in ("7", "9")]
+        self.assertEqual(compare.compare(plain, plain)[0]["status"], "review_required")
+        # The receipt only changes the probe stream that opted in; a bulk segment keeps
+        # its verdict, so enabling receipts cannot silently drop the rest of the evidence.
+        bulk = [probe_run(seed, "1", 5.0, "bulk_down1") for seed in ("7", "9")]
+        self.assertEqual(compare.compare(bulk, bulk)[0]["status"], "review_required")
+
+    def test_non_pingbulk_segments_merge_across_receipt_switches(self):
+        # The receipt changes only the probe stream. A bulk or idle-ping segment from an
+        # instrumentation run must stay in the same comparison group as a plain one, including
+        # an undated legacy run; otherwise enabling receipts silently discards unaffected
+        # evidence. compare() has to ask for the scenario of the segment it is grouping.
+        for name in ("bulk_down1", "ping"):
+            with self.subTest(name=name):
+                plain = [probe_run(seed, None, 5.0, name) for seed in ("7", "9")]
+                enabled = [probe_run(seed, "1", 5.0, name) for seed in ("7", "9")]
+                unknown = [probe_run(seed, PROBE_RECEIPT_ABSENT, 5.0, name)
+                           for seed in ("7", "9")]
+                result = compare.compare(plain, enabled + unknown)
+                self.assertEqual(len(result), 1, result)
+                self.assertNotIn("probe_receipt", result[0]["scenario"])
+                self.assertEqual(result[0]["status"], "review_required", result[0])
+
+    def test_receipt_enabled_samples_are_not_pooled_with_plain_ones(self):
+        plain = [probe_run(seed, None) for seed in ("7", "9")]
+        marked = [probe_run(seed, "1") for seed in ("7", "9")]
+        result = compare.compare(plain + marked, plain + marked)
+        self.assertEqual({(group["scenario"]["probe_receipt"], group["status"])
+                          for group in result},
+                         {(0, "review_required"), (1, "instrumentation_excluded")})
 
     def test_two_seeds_needed_for_each_side(self):
         left, right = [run("7"), run("9")], [run("7", 101)]

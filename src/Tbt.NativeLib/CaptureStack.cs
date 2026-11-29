@@ -39,7 +39,7 @@ internal sealed class CaptureStack : IDisposable
     private readonly IClock _clock;
     private readonly byte[] _rx = new byte[MaxPacket];
     private readonly byte[] _tx = new byte[MaxPacket];
-    private readonly Dictionary<long, Conn> _byTuple = new();
+    private readonly Dictionary<TupleKey, Conn> _byTuple = new();
     private readonly List<Conn> _conns = new();
     private ushort _ipId = 1;
     private long _packetsIn;
@@ -119,7 +119,7 @@ internal sealed class CaptureStack : IDisposable
 
     private void OnSegment(in Packet.Segment seg)
     {
-        long key = Key(seg.SrcIp, seg.SrcPort, seg.DstIp, seg.DstPort);
+        TupleKey key = Key(seg.SrcIp, seg.SrcPort, seg.DstIp, seg.DstPort);
         if ((seg.Flags & Packet.Syn) != 0 && (seg.Flags & Packet.Ack) == 0)
         {
             if (_byTuple.ContainsKey(key))
@@ -188,7 +188,7 @@ internal sealed class CaptureStack : IDisposable
         }
     }
 
-    private void OnSyn(in Packet.Segment seg, long key)
+    private void OnSyn(in Packet.Segment seg, TupleKey key)
     {
         uint iss = (uint)Random.Shared.Next();
         var c = new Conn
@@ -265,14 +265,30 @@ internal sealed class CaptureStack : IDisposable
         int advanced = (int)(ack - c.SndUna);
         if (advanced <= 0)
             return;
-        if (advanced >= c.Unacked.Count)
-            c.Unacked.Clear();
-        else
-            c.Unacked.RemoveRange(0, advanced);
-        c.SentOfs = Math.Max(0, c.SentOfs - Math.Min(advanced, c.SentOfs));
+        int data = c.Unacked.Count - c.UnackedHead;
+        int acked = Math.Min(advanced, data);
+        if (acked > 0)
+        {
+            c.UnackedHead += acked;
+            c.SentOfs = Math.Max(0, c.SentOfs - acked);
+            if (c.UnackedHead >= c.Unacked.Count)
+            {
+                // Every queued byte is acknowledged: drop the storage too.
+                c.Unacked.Clear();
+                c.UnackedHead = 0;
+            }
+            else if (c.UnackedHead >= 32 * 1024)
+            {
+                // Absorb small ACKs in the head offset and compact only when the
+                // dead prefix is large, so each byte is moved at most once per
+                // 32 KiB consumed instead of once per ACK.
+                c.Unacked.RemoveRange(0, c.UnackedHead);
+                c.UnackedHead = 0;
+            }
+        }
         // ACK may also cover a previously sent FIN (one sequence number past the data).
         if (c.FinSent && ack == c.SndNxt)
-            c.SentOfs = c.Unacked.Count;
+            c.SentOfs = c.Unacked.Count - c.UnackedHead;
         c.SndUna = ack;
         if (c.FinSent && c.SndUna == c.SndNxt && c.FinReceived)
             c.Closed = true;
@@ -285,6 +301,11 @@ internal sealed class CaptureStack : IDisposable
         var buf = c.Scratch;
         while (true)
         {
+            // Bound the queued-but-unacknowledged tail. When a peer stops ACKing,
+            // the bytes past this bound stay in the local kernel socket, so TCP
+            // backpressure reaches the app instead of growing Unacked forever.
+            if (c.Unacked.Count - c.UnackedHead >= RcvWindow)
+                return;
             int n;
             SocketError err;
             try
@@ -346,11 +367,10 @@ internal sealed class CaptureStack : IDisposable
 
     private void TrySend(Conn c, long now)
     {
-        int unacked = c.Unacked.Count;
-        int already = (int)(c.SndNxt - c.SndUna);
+        int unacked = c.Unacked.Count - c.UnackedHead;
         // SndNxt already accounts for bytes in Unacked (and FIN). Retransmit path uses SndUna.
         // Newly queued bytes sit at the end of Unacked; they were just added and SndNxt moved.
-        // Send the not-yet-transmitted tail: from (c.SentOfs) .
+        // Send the not-yet-transmitted tail: from (c.SentOfs).
         int inflight = c.SentOfs;
         int fresh = unacked - inflight;
         if (c.FinPending && !c.FinSent && fresh == 0)
@@ -368,13 +388,13 @@ internal sealed class CaptureStack : IDisposable
         while (can > 0)
         {
             int n = Math.Min(Mss, can);
-            var payload = CollectionsMarshalSlice(c.Unacked, off, n);
+            var payload = UnackedSlice(c, off, n);
             SendData(c, c.SndUna + (uint)off, payload, now, psh: true);
             off += n;
             can -= n;
             c.SentOfs += n;
         }
-        if (c.FinPending && !c.FinSent && c.SentOfs == c.Unacked.Count)
+        if (c.FinPending && !c.FinSent && c.SentOfs == unacked)
         {
             SendControl(c, (byte)(Packet.Ack | Packet.Fin), now);
             c.FinSent = true;
@@ -390,9 +410,10 @@ internal sealed class CaptureStack : IDisposable
             SendSynAck(c, now);
             return;
         }
+        int data = c.Unacked.Count - c.UnackedHead;
         int len = Math.Min(Mss, (int)(c.SndNxt - c.SndUna) - (c.FinSent ? 1 : 0));
-        if (len > 0 && len <= c.Unacked.Count)
-            SendData(c, c.SndUna, CollectionsMarshalSlice(c.Unacked, 0, len), now, psh: true);
+        if (len > 0 && len <= data)
+            SendData(c, c.SndUna, UnackedSlice(c, 0, len), now, psh: true);
         else if (c.FinSent)
             SendControl(c, (byte)(Packet.Ack | Packet.Fin), now);
         else
@@ -465,17 +486,20 @@ internal sealed class CaptureStack : IDisposable
             _conns.Remove(c);
     }
 
-    private static long Key(uint sip, ushort sport, uint dip, ushort dport) =>
-        ((long)sip << 32) ^ ((long)dip << 8) ^ ((long)sport << 16) ^ dport;
+    private readonly record struct TupleKey(uint Sip, ushort Sport, uint Dip, ushort Dport);
+
+    private static TupleKey Key(uint sip, ushort sport, uint dip, ushort dport) =>
+        new TupleKey(sip, sport, dip, dport);
 
     private static bool SeqLt(uint a, uint b) => (int)(a - b) < 0;
     private static bool SeqLeq(uint a, uint b) => (int)(a - b) <= 0;
 
-    private static ReadOnlySpan<byte> CollectionsMarshalSlice(List<byte> list, int off, int len)
-    {
-        // Copy to a small stack buffer via the list indexer to avoid a span API on List<byte>.
-        return list.GetRange(off, len).ToArray();
-    }
+    // Zero-copy view of len queued bytes at logical offset off (offset from
+    // SndUna). The span aliases the list's backing array, so the caller must not
+    // add to or remove from Unacked while it is live; every caller copies it into
+    // the TX buffer before returning, and no caller mutates Unacked in between.
+    private static ReadOnlySpan<byte> UnackedSlice(Conn c, int off, int len) =>
+        CollectionsMarshal.AsSpan(c.Unacked).Slice(c.UnackedHead + off, len);
 
     private enum ConnState { SynReceived, Established, FinWait }
 
@@ -491,6 +515,9 @@ internal sealed class CaptureStack : IDisposable
         public bool AckDue, FinPending, FinSent, FinReceived, Closed;
         public long LastSendNs;
         public int SentOfs;
+        // Bytes at the front of Unacked that are already acknowledged but not yet
+        // physically removed. Logical index i is physical index i + UnackedHead.
+        public int UnackedHead;
         public readonly List<byte> Unacked = new();
         public readonly byte[] Scratch = new byte[Mss];
     }

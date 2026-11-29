@@ -9,6 +9,7 @@ open System.Net
 open System.Diagnostics
 open System.Net.Sockets
 open Tbt.Contracts
+open Tbt.Crypto
 open Tbt.Session
 open Tbt.Session.Handshake
 open Tbt.Carrier
@@ -66,7 +67,9 @@ type JoinOutcome =
     | NotMine
     /// The path is attached; the session services it from here on.
     | Accepted
-    /// A MAC'd reject/replay ack was replied and the path closed — the client can act on it.
+    /// The session owner now owns the link; pending credit remains with the reactor.
+    | Queued
+    /// A frozen reject/replay ack was queued; the caller owns its terminal drain and close.
     | Refused
     /// A terminal verdict with nothing actionable: the path is closed.
     | Closed
@@ -86,6 +89,21 @@ type JoinOutcome =
 /// `reply` is the path's transmit, the one thing this rule cannot own (kernel `PathLink` and TUN
 /// `TunPath` differ). Everything that decides, and every side effect on the session, lives here, so
 /// the server loop and the tests run one implementation rather than two that can drift.
+/// Record the identity of an accepted path before it is attached or promoted.
+///
+/// The authenticated JOIN already carries the peer's incarnation; it is what replay protection
+/// keys on. The local path kept only the id, so every server-side diagnostic reported incarnation
+/// 0 and two-ended evidence of a rejoin could not be compared at all. Writing it here, before
+/// `ReplacePath` / `TakeOver`, keeps the value on the path the session actually services.
+///
+/// A narrow cast, not an `IPath` member: the TUN path has no incarnation on the wire, and
+/// widening the interface would change an ABI for a diagnostic.
+let setPathIdentity (link: IPath) (pathId: uint16) (incarnation: uint32) =
+    link.PathId <- pathId
+    match link with
+    | :? PathLink as pl -> pl.Incarnation <- incarnation
+    | _ -> ()
+
 let decideJoin (reply: IPath -> byte[] -> unit) (t: JoinTarget) (link: IPath) (frame: byte[]) (retired: bool) =
     let s = t.Carrier.Session
     match tryJoin s.Keys.PathKey (ReadOnlySpan frame) with
@@ -97,16 +115,14 @@ let decideJoin (reply: IPath -> byte[] -> unit) (t: JoinTarget) (link: IPath) (f
         let d = t.Admission.Decide(ReadOnlySpan frame, r, c.PathCount, c.HasPath r.PathId, blocked)
         match d.Verdict with
         | JoinVerdict.Accept ->
-            link.PathId <- r.PathId
+            setPathIdentity link r.PathId (uint32 r.Incarnation)
             reply link d.Ack
             // A higher incarnation replaces the path (spec 6.5.7.4 rule 6).
-            if c.HasPath r.PathId then c.RemovePath r.PathId
-            c.AddPath link
+            c.ReplacePath link
             JoinOutcome.Accepted
         | JoinVerdict.Reject
         | JoinVerdict.Replay ->
             reply link d.Ack
-            link.Close()
             JoinOutcome.Refused
         | _ ->
             link.Close()
@@ -126,27 +142,124 @@ let tryJoinAnyOf (reply: IPath -> byte[] -> unit)
                  (liveAt: int -> JoinTarget) (liveCount: int)
                  (retiredAt: int -> JoinTarget) (retiredCount: int)
                  (link: IPath) (frame: byte[]) =
-    let mutable done' = false
+    let mutable outcome = JoinOutcome.NotMine
     let mutable i = 0
-    while not done' && i < liveCount do
-        done' <- decideJoin reply (liveAt i) link frame false <> JoinOutcome.NotMine
+    while outcome = JoinOutcome.NotMine && i < liveCount do
+        outcome <- decideJoin reply (liveAt i) link frame false
         i <- i + 1
     let mutable j = 0
-    while not done' && j < retiredCount do
-        done' <- decideJoin reply (retiredAt j) link frame true <> JoinOutcome.NotMine
+    while outcome = JoinOutcome.NotMine && j < retiredCount do
+        outcome <- decideJoin reply (retiredAt j) link frame true
         j <- j + 1
-    done'
+    outcome
+
+/// An authenticated JOIN transfers its link to the session owner until completion.
+/// The gate protects queue credit and seal only; it never protects session state.
+type JoinInbox(capacity: int, wake: unit -> unit) =
+    let gate = obj ()
+    let queue = Queue<struct (JoinTarget * IPath * byte[] * Join.JoinRequest * int64 * (JoinOutcome -> unit))>()
+    let mutable sealed' = false
+    member _.TryOffer(target, link, frame, request, deadline, complete) =
+        let accepted = lock gate (fun () ->
+            if sealed' || queue.Count >= capacity then false
+            else queue.Enqueue(struct (target, link, frame, request, deadline, complete)); true)
+        if accepted then
+            // Enqueue transfers ownership even if the wake descriptor is gone.
+            try wake () with _ -> ()
+        accepted
+    member this.Drain(now: int64, queueReply: IPath -> byte[] -> unit) =
+        this.DrainWithClock((fun () -> now), queueReply)
+    member this.DrainWithClock(now: unit -> int64, queueReply: IPath -> byte[] -> unit) =
+        let mutable running = true
+        while running do
+            let item = lock gate (fun () -> if sealed' || queue.Count = 0 then ValueNone else ValueSome(queue.Dequeue()))
+            match item with
+            | ValueNone -> running <- false
+            | ValueSome(struct (target, link, frame, request, deadline, complete)) ->
+                let carrier = target.Carrier
+                let session = carrier.Session
+                let mutable handedOff = false
+                let mutable frozenAccept = false
+                let finish outcome = try complete outcome with _ -> ()
+                let close () = try link.Close() with _ -> ()
+                try
+                    if now () >= deadline then
+                        close ()
+                        finish JoinOutcome.Closed
+                    else
+                        let blocked = joinMustReject false session.CloseState (session.PathState request.PathId = PathCloseState.Closing) carrier.Alive
+                        let decision = target.Admission.Decide(ReadOnlySpan frame, request, carrier.PathCount, carrier.HasPath request.PathId, blocked)
+                        match decision.Verdict with
+                        | JoinVerdict.Accept ->
+                            frozenAccept <- true
+                            setPathIdentity link request.PathId (uint32 request.Incarnation)
+                            queueReply link decision.Ack
+                            handedOff <- true
+                            if carrier.ReplacePathOnOwner link then finish JoinOutcome.Accepted
+                            else
+                                session.Fail "JOIN commit failed after accept"
+                                finish JoinOutcome.Closed
+                                this.Seal()
+                                running <- false
+                        | JoinVerdict.Reject | JoinVerdict.Replay ->
+                            queueReply link decision.Ack
+                            finish JoinOutcome.Refused
+                        | _ ->
+                            close ()
+                            finish JoinOutcome.Closed
+                with ex ->
+                    if not handedOff then close ()
+                    finish JoinOutcome.Closed
+                    if frozenAccept then
+                        session.Fail ("JOIN commit failed: " + ex.GetType().Name)
+                        this.Seal()
+                        running <- false
+    member _.Seal() =
+        let abandoned = lock gate (fun () ->
+            sealed' <- true
+            let items = queue.ToArray()
+            queue.Clear()
+            items)
+        for struct (_, link, _, _, _, complete) in abandoned do
+            try link.Close() with _ -> ()
+            try complete JoinOutcome.Closed with _ -> ()
+
+/// Drain a terminal reply on write readiness, without blocking the reactor.
+let serviceReplyDrain expired writable idle send close =
+    if expired || idle () then
+        close ()
+        true
+    elif writable then
+        if send () = IoResult.Closed || idle () then
+            close ()
+            true
+        else false
+    else false
 
 /// A path before its bootstrap is classified.
 [<Sealed>]
 type private Pending(link: PathLink, since: int64) =
+    let mutable completion = 0
     member _.Link = link
     member _.Since = since
     /// Not ours: read and drop until the peer closes or the time runs out.
     member val Silent = false with get, set
+    /// An authenticated terminal reply is queued; no further reads are classified.
+    member val DrainingReply = false with get, set
+    member val OwnerQueued = false with get, set
+    member _.Complete(outcome: JoinOutcome) =
+        let value = match outcome with JoinOutcome.Accepted -> 1 | JoinOutcome.Refused -> 2 | _ -> 3
+        if Interlocked.CompareExchange(&completion, value, 0) = -1 && value = 2 then
+            link.Close()
+    member _.Abandon() =
+        if Interlocked.Exchange(&completion, -1) = 2 then link.Close()
+    member _.Completion = Volatile.Read(&completion)
 
 [<Sealed>]
-type private Entry(carrier: SessionCarrier, maxPaths: int, admission: JoinAdmission, coordinator: AsyncSessionCoordinator option) =
+type private Entry(carrier: SessionCarrier, maxPaths: int, admission: JoinAdmission, coordinator: AsyncSessionCoordinator option, statsTag: string, key: byte[], inbox: JoinInbox option) =
+    member _.Key = key
+    member _.Inbox = inbox
+    member _.StatsTag = statsTag
     member _.Carrier = carrier
     member _.MaxPaths = maxPaths
     member _.Admission = admission
@@ -156,6 +269,7 @@ type private Entry(carrier: SessionCarrier, maxPaths: int, admission: JoinAdmiss
     member e.Target = { Carrier = carrier; Admission = admission }
 
 let private runCore (o: Options) =
+    markFromOptions o
     let windowMode = windowCodec o
     let asyncMode = AsyncMode.isEnabled ()
     if asyncMode then log "async mode: one poller and one thread per session (TBTUN_ASYNC_MODE)"
@@ -326,13 +440,16 @@ let private runCore (o: Options) =
         match listener with
         | null -> extras
         | l -> Array.append [| l |] extras
-    // Closing the listener unblocks a poll that would otherwise sit for up to 100 s.
+    // The poller is created before the signal handler: closing the listener alone
+    // does not wake epoll_wait, so SIGTERM must write the poller's private eventfd.
+    use poller = new Poller()
     use _signals = onInterrupt (fun () ->
         Volatile.Write(&stop, 1)
         log "shutdown requested"
         match listener with
         | null -> ()
-        | l -> try l.Close() with _ -> ())
+        | l -> try l.Close() with _ -> ()
+        poller.Wake())
 
     let kernelReply (link: PathLink) (frame: byte[]) =
         link.Queue(ReadOnlySpan responseHead)
@@ -349,25 +466,40 @@ let private runCore (o: Options) =
         | :? TunPath as t -> tunReply t frame
         | _ -> ()
 
-    let tryJoinAny (link: IPath) (frame: byte[]) =
-        // Live sessions first, then the retired window: see `tryJoinAnyOf` for why the order is the
-        // contract. A reaped entry stays addressable for the window the blocking reap used to give
-        // it, so a JOIN racing the death still finds the session's keys and gets the MAC'd reject
-        // above instead of silence. The reaping thread does not wait for any tail: entries leave on
-        // their own (`Stopped`) or on the deadline.
-        tryJoinAnyOf reply
-            (fun i -> sessions.[i].Target) sessions.Count
-            (fun i ->
-                let struct (e, _reapedAt) = retiring.[i]
-                e.Target)
-            retiring.Count link frame
+    let tryJoinAny (pendingOwner: Pending option) (link: IPath) (frame: byte[]) =
+        let mutable outcome = JoinOutcome.NotMine
+        let mutable i = 0
+        while outcome = JoinOutcome.NotMine && i < sessions.Count do
+            let entry = sessions.[i]
+            match tryJoin entry.Key (ReadOnlySpan frame) with
+            | ValueNone -> ()
+            | ValueSome request ->
+                match entry.Inbox, pendingOwner with
+                | Some inbox, Some p ->
+                    let offered = inbox.TryOffer(entry.Target, link, frame, request, p.Since + 15_000L,
+                                                fun result -> p.Complete result; asyncGroup |> Option.iter (fun g -> g.Wake()))
+                    if offered then outcome <- JoinOutcome.Queued
+                    else link.Close(); outcome <- JoinOutcome.Closed
+                | Some _, None -> link.Close(); outcome <- JoinOutcome.Closed
+                | None, _ -> outcome <- decideJoin reply entry.Target link frame false
+            i <- i + 1
+        let mutable j = 0
+        while outcome = JoinOutcome.NotMine && j < retiring.Count do
+            let struct (entry, _) = retiring.[j]
+            match tryJoin entry.Key (ReadOnlySpan frame) with
+            | ValueSome _ when entry.Inbox.IsSome -> link.Close(); outcome <- JoinOutcome.Closed
+            | ValueSome _ -> outcome <- decideJoin reply entry.Target link frame true
+            | ValueNone -> ()
+            j <- j + 1
+        outcome
 
-    /// Classify the bootstrap frame (spec 6.5.9). True when the link left the pending list.
-    let classify (link: IPath) (frame: byte[]) =
+    /// Classify the bootstrap frame (spec 6.5.9). Return ownership to the caller.
+    let classify (pendingOwner: Pending option) (link: IPath) (frame: byte[]) =
         match offer.TryAccept(ReadOnlySpan frame, unixMs (), mss) with
         | ValueSome a ->
             let bridge = FlowBridge(ValueSome(target :> EndPoint))
             let session = Session(Role.Server, a.Params, bridge, clock, config)
+            let statsTag = " session_tag=" + sessionTag a.Params.Keys.SessionId
             bridge.Attach session
             let channel = if asyncMode && isNull tun then Some (new RxChannel()) else None
             let ioGroup = if channel.IsSome then Some (ensureIoPool ()) else None
@@ -386,6 +518,14 @@ let private runCore (o: Options) =
             let admission =
                 JoinAdmission(a.Params.Keys.PathKey, entropy, clock, a.Params.Keys.SessionId, a.Params.Symbol, a.Params.Caps,
                               paths, mss, config.MaxPaths, a.Params.Keys.Suite)
+            // JOIN messages transfer ownership to the session coordinator.
+            let inbox = channel |> Option.map (fun rx -> JoinInbox(paths, fun () -> rx.Wake()))
+            let queueReply (path: IPath) (frame: byte[]) =
+                match path with
+                | :? PathLink as l ->
+                    l.Queue(ReadOnlySpan responseHead)
+                    l.Queue(ReadOnlySpan frame)
+                | _ -> invalidOp "async JOIN requires a kernel path"
             // A session gets its own epoll set and thread when the mode is on and
             // the shared TUN stack is not in play; the TUN stays single-threaded.
             let coordinator =
@@ -393,12 +533,17 @@ let private runCore (o: Options) =
                 | Some group, Some rx ->
                     let co = AsyncSessionCoordinator.createWith carrier clock group rx
                     co.StatsEveryMs <- statsMs
-                    co.OnStats <- (fun () -> log ("stats " + carrier.Describe() + co.Stats.DescribeWindow()))
+                    co.OnStats <- (fun () -> log ("stats " + carrier.Describe() + co.Stats.DescribeWindow() + statsTag))
+                    match inbox with
+                    | Some jobs ->
+                        co.BeforeService <- (fun _ -> jobs.DrainWithClock((fun () -> Environment.TickCount64), queueReply))
+                        co.OnOwnerExit <- (fun () -> jobs.Seal())
+                    | None -> ()
                     co.Start()
                     log ("session " + a.Params.Keys.SessionId.ToString() + " on an async coordinator thread")
                     Some co
                 | _ -> None
-            sessions.Add(Entry(carrier, paths, admission, coordinator))
+            sessions.Add(Entry(carrier, paths, admission, coordinator, statsTag, a.Params.Keys.PathKey, inbox))
             if sndBufMode < 0 then
                 match tun with
                 | null -> ()
@@ -415,8 +560,8 @@ let private runCore (o: Options) =
                  + " flow_rcvbuf_eff=" + string (SocketTuning.flowRecvWinFor flowBuf)
                  + " rmem_max=" + string rmem
                  + " pace=" + (if pace then "on" else "off"))
-            true
-        | ValueNone -> tryJoinAny link frame
+            JoinOutcome.Accepted
+        | ValueNone -> tryJoinAny pendingOwner link frame
 
     let servicePending (poller: Poller) (now: int64) =
         let mutable i = pending.Count - 1
@@ -428,7 +573,18 @@ let private runCore (o: Options) =
             // accepted this round is registered at the top of the next loop pass,
             // so that is the first pass in which it can be read. Reading
             // unconditionally broke the server accept path (sessions stayed 0).
-            if poller.IsReadable link.Socket then
+            if p.OwnerQueued then
+                match p.Completion with
+                | 0 -> ()
+                | 1 | 3 -> leave <- true
+                | _ ->
+                    p.OwnerQueued <- false
+                    p.DrainingReply <- true
+                    leave <- serviceReplyDrain (now - p.Since >= 15_000L) false (fun () -> link.TxIdle) link.Send link.Close
+            elif p.DrainingReply then
+                let expired = now - p.Since >= 15_000L
+                leave <- serviceReplyDrain expired (poller.IsWritable link.Socket) (fun () -> link.TxIdle) link.Send link.Close
+            elif poller.IsReadable link.Socket then
                 let r = link.Receive()
                 if r <> IoResult.WouldBlock then
                     if p.Silent then
@@ -441,19 +597,23 @@ let private runCore (o: Options) =
                         let mutable boot = Span<byte>.Empty
                         if link.TryTakeHead(&failed) then
                             if link.TryTakeFrame(&boot) then
-                                leave <- classify link (boot.ToArray())
-                                if not leave then p.Silent <- true
+                                match classify (Some p) link (boot.ToArray()) with
+                                | JoinOutcome.NotMine -> p.Silent <- true
+                                | JoinOutcome.Queued -> p.OwnerQueued <- true
+                                | JoinOutcome.Refused ->
+                                    p.DrainingReply <- true
+                                    leave <- serviceReplyDrain false false (fun () -> link.TxIdle) link.Send link.Close
+                                | _ -> leave <- true
                         elif failed then p.Silent <- true
-                    if not leave && r = IoResult.Closed then
+                    if not leave && not p.OwnerQueued && r = IoResult.Closed then
                         link.Close()
                         leave <- true
-            if not leave && now - p.Since > (if p.Silent then 60_000L else 15_000L) then
+            if not leave && not p.OwnerQueued && now - p.Since > (if p.Silent then 60_000L else 15_000L) then
                 link.Close()
                 leave <- true
             if leave then pending.RemoveAt i
             i <- i - 1
 
-    use poller = new Poller()
     log ("readiness wait: " + string poller.Backend)
     let mutable lastStats = Environment.TickCount64
     let mutable acceptedThisRound = false
@@ -508,7 +668,10 @@ let private runCore (o: Options) =
         match asyncGroup with
         | Some g when g.WakeFd >= 0 -> poller.WatchFd g.WakeFd
         | _ -> ()
-        for p in pending do poller.WatchRead p.Link.Socket
+        for p in pending do
+            if not p.OwnerQueued then
+                if p.DrainingReply then poller.WatchWrite p.Link.Socket
+                else poller.WatchRead p.Link.Socket
         for e in sessions do
             if e.Coordinator.IsNone then e.Carrier.Watch poller
         let tunBusy =
@@ -529,11 +692,29 @@ let private runCore (o: Options) =
         // the stats line. Everything else is a descriptor event.
         let timerMs =
             let mutable m = Int64.MaxValue
-            if pending.Count > 0 then m <- 15_000L
+            let now = Environment.TickCount64
+            for p in pending do
+                if p.OwnerQueued then
+                    // Completion normally wakes the reactor; a lost wake must not pin credit.
+                    m <- min m 1000L
+                else
+                    let timeout = if p.Silent then 60_000L else 15_000L
+                    m <- min m (max 0L (p.Since + timeout - now))
             if statsMs > 0L then
                 let due = lastStats + statsMs - Environment.TickCount64
                 m <- min m (max 1L due)
             if ccNudge.Enabled then m <- min m 1000L
+            // A main-loop-owned session's own next protocol deadline is not a descriptor
+            // event: WIN_ACK/NACK repeat (10 ms), RTO, heartbeat and FLOW_STATE all fire on
+            // a timer alone. Without them here the loop slept until the stats line, so a
+            // repair could lag by up to a second - the state that let a 5 %-loss run sit at
+            // 7.7 Mbit/s while the carrier reported 218 Mbit/s and 500+ grant steps spare.
+            // Only sessions this thread owns may be read here: the comment above records the
+            // Queue<T> corruption caused by reading a coordinator's state from this thread.
+            for e in sessions do
+                if e.Coordinator.IsNone then
+                    let t = e.Carrier.Session.NextTimerUs()
+                    if t >= 0L then m <- min m (max 1L ((t + 999L) / 1000L))
             m
         // A socket accepted in this round joins `pending` after this round's Wait, so
         // the poller has not registered it yet.  Waiting for an event on it would stall
@@ -562,7 +743,7 @@ let private runCore (o: Options) =
         let iterA = stamp ()
         let now = Environment.TickCount64
         for l in listenSocks do
-            if poller.IsReadable l then
+            if not (shuttingDown ()) && poller.IsReadable l then
                 let mutable go = true
                 while go do
                     match tryAccept l with
@@ -582,7 +763,10 @@ let private runCore (o: Options) =
             recTimed t (drainMode = "full")
             // Bootstrap frames whole on TUN paths: classify (a bad head stays silent).
             for c in t.Fresh do
-                if c.BootState = 1 then classify c (c.BootFrame.ToArray()) |> ignore
+                if c.BootState = 1 then
+                    match classify None c (c.BootFrame.ToArray()) with
+                    | JoinOutcome.Refused -> (c :> IPath).Close()
+                    | _ -> ()
             t.Fresh.Clear()
         servicePending poller now
         let mutable i = sessions.Count - 1
@@ -664,7 +848,10 @@ let private runCore (o: Options) =
             if drainMode = "full" || drainMode = "adaptive" then
                 recTimed t true
                 for c in t.Fresh do
-                    if c.BootState = 1 then classify c (c.BootFrame.ToArray()) |> ignore
+                    if c.BootState = 1 then
+                        match classify None c (c.BootFrame.ToArray()) with
+                        | JoinOutcome.Refused -> (c :> IPath).Close()
+                        | _ -> ()
                 t.Fresh.Clear()
         let iterUs = toUs (stamp () - iterA)
         winIterN <- winIterN + 1
@@ -695,7 +882,7 @@ let private runCore (o: Options) =
             // An async session's carrier belongs to its coordinator thread; walking
             // it here would race with that thread's path joins and drops.
             for e in sessions do
-                if e.Coordinator.IsNone then log ("stats " + e.Carrier.Describe())
+                if e.Coordinator.IsNone then log ("stats " + e.Carrier.Describe() + e.StatsTag)
             match tun with
             | null -> ()
             | t -> log ("stats " + t.Describe())
@@ -704,8 +891,8 @@ let private runCore (o: Options) =
     match listener with
     | null -> ()
     | l -> try l.Close() with _ -> ()
-    for p in pending do p.Link.Close()
-    pending.Clear()
+    for p in pending do
+        if not p.OwnerQueued then p.Link.Close()
     for e in sessions do
         match e.Coordinator with
         | Some co -> co.RequestClose()
@@ -719,6 +906,10 @@ let private runCore (o: Options) =
         match e.Coordinator with
         | Some co -> if not co.Stopped.IsSet then e.Carrier.Close()
         | None -> ()
+    // Refused completions return ownership to the reactor; accepted or closed do not.
+    for p in pending do
+        if p.OwnerQueued then p.Abandon()
+    pending.Clear()
     match asyncGroup with
     | Some g -> g.Stop()
     | None -> ()

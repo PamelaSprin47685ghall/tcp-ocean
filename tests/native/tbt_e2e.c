@@ -205,6 +205,81 @@ int main(int argc, char **argv)
     tbt_stats(stats, (int)sizeof stats);
     fprintf(stderr, "stats: %s\n", stats);
     fprintf(stderr, "protect_hits=%d echoed=%d\n", protect_hits, got);
+
+    /*
+     * CaptureStack key collision contract.  The old long key mixed the fields with
+     * overlapping shifts and XOR.  With the same source address and source port, these
+     * two legitimate destinations collide under that formula:
+     *   (10 << 8) ^ 1024 == 3584
+     *   (11 << 8) ^ 1280 == 3584
+     * The second SYN must therefore open a second connection and receive a SYN-ACK from
+     * 10.0.0.11:1280, not the stale duplicate-SYNACK for 10.0.0.10:1024.
+     */
+    const uint32_t coll_src = ip4("10.0.0.2");
+    const uint16_t coll_sport = 51234;
+    const uint32_t coll_dst_a = ip4("10.0.0.10");
+    const uint16_t coll_dport_a = 1024;
+    const uint32_t coll_dst_b = ip4("10.0.0.11");
+    const uint16_t coll_dport_b = 1280;
+    const uint32_t coll_iss_a = 90000;
+    const uint32_t coll_iss_b = 90001;
+
+    int plen_a = pkt_build(pkt, coll_src, coll_dst_a, coll_sport, coll_dport_a,
+                           coll_iss_a, 0, TCP_SYN, 65535, mssopt, 4, NULL, 0, 11);
+    if (plen_a <= 0 || write(sv[1], pkt, (size_t)plen_a) != plen_a) {
+        perror("write collision syn A");
+        tbt_stop();
+        return 10;
+    }
+    int got_coll_a = 0;
+    for (int i = 0; i < 100 && !got_coll_a; i++) {
+        int n = read_pkt(sv[1], rbuf, (int)sizeof rbuf, 50);
+        if (n <= 0) continue;
+        struct pkt_seg s;
+        if (pkt_parse(rbuf, n, &s) != 0) continue;
+        if ((s.flags & TCP_SYN) && (s.flags & TCP_ACK) && s.ack == coll_iss_a + 1
+            && s.src == coll_dst_a && s.sport == coll_dport_a
+            && s.dst == coll_src && s.dport == coll_sport) {
+            got_coll_a = 1;
+        }
+    }
+    if (!got_coll_a) {
+        fprintf(stderr, "no SYN-ACK for collision tuple A\n");
+        tbt_stop();
+        return 11;
+    }
+
+    int plen_b = pkt_build(pkt, coll_src, coll_dst_b, coll_sport, coll_dport_b,
+                           coll_iss_b, 0, TCP_SYN, 65535, mssopt, 4, NULL, 0, 12);
+    if (plen_b <= 0 || write(sv[1], pkt, (size_t)plen_b) != plen_b) {
+        perror("write collision syn B");
+        tbt_stop();
+        return 12;
+    }
+    int got_coll_b = 0;
+    int saw_stale_synack = 0;
+    for (int i = 0; i < 100 && !got_coll_b; i++) {
+        int n = read_pkt(sv[1], rbuf, (int)sizeof rbuf, 50);
+        if (n <= 0) continue;
+        struct pkt_seg s;
+        if (pkt_parse(rbuf, n, &s) != 0) continue;
+        if (!(s.flags & TCP_SYN) || !(s.flags & TCP_ACK)) continue;
+        if (s.dst != coll_src || s.dport != coll_sport) continue;
+        if (s.ack == coll_iss_b + 1 && s.src == coll_dst_b && s.sport == coll_dport_b) {
+            got_coll_b = 1;
+        } else if (s.ack == coll_iss_a + 1 && s.src == coll_dst_a
+                   && s.sport == coll_dport_a) {
+            /* The known broken behavior: B's SYN was treated as a duplicate of A. */
+            saw_stale_synack = 1;
+        }
+    }
+    if (!got_coll_b) {
+        fprintf(stderr, "no SYN-ACK for collision tuple B%s\n",
+                saw_stale_synack ? " (got stale tuple A SYN-ACK)" : "");
+        tbt_stop();
+        return 13;
+    }
+
     if (got >= (int)strlen(msg) && memcmp(collected, msg, strlen(msg)) == 0) {
         tbt_stop();
         puts("tbt_e2e: ok");

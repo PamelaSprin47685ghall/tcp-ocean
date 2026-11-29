@@ -1,3 +1,4 @@
+#nowarn "3265"
 namespace Tbt.Session
 
 open System
@@ -9,7 +10,11 @@ open System.Collections.Generic
 /// authentication belong to the caller.
 [<Sealed>]
 type WindowRepairLedger(maxSteps: int) =
-    let pending = SortedDictionary<uint64, uint16>()
+    // Owner-thread invariant: `pending` and `steps` always name the same set of steps.
+    // A Dictionary avoids a second red-black tree; the sorted set is only used for the
+    // prefix minimum, so both the peek and the ACK prune stay allocation free.
+    let pending = Dictionary<uint64, uint16>(maxSteps)
+    let steps = SortedSet<uint64>()
     let mutable ack = 0UL
     do if maxSteps <= 0 then invalidArg (nameof maxSteps) "must be positive"
 
@@ -24,16 +29,18 @@ type WindowRepairLedger(maxSteps: int) =
             match pending.TryGetValue step with
             | true, current -> pending.[step] <- current ||| missing; true
             | false, _ when pending.Count >= maxSteps -> false
-            | false, _ -> pending.Add(step, missing); true
+            | false, _ ->
+                pending.Add(step, missing)
+                steps.Add step |> ignore
+                true
 
     /// Peek without consuming. A failed or blocked send leaves the candidate live.
     member _.TryPeek(step: byref<uint64>, slot: byref<int>) =
-        let mutable e = pending.GetEnumerator()
-        if not (e.MoveNext()) then false
+        if steps.Count = 0 then false
         else
-            let entry = e.Current
-            step <- entry.Key
-            slot <- System.Numerics.BitOperations.TrailingZeroCount(uint32 entry.Value)
+            let s = steps.Min
+            step <- s
+            slot <- System.Numerics.BitOperations.TrailingZeroCount(uint32 pending.[s])
             true
 
     /// Only call after the transport accepted this candidate for transmission.
@@ -47,9 +54,17 @@ type WindowRepairLedger(maxSteps: int) =
                 if bits &&& bit = 0us then false
                 else
                     let rest = bits &&& ~~~bit
-                    if rest = 0us then pending.Remove step |> ignore
+                    if rest = 0us then
+                        pending.Remove step |> ignore
+                        steps.Remove step |> ignore
                     else pending.[step] <- rest
                     true
+
+    /// Drop every pending reference to one step. Used when the peer's selective ack
+    /// proves it already holds that step complete: the reference would otherwise keep
+    /// occupying the single repair candidate until the cumulative ACK caught up.
+    member _.RemoveStep(step: uint64) =
+        if pending.Remove step then steps.Remove step |> ignore
 
     /// ACK is an exclusive custody frontier and must already be authenticated
     /// and checked against the last sent step by the caller. Never moves back.
@@ -57,10 +72,13 @@ type WindowRepairLedger(maxSteps: int) =
         if exclusiveStep < ack then false
         else
             ack <- exclusiveStep
-            let obsolete = ResizeArray<uint64>()
-            for KeyValue(step, _) in pending do
-                if step < ack then obsolete.Add step
-            for step in obsolete do pending.Remove step |> ignore
+            // The obsolete steps are a prefix of the ordered key set. A SortedSet.Min read
+            // allocates nothing, so removing the prefix costs no bytes on the owner thread;
+            // taking a SortedDictionary enumerator instead would allocate its node stack.
+            while steps.Count > 0 && steps.Min < ack do
+                let step = steps.Min
+                pending.Remove step |> ignore
+                steps.Remove step |> ignore
             true
 
     /// No pending reference exists to any complete window below this boundary.
@@ -68,7 +86,4 @@ type WindowRepairLedger(maxSteps: int) =
         if exclusiveStep > ack then false
         else
             let complete = exclusiveStep / 4UL * 4UL
-            let mutable safe = true
-            let mutable e = pending.GetEnumerator()
-            if e.MoveNext() && e.Current.Key < complete then safe <- false
-            safe
+            steps.Count = 0 || steps.Min >= complete

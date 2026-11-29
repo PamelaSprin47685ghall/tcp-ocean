@@ -126,6 +126,14 @@ let epollCtl (epfd: int) (op: int) (fd: int) (events: uint32) (scratch: byte[]) 
     use p = fixed &scratch.[0]
     sysEpollCtl(epfd, op, fd, NativePtr.toNativeInt p)
 
+/// epoll_ctl with an explicit 64-bit data value (the private wake sentinel).
+let epollCtlData (epfd: int) (op: int) (fd: int) (events: uint32) (data: uint64) =
+    let local = Array.zeroCreate<byte> 16
+    BitConverter.TryWriteBytes(Span(local, 0, 4), events) |> ignore
+    BitConverter.TryWriteBytes(Span(local, epollDataOffset, 8), data) |> ignore
+    use p = fixed &local.[0]
+    sysEpollCtl(epfd, op, fd, NativePtr.toNativeInt p)
+
 /// epoll_wait into buffer (records of epollEventSize bytes).
 let epollWait (epfd: int) (buffer: byte[]) (timeoutMs: int) =
     use p = fixed &buffer.[0]

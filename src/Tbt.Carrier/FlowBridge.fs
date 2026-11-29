@@ -4,6 +4,7 @@ namespace Tbt.Carrier
 
 open System
 open System.Buffers
+open System.Collections.Generic
 open System.Net
 open System.Net.Sockets
 open Tbt.Contracts
@@ -159,7 +160,15 @@ type FlowBridge(target: EndPoint voption) =
                             try socket.Shutdown SocketShutdown.Send with :? SocketException -> ()
                         true
 
+    /// Slots whose local read hit EOF but whose FIN could not be staged yet, because the
+    /// credit or governor window was full. The EOF is consumed once, so without this flag the
+    /// FIN is simply lost: the flow never finishes, and it holds its slot and its C0 of the
+    /// shared credit pool until the idle reaper collects it. The reset queue already retries
+    /// its frames; this is the FIN half of the same rule.
+    let closePending = HashSet<int>()
+
     let drop (slot: int) =
+        closePending.Remove slot |> ignore
         releaseStage slot
         finishAfterStage.[slot] <- false
         // A slot's kernel-send counter belongs to the socket that carried those bytes. Resetting
@@ -200,6 +209,10 @@ type FlowBridge(target: EndPoint voption) =
         else
             let mutable app = Span<byte>.Empty
             if session.TryBeginSourceClose(&app) then session.CommitSource(slot, 0, true)
+            else
+                // A full window delays the close; it must not drop it. Retried by
+                // FlushPendingCloses each service round, and cleared by drop.
+                closePending.Add slot |> ignore
 
     /// Start a non-blocking connect; return its first result.
     ///
@@ -216,6 +229,22 @@ type FlowBridge(target: EndPoint voption) =
 
     member _.Attach(s: Session) = session <- s
     member _.Active = active
+
+    /// Retry the FIN of every slot whose close could not be staged when its EOF was read, so
+    /// a full window delays a close instead of losing it.
+    member _.FlushPendingCloses() =
+        if closePending.Count > 0 then
+            let staged = ResizeArray<int>()
+            for slot in closePending do
+                let mutable app = Span<byte>.Empty
+                if session.TryBeginSourceClose(&app) then
+                    session.CommitSource(slot, 0, true)
+                    staged.Add slot
+            for slot in staged do closePending.Remove slot |> ignore
+
+    /// Slots waiting for their FIN to be staged. Grows when the local side closes while the
+    /// credit window is full; must not grow without bound in a healthy session.
+    member _.PendingCloses = closePending.Count
     member _.ReadCalls = readCalls
     member _.ReadBytes = readBytes
     member _.WouldBlock = wouldBlock

@@ -5,6 +5,8 @@
     <!-- NativeAOT only when a Linux RID is set. A bare `dotnet build` / `dotnet publish`
          (empty RID) stays JIT, matching the cross-build comment. -->
     <PublishAot Condition="$(RuntimeIdentifier.StartsWith('linux-'))">true</PublishAot>
+    <!-- Suppress third-party FSharp.Core summary trim warning; repo assemblies remain under nosinglewarnassembly and TreatWarningsAsErrors. -->
+    <NoWarn>$(NoWarn);IL2104</NoWarn>
     <InvariantGlobalization>true</InvariantGlobalization>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <ServerGarbageCollector>false</ServerGarbageCollector>

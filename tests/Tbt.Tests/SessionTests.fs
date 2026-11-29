@@ -142,6 +142,40 @@ type Pair(config: SessionConfig, paths: int, loss: float, seed: int, ?wrapClock:
         move client server + move server client
 
 [<Fact>]
+let ``an answered close is peer-confirmed on the closer and acknowledged on the peer`` () =
+    // `Closed` is one boolean; the recorded reason is what tells an operator that the peer
+    // agreed. A real pair over real paths answers the SESSION_CLOSE, so both ends must
+    // record the confirmed ending instead of the local fallback.
+    let pair = Pair(SessionConfig.defaults, 1, 0.0, 21)
+    Assert.Equal(CloseOutcome.NoneYet, pair.Client.CloseOutcome)
+    Assert.True(pair.Client.Close 0uy, "an open session must start a close transaction")
+    Assert.Equal(CloseOutcome.NoneYet, pair.Client.CloseOutcome)
+    let mutable rounds = 0
+    while not (pair.Client.Closed && pair.Server.Closed) && rounds < 400 do
+        pair.Round() |> ignore
+        rounds <- rounds + 1
+    Assert.True(pair.Client.Closed, "the closer must finish once the peer answers")
+    Assert.Equal(CloseOutcome.PeerConfirmed, pair.Client.CloseOutcome)
+    Assert.Equal(CloseOutcome.PeerResponseAcknowledged, pair.Server.CloseOutcome)
+
+[<Fact>]
+let ``a close whose frame never arrives ends as a local retry limit`` () =
+    // Blackout drops every client cell, so the SESSION_CLOSE is rendered - which is what
+    // stamps the retry clock - and then lost. Nothing may claim the peer agreed.
+    let pair = Pair(SessionConfig.defaults, 1, 0.0, 22)
+    pair.Blackout <- true
+    Assert.True(pair.Client.Close 0uy, "an open session must start a close transaction")
+    pair.Round() |> ignore          // render the CTRL frame into a cell that is dropped
+    Assert.Equal(CloseOutcome.NoneYet, pair.Client.CloseOutcome)
+    pair.Clock.Now <- pair.Clock.Now + 31_000_000_000L
+    let mutable rounds = 0
+    while not pair.Client.Closed && rounds < 50 do
+        pair.Round() |> ignore
+        rounds <- rounds + 1
+    Assert.True(pair.Client.Closed, "the retry limit did not end the close transaction")
+    Assert.Equal(CloseOutcome.RetryExhausted, pair.Client.CloseOutcome)
+
+[<Fact>]
 let ``both ends derive the same session from the handshake`` () =
     let pair = Pair(SessionConfig.defaults, 4, 0.0, 1)
     Assert.Equal(1344, pair.ClientParams.Symbol)

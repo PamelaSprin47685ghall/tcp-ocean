@@ -290,6 +290,69 @@ let ``custody ACK with pending FIN reserve retains mark until actual drain close
     Assert.Equal(0,flows.ReportsDue)
     Assert.Single(port.Closed) |> ignore
 
+// ---- S4: zombies that never finish ---------------------------------------------------
+
+/// A peer that drops a connection without a FIN leaves the slot Active for ever, because
+/// tryClose needs both RxDone and TxDone. Live, 55 such slots pinned their C0 of the shared
+/// credit pool: a live flow could never be promised more than C0 (64 KiB), the carrier receive
+/// buffer filled to 80-95 %, the peer's advertised window fell to 14-45 KiB and its cwnd to
+/// 1-2 MSS, and the downlink ran at 26-79 kbit/s instead of the netns matrix's 105 Mbit/s.
+[<Fact>]
+let ``reap reclaims a half-open flow that stopped making progress`` () =
+    let port = RecordingPort()
+    let flows = FlowTable(port, ZeroStore(), Action<uint64, int>(fun _ _ -> ()), CreditPolicy.defaults)
+    // Data arrives, the local application takes it, then both ends go silent: no FIN in
+    // either direction, so neither RxDone nor TxDone can ever be set by the normal path.
+    let e = { RealLength = 10; FlowSlot = 4uy; Flags = StreamFlags.Open
+              FlowGeneration = 1u; StreamOffset = 0UL }
+    Assert.True(flows.OnSource(0UL, 0, e))
+    flows.Pump 4
+    let f = flows.[4]
+    Assert.True(f.Active)
+    Assert.False(f.RxDone || f.TxDone)
+    let poolBefore = flows.PoolUsed
+    // The first sample only starts the clock: one look is not evidence of a zombie.
+    flows.Reap(1_000_000_000L, 60_000_000_000L)
+    Assert.True(f.Active)
+    Assert.Equal(0L, flows.Reaped)
+    // A full idle interval passes without a byte moving, so the slot goes back.
+    flows.Reap(62_000_000_000L, 60_000_000_000L)
+    Assert.False(f.Active)
+    Assert.Equal(1L, flows.Reaped)
+    Assert.True(flows.PoolUsed <= poolBefore)
+    Assert.Single(port.Closed) |> ignore
+
+/// Reaping must never cut a flow that is still moving bytes, nor one that still owes the local
+/// application reserved data: the first would break a slow download, the second would drop user
+/// bytes. Both are checked against the same idle rule the live reaper uses.
+[<Fact>]
+let ``reap never cuts a flow that is still moving bytes or holding reserved data`` () =
+    let port = RecordingPort()
+    let flows = FlowTable(port, ZeroStore(), Action<uint64, int>(fun _ _ -> ()), CreditPolicy.defaults)
+    // The first symbol of a flow must carry Open: that flag is what opens the rx side, and a
+    // data symbol without it is not a valid first source.
+    let source step offset length flags =
+        let e = { RealLength = length; FlowSlot = 5uy; Flags = flags
+                  FlowGeneration = 1u; StreamOffset = offset }
+        Assert.True(flows.OnSource(step, 0, e))
+        flows.Pump 5
+    source 0UL 0UL 10 StreamFlags.Open
+    flows.Reap(1_000_000_000L, 60_000_000_000L)
+    // A second source arrives well inside the interval: progress restarts the clock.
+    source 1UL 10UL 10 StreamFlags.None
+    flows.Reap(61_000_000_000L, 60_000_000_000L)
+    Assert.True(flows.[5].Active)
+    Assert.Equal(0L, flows.Reaped)
+    // Now the local socket stops taking bytes, so the reserve holds data owed to the
+    // application. That flow is not a candidate however long it idles.
+    port.WriteLimit <- 0
+    source 2UL 20UL 10 StreamFlags.None
+    Assert.True(flows.[5].Reserve.Count > 0)
+    flows.Reap(400_000_000_000L, 60_000_000_000L)
+    Assert.True(flows.[5].Active)
+    Assert.Equal(0L, flows.Reaped)
+    Assert.Empty(port.Closed)
+
 // ---- S3: segmented reserve ring and the fluid credit loop -----------------------------
 
 /// Zeroed symbols of one full session symbol: enough payload for a 1328-byte source.

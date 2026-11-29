@@ -6,17 +6,21 @@ open Tbt.Session
 
 [<Fact>]
 let ``slow custody bounds irrevocable credit until a complete window is released`` () =
-    let tracker = WindowGrantTracker(2)
-    Assert.Equal(8us, tracker.NextGrant 0UL)
-    Assert.Equal(8UL, tracker.PublishedLimit)
-    Assert.Equal(4us, tracker.NextGrant 4UL)
-    Assert.Equal(8UL, tracker.PublishedLimit)
-    Assert.Equal(0us, tracker.NextGrant 8UL)
-    Assert.Equal(8UL, tracker.SafeExclusive)
+    // Capacity 16 reserves a margin of 8 windows, so the grant span is 8 windows = 32 steps.
+    // A span of the full capacity used to be published, which authorized exactly as many
+    // windows as the decode pool holds: on a 5 %-loss uplink the pool then refused the next
+    // window and silently dropped its symbols. The span must stay below the capacity.
+    let tracker = WindowGrantTracker(16)
+    Assert.Equal(32us, tracker.NextGrant 0UL)
+    Assert.Equal(32UL, tracker.PublishedLimit)
+    Assert.Equal(28us, tracker.NextGrant 4UL)
+    Assert.Equal(32UL, tracker.PublishedLimit)
+    Assert.Equal(24us, tracker.NextGrant 8UL)
+    Assert.Equal(32UL, tracker.SafeExclusive)
     tracker.AdvanceCustody 4UL
-    Assert.Equal(12UL, tracker.SafeExclusive)
-    Assert.Equal(4us, tracker.NextGrant 8UL)
-    Assert.Equal(12UL, tracker.PublishedLimit)
+    Assert.Equal(36UL, tracker.SafeExclusive)
+    Assert.Equal(28us, tracker.NextGrant 8UL)
+    Assert.Equal(36UL, tracker.PublishedLimit)
 
 [<Fact>]
 let ``invalid acknowledgements and custody movements leave credit unchanged`` () =

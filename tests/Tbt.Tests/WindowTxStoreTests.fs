@@ -24,6 +24,46 @@ let ``step length is visible only after sealing and disappears on release`` () =
     Assert.True(tx.TryStepUsed(1UL).IsNone)
 
 [<Fact>]
+// Red contract: releasing acknowledged windows must not allocate a scratch list.
+let ``releasing acknowledged windows allocates no scratch list and keeps live ones`` () =
+    // Every acknowledged window goes through ReleaseThrough, and the common case frees one
+    // window while another is still in flight. A throwaway list per call is GC pressure on the
+    // weak endpoint, so the release must not allocate - while still releasing exactly the
+    // acknowledged window, keeping the live one usable, and obeying both fences.
+    let tx = WindowTxStore(32, 2)
+    for step in 0UL .. 3UL do
+        Assert.True(tx.TryWrite(step, 0, ReadOnlySpan(symbol (int step))))
+        Assert.True(tx.SealStep(step, 1))
+    Assert.True(tx.TryWrite(4UL, 0, ReadOnlySpan(symbol 5)))
+    Assert.True(tx.SealStep(4UL, 1))
+    // Warm the walk: the first call compiles the dictionary enumerator, a runtime cost.
+    tx.ReleaseThrough(0UL, true)
+    let before = GC.GetAllocatedBytesForCurrentThread()
+    tx.ReleaseThrough(4UL, true)
+    let freed = GC.GetAllocatedBytesForCurrentThread() - before
+    // Nothing may look cheap by skipping work: window 0 gone, window 1 intact.
+    Assert.Equal(0L, freed)
+    Assert.True(tx.TryStepUsed(0UL).IsNone)
+    Assert.Equal(ValueSome 1, tx.TryStepUsed(4UL))
+    Assert.Equal(1, tx.Count)
+    // Outstanding references: nothing released, and refusing must not allocate either.
+    let beforeFence = GC.GetAllocatedBytesForCurrentThread()
+    tx.ReleaseThrough(8UL, false)
+    let refused = GC.GetAllocatedBytesForCurrentThread() - beforeFence
+    Assert.Equal(0L, refused)
+    Assert.Equal(ValueSome 1, tx.TryStepUsed(4UL))
+    // A held reservation blocks release for the same reason.
+    let mutable slot = Span<byte>.Empty
+    Assert.True(tx.TryBeginWrite(8UL, 0, &slot))
+    let beforeHeld = GC.GetAllocatedBytesForCurrentThread()
+    tx.ReleaseThrough(12UL, true)
+    let held = GC.GetAllocatedBytesForCurrentThread() - beforeHeld
+    Assert.Equal(0L, held)
+    Assert.Equal(ValueSome 1, tx.TryStepUsed(4UL))
+    tx.CancelWrite()
+
+[<Fact>]
+// Red contract: a reserve blocks release (unchanged behaviour, re-anchored).
 let ``reserved source is invisible until commit and cancellation frees capacity`` () =
     let tx = WindowTxStore(32, 1)
     let mutable slot = Span<byte>.Empty

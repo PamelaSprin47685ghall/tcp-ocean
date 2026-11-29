@@ -110,53 +110,72 @@ type Decoder(count: int, symbolSize: int, maxBytes: int64) =
         xorInto (ReadOnlySpan(payload, srcOffset, symbolSize)) (Span(dst, dstOffset, symbolSize))
     let checkIndex index =
         if index < 0 || index >= count then invalidArg "index" "outside window"
+    /// Commit one independent row: publish its (already reduced) mask, copy the symbol bytes
+    /// into the pivot slot, and eliminate the pivot column from the other rows. `src` holds the
+    /// row in its reduced form - the reduced scratch buffer normally, or the caller's own bytes
+    /// for a systematic unit row, which is already its reduced form and needs no scratch copy.
+    member private this.Commit(pivot: int, rowMask: uint64, src: ReadOnlySpan<byte>) : AddOutcome =
+        masks.[pivot] <- rowMask
+        src.CopyTo(Span(payload, pivot * symbolSize, symbolSize))
+        // Two invariants hold after every commit, and after `Release`, which zeroes every
+        // mask:
+        //   E  a non-zero mask's lowest set bit is its own index;
+        //   O  an occupied column - a non-zero mask at that index - is zero in every other row.
+        // E survives because `rowMask`'s bits all sit at or above `pivot`, so toggling a lower
+        // row cannot clear that row's own pivot. O survives because forward elimination clears
+        // every occupied column from the mask it hands over, the loop below clears the new
+        // pivot from the rows that carried it, and `rowMask` holds no old occupied column.
+        // Together they make back substitution unreachable: it could only act on a solved
+        // column that another row still carries, which O forbids.
+        // E bounds this loop from above as well: a row whose lowest set bit is its own index
+        // can carry bit `pivot` only when that index lies below `pivot`, so rows at or above
+        // the pivot never match and the `i <> pivot` guard is unreachable. `pivot` 0 does no
+        // work at all.
+        let pivotBit = 1UL <<< pivot
+        for i = 0 to pivot - 1 do
+            if masks.[i] &&& pivotBit <> 0UL then
+                masks.[i] <- masks.[i] ^^^ rowMask
+                xorRow payload (i * symbolSize) (pivot * symbolSize)
+        rank <- rank + 1
+        Innovative
     /// Structural, atomic add. Scratch is the only line touched before the row
     /// is known to be independent; a contradiction leaves masks/payload/rank intact.
     member this.TryAdd(mask: uint64, data: ReadOnlySpan<byte>) : AddOutcome =
         if mask = 0UL || mask &&& ~~~allowed <> 0UL then Invalid
         elif data.Length <> symbolSize then Invalid
         else
-            data.CopyTo(Span scratch)
-            let mutable bits = mask
-            for i = 0 to count - 1 do
-                if bits &&& (1UL <<< i) <> 0UL && masks.[i] <> 0UL then
-                    bits <- bits ^^^ masks.[i]
-                    xorRow scratch 0 (i * symbolSize)
-            if bits = 0UL then
-                let mutable nonzero = false
-                let mutable j = 0
-                while not nonzero && j < symbolSize do
-                    if scratch.[j] <> 0uy then nonzero <- true
-                    j <- j + 1
-                if nonzero then Invalid else Duplicate
-            elif rank >= count then
-                OutOfCapacity
+            let pivot =
+                if mask &&& (mask - 1UL) = 0UL then int (BitOperations.TrailingZeroCount mask)
+                else -1
+            let slotMask = if pivot >= 0 then masks.[pivot] else 0UL
+            if pivot >= 0 && slotMask = 0UL then
+                // A systematic row's pivot is its own empty column, so elimination cannot touch
+                // it and the caller's bytes are already reduced. Pivot elimination still runs.
+                if rank < count then this.Commit(pivot, mask, data) else OutOfCapacity
+            elif pivot >= 0 && slotMask = mask then
+                // A repeat of a stored unit row: comparing the offer with the row asks the
+                // reduced path's question without the copy, the XOR or the second pass.
+                let offered: ReadOnlySpan<byte> = data
+                let stored = ReadOnlySpan<byte>(payload, pivot * symbolSize, symbolSize)
+                if MemoryExtensions.SequenceEqual<byte>(offered, stored) then Duplicate
+                else Invalid
             else
-                let pivot = BitOperations.TrailingZeroCount bits
-                masks.[pivot] <- bits
-                Array.Copy(scratch, 0, payload, pivot * symbolSize, symbolSize)
+                data.CopyTo(Span scratch)
+                let mutable bits = mask
                 for i = 0 to count - 1 do
-                    if i <> pivot && masks.[i] &&& (1UL <<< pivot) <> 0UL then
-                        masks.[i] <- masks.[i] ^^^ bits
-                        xorRow payload (i * symbolSize) (pivot * symbolSize)
-                rank <- rank + 1
-                // Back substitution: a column whose row just collapsed to its unit vector
-                // solves that column, and eliminating it from every row that still carries
-                // the bit can collapse further rows. Forward reduction alone cannot solve
-                // such columns at all (the lowest pivot always wins insertion), so without
-                // this cascade even a full-rank window can stay undecoded for ever — the
-                // parity burst of a wholly erased step then converges to nothing.
-                let mutable progress = true
-                while progress do
-                    progress <- false
-                    for col = 0 to count - 1 do
-                        if masks.[col] = (1UL <<< col) then
-                            for i = 0 to count - 1 do
-                                if i <> col && masks.[i] &&& (1UL <<< col) <> 0UL then
-                                    masks.[i] <- masks.[i] ^^^ (1UL <<< col)
-                                    xorRow payload (i * symbolSize) (col * symbolSize)
-                                    if masks.[i] = (1UL <<< i) then progress <- true
-                Innovative
+                    if bits &&& (1UL <<< i) <> 0UL && masks.[i] <> 0UL then
+                        bits <- bits ^^^ masks.[i]
+                        xorRow scratch 0 (i * symbolSize)
+                if bits = 0UL then
+                    // A dependent row is either a repeat or a contradiction. The framework search
+                    // is vectorised, allocates nothing and reports -1 only when every byte of the
+                    // reduced symbol is zero - the same test as the byte loop it replaces.
+                    if MemoryExtensions.IndexOfAnyExcept(Span<byte> scratch, 0uy) >= 0 then Invalid
+                    else Duplicate
+                elif rank >= count then
+                    OutOfCapacity
+                else
+                    this.Commit(BitOperations.TrailingZeroCount bits, bits, ReadOnlySpan scratch)
     /// Legacy signature. True when a new row was committed, false for a
     /// consistent dependent equation. Contradictions throw without state change.
     member this.Add(mask: uint64, data: byte[]) =
@@ -312,16 +331,18 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
         | _ -> false
 
     /// Drop every window whose id is at or below the acknowledged frontier.
+    ///
+    /// One pass, removing the current key while enumerating. Since .NET Core 3.0 `Remove` and
+    /// `Clear` are the documented exceptions to "no mutation during enumeration", and the
+    /// enumerator is a struct, so this releases without allocating a scratch list and without
+    /// keeping one resident either (measured on net10.0: 6 removals, 0 bytes). Nothing else
+    /// inside the loop touches `windows` - `decoder.Release()`, the reserved set and the free
+    /// stack are separate - so the two-pass form bought nothing but a buffer.
     member _.ReleaseThrough(ackWindow: uint64) =
-        let drop = ResizeArray<uint64>()
-        for KeyValue(id, _) in windows do
-            if id <= ackWindow then drop.Add id
-        for id in drop do
-            match windows.TryGetValue id with
-            | true, decoder ->
+        for KeyValue(id, decoder) in windows do
+            if id <= ackWindow then
                 used <- used - decoder.AllocatedBytes
                 decoder.Release()
                 if reserved.Contains decoder then free.Push decoder
                 windows.Remove id |> ignore
-            | _ -> ()
         if windows.Count = 0 then used <- 0L

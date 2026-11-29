@@ -1,3 +1,7 @@
+// `Trace` is process-global. This file shares the serial collection that already binds
+// `BridgeTests`, `FlowReportLifecycleTests` and `TraceLifecycleTests` in this assembly, so a
+// fixture that starts tracing cannot read another test's rows.
+[<Xunit.Collection("BridgeTests serial")>]
 module Tbt.Tests.UniqueRepairTests
 
 open System
@@ -301,6 +305,7 @@ type private CommitSpy(peer:Session, ?failCommit:bool) =
         member _.Watch(_,_) = ()
         member _.Receive(_) = ()
         member _.UnsentBytes=0
+        member _.CanBeginFrame = true
         member p.TryBeginFrame(frame:byref<Span<byte>>) =
             frame <- Span(buf,0,(p:>IPath).FrameLength)
             true
@@ -312,6 +317,75 @@ type private CommitSpy(peer:Session, ?failCommit:bool) =
             check (Meta.tryRead (ReadOnlySpan(buf,Layout.MetaOffset,Layout.MetaLength)) &m) "commit meta"
             cells.Add m
         member _.Close() = ()
+
+/// Consumer contract for a paced sender at a known per-tuple rate: every commit of a
+/// newly unique source symbol leaves one anonymous record, and an interval that only
+/// redraws already-unique identities leaves none.
+///
+/// Why this record has to exist: a paced arm at a known per-tuple rate can show every
+/// path near the bucket, a full source queue, and a repair-byte delta that matches the
+/// whole uplink — yet no event says whether newly unique source symbols still reached
+/// `CommitFrame` or the sender spent the bucket elsewhere. `RepairRendered` (15) and
+/// `WindowRepairRendered` (18) cover the repair side only, `Fill` (12) is the encoder,
+/// and `Send` (2) covers interactive steps only, so a bulk commit had no record.
+///
+/// Kind 21 `PacedSourceCommitted`, five columns `kind step path aux time`, with a
+/// deliberate shape:
+/// - `step` is always 0: the carrier holds the sealed frame as a bare span and cannot
+///   name the step without decoding it, so the record carries no step identity.
+/// - `path` is the `PathId` of the link that actually committed the frame.
+/// - `aux` is this commit's newly unique rendered-symbol delta (`UniqueRendered`
+///   after minus before), normally 1.
+/// It is written only for a paced carrier whose tuple rate is known (`tupleMbit > 0`),
+/// in the `charge = 2` branch, after `CommitFrame` returned, and only when the delta is
+/// positive. It says a source commit happened; it does not say the kernel accepted the
+/// bytes or the peer received them.
+[<Fact>]
+let ``paced commit of a new source symbol is recorded anonymously and repeats add none`` () =
+    let tmp = IO.Path.GetTempFileName()
+    Trace.start tmp
+    try
+        let f = ApiFixture(false)
+        let bridge = FlowBridge ValueNone
+        bridge.Attach f.Client
+        let carrier = SessionCarrier(f.Client, bridge, uplinkPace = true, tupleMbit = 4.0)
+        let path = CommitSpy(f.Server)
+        carrier.AddPath path
+        let pathId = int (path :> IPath).PathId
+        f.Add()
+        let rows () =
+            Trace.flush ()
+            IO.File.ReadAllLines tmp
+            |> Array.filter (fun l -> l.StartsWith "21 ")
+            |> Array.map (fun l -> l.Split ' ')
+            |> Array.filter (fun x -> x.Length >= 5)
+        let renderedBefore = f.Client.Tx.UniqueRendered
+        // No repair demand exists yet, so every dispatch here takes the source branch.
+        for _ in 1..3 do carrier.WriteBatch 1 |> ignore
+        let gained = f.Client.Tx.UniqueRendered - renderedBefore
+        Assert.True(gained > 0, "fixture committed no unique source symbol")
+        let first = rows ()
+        Assert.True(first.Length > 0, "a new source symbol reached CommitFrame with no kind-21 record")
+        Assert.True(first |> Array.forall (fun x -> x.[1] = "0"), "step must be anonymous (0)")
+        Assert.True(
+            first |> Array.forall (fun x -> x.[2] = string pathId),
+            "the record did not name the committing path")
+        let total = first |> Array.sumBy (fun x -> int64 (int x.[3]))
+        Assert.True(total >= 0L, "aux must be a non-negative count")
+        Assert.Equal(gained, total)
+        // The peer keeps naming the same hole; the existing paced theory pins that this
+        // storm renders no new identity, so any record here would claim progress falsely.
+        let afterFirst = f.Client.Tx.UniqueRendered
+        for _ in 1..64 do
+            f.Expire()
+            f.Client.Tx.OnNack(0UL, 1, 1, 0UL)
+            for _ in 1..4 do carrier.WriteBatch 1 |> ignore
+        Assert.Equal(afterFirst, f.Client.Tx.UniqueRendered)
+        Assert.Equal(first.Length, (rows ()).Length)
+        carrier.Close()
+    finally
+        Trace.stop ()
+        try IO.File.Delete tmp with _ -> ()
 
 [<Theory>]
 [<InlineData(false)>]

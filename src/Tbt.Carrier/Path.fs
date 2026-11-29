@@ -33,6 +33,10 @@ type IPath =
     /// Kernel unsent bytes for two-pass gating (spec 3.14): 0 = empty, -1 = unknown.
     /// TUN paths report 0 so the first pass keeps the existing send checks.
     abstract UnsentBytes: int
+    /// True when TryBeginFrame would take a frame now, judged without side effects. A
+    /// caller must ask this before admitting a path: admitting and then failing began
+    /// beginfail at 97 % of gate1 on a live 5 %-loss run and crowded out healthy carriers.
+    abstract CanBeginFrame: bool
     /// The frame area of the next send, when the path takes one more frame now.
     abstract TryBeginFrame: frame: byref<Span<byte>> -> bool
     /// Send the frame begun last.

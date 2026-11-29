@@ -5,12 +5,39 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${OUT:-$ROOT/artifacts/publish/Tbt.NativeLib/linux-x64}"
 CLI_OUT="${CLI_OUT:-$ROOT/artifacts/publish/Tbt.Cli/linux-x64}"
-export DOTNET_ROOT="${DOTNET_ROOT:-/home/box/.dotnet}"
-export PATH="$DOTNET_ROOT:$PATH"
+# Resolve DOTNET_ROOT portably: honour an explicit choice, else derive it from
+# the dotnet on PATH, else fall back to $HOME/.dotnet when that directory exists.
+if [[ -z "${DOTNET_ROOT:-}" ]]; then
+  if command -v dotnet >/dev/null 2>&1; then
+    DOTNET_ROOT="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+  elif [[ -d "$HOME/.dotnet" ]]; then
+    DOTNET_ROOT="$HOME/.dotnet"
+  fi
+fi
+if [[ -n "${DOTNET_ROOT:-}" ]]; then
+  export DOTNET_ROOT
+  export PATH="$DOTNET_ROOT:$PATH"
+fi
 WORKDIR=$(mktemp -d /tmp/tbt-e2e.XXXXXX)
+terminate_pid() {
+  local pid="${1:-}" label="${2:-child}"
+  [[ -z "$pid" ]] && return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  local i=0 st
+  while (( i < 200 )); do
+    if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" 2>/dev/null || true; return 0; fi
+    st=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+    if [[ -z "$st" || "$st" == Z* ]]; then wait "$pid" 2>/dev/null || true; return 0; fi
+    sleep 0.05
+    i=$((i+1))
+  done
+  echo "terminate_pid: $label ignored SIGTERM; sending SIGKILL" >&2
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
 cleanup() {
-  if [[ -n "${SERVER_PID:-}" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi
-  if [[ -n "${ECHO_PID:-}" ]]; then kill "$ECHO_PID" 2>/dev/null || true; fi
+  terminate_pid "${SERVER_PID:-}" server
+  terminate_pid "${ECHO_PID:-}" echo
   rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
@@ -19,8 +46,11 @@ dotnet publish "$ROOT/src/Tbt.NativeLib/Tbt.NativeLib.csproj" \
     -c Release -r linux-x64 \
     -p:PublishAot=true -p:NativeLib=Shared \
     -o "$OUT"
+# The e2e server is a local test fixture; a JIT build is sufficient and avoids
+# the FSharp.Core trim warning that only affects the shipped AOT artifact.
 dotnet publish "$ROOT/src/Tbt.Cli/Tbt.Cli.fsproj" \
     -c Release -r linux-x64 \
+    -p:PublishAot=false \
     -o "$CLI_OUT"
 
 if [[ -f "$OUT/tbt.so" && ! -f "$OUT/libtbt.so" ]]; then

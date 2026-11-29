@@ -13,6 +13,10 @@
 
 static int protect_hits;
 
+/* A valid 32-byte PSK for negative v2 argument checks. Contents are irrelevant;
+ * only the pointer and the length participate in tbt_start argument validation. */
+static const unsigned char valid_psk[32] = { 1 };
+
 static int32_t on_protect(int32_t fd, void *ctx)
 {
     (void)ctx;
@@ -44,6 +48,45 @@ int main(void)
     if (set_nonblock(sv[0]) < 0 || set_nonblock(sv[1]) < 0) {
         perror("fcntl");
         return 1;
+    }
+
+    /* v2 without TBT_FLAG_SMOKE promises a real client. Invalid server_port
+     * and PSK length must fail with TBT_ERR_ARGS and leave the ABI stopped,
+     * not fall back to a local smoke/TUN loop that reports success. */
+    memset(&cfg, 0, sizeof cfg);
+    cfg.version = TBT_CONFIG_VERSION;
+    cfg.flags = 0;
+    cfg.protect = on_protect;
+    cfg.server_port = 0;
+    cfg.psk = valid_psk;
+    cfg.psk_len = 32;
+    rc = tbt_start(sv[0], &cfg);
+    if (rc != TBT_ERR_ARGS) {
+        fprintf(stderr, "invalid server_port accepted: %d\n", rc);
+        return 8;
+    }
+    n = tbt_stats(buf, (int32_t)sizeof buf);
+    if (n < 0 || strstr(buf, "state=stopped") == NULL) {
+        fprintf(stderr, "invalid server_port did not leave state=stopped\n");
+        return 9;
+    }
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.version = TBT_CONFIG_VERSION;
+    cfg.flags = 0;
+    cfg.protect = on_protect;
+    cfg.server_port = 443;
+    cfg.psk = valid_psk;
+    cfg.psk_len = 31;
+    rc = tbt_start(sv[0], &cfg);
+    if (rc != TBT_ERR_ARGS) {
+        fprintf(stderr, "invalid psk_len accepted: %d\n", rc);
+        return 10;
+    }
+    n = tbt_stats(buf, (int32_t)sizeof buf);
+    if (n < 0 || strstr(buf, "state=stopped") == NULL) {
+        fprintf(stderr, "invalid psk_len did not leave state=stopped\n");
+        return 11;
     }
 
     memset(&cfg, 0, sizeof cfg);

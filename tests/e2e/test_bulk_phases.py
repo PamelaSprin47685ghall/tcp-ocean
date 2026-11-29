@@ -26,6 +26,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -415,6 +416,9 @@ class AcrossARealTransfer(unittest.TestCase):
         for line in lines:
             kv = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
             recs[kv["role"]] = kv
+        # Raw lines stay reachable: a field name in a parsed dict says nothing about whether
+        # the line was complete.
+        self.last_lines = lines
         return rc, recs
 
     def test_both_ends_record_their_own_phases_and_are_comparable(self):
@@ -456,6 +460,175 @@ class AcrossARealTransfer(unittest.TestCase):
         self.assertEqual(client["stopped"], "1")
         self.assertIn("stop_ns", client)
         self.assertNotIn("eof_ns", client)
+
+
+class SenderTerminalOutcome(AcrossARealTransfer):
+    """The record says how the send ended, not merely that a loop ran.
+
+    The generator loop and the local half-close are two different events with two
+    different failures. A record that only says "the loop returned" cannot tell a
+    completed pass from one whose final block was still in `send` when the caller was
+    killed, and it cannot tell a delivered stream from one whose local SHUT_WR failed.
+    """
+
+    def _server_line(self):
+        return next(l for l in self.last_lines if l.startswith("role=server"))
+
+    def _patch_server_half_close(self):
+        """Fail SHUT_WR only on the accepted (server) socket.
+
+        The guard is the local port: an accepted socket on this listener carries the
+        server port, while the client's socket does not. Patching the type is therefore
+        safe for the client's own calls, which still reach the real method.
+        """
+        real = socket.socket.shutdown
+        port = self.port
+
+        def guarded(sock, how):
+            try:
+                local = sock.getsockname()[1]
+            except OSError:
+                local = None
+            if local == port:
+                raise OSError("half-close gone")
+            return real(sock, how)
+
+        return mock.patch.object(socket.socket, "shutdown", guarded)
+
+    def test_a_clean_transfer_records_a_returned_generator_and_a_closed_half(self):
+        rc, recs = self._run(1)
+        self.assertEqual(rc, 0)
+        server = recs["server"]
+        self.assertTrue(echo.record_intact(self._server_line()),
+                        "the terminal record must be one whole line")
+        self.assertEqual("returned", server.get("generator"), server)
+        self.assertEqual("ok", server.get("shutdown"), server)
+
+    def test_a_failed_local_half_close_is_not_recorded_as_success(self):
+        # Nothing about the peer changes here: the server generated its seconds and only
+        # its own SHUT_WR failed. That must read as a failed half-close with a returned
+        # generator, never as a clean finish.
+        with self._patch_server_half_close():
+            rc, recs = self._run(1)
+        self.assertEqual(rc, 0)
+        server = recs["server"]
+        self.assertTrue(echo.record_intact(self._server_line()))
+        self.assertEqual("returned", server.get("generator"), server)
+        self.assertEqual("OSError", server.get("shutdown"), server)
+
+    def test_a_failed_generator_is_not_mistaken_for_a_failed_half_close(self):
+        # The generator raising means no completion was ever reported; the half-close can
+        # still succeed. These two columns must move independently.
+        with mock.patch.object(echo, "run_generator", side_effect=OSError("generator gone")):
+            rc, recs = self._run(1)
+        self.assertEqual(rc, 0)
+        server = recs["server"]
+        self.assertTrue(echo.record_intact(self._server_line()))
+        self.assertEqual("OSError", server.get("generator"), server)
+        self.assertEqual("ok", server.get("shutdown"), server)
+
+
+class UplinkTerminalOutcome(unittest.TestCase):
+    """The uplink client record separates three events that a timeout conflates.
+
+    A `bulk up` run that stalls on the 8-byte reply has three candidate boundaries:
+    the local generator stopped, the half-close was attempted, and the reply arrived
+    or did not. The `down` branch already records its own phases; the `up` branch
+    builds no record at all, so a live stall cannot say which boundary was crossed.
+
+    This contract asks for the same record on the same monotonic clock:
+
+      * `write_done_ns` - taken after the generation loop's last `sendall` returned,
+        so it is real write completion, not the requested duration;
+      * `shutdown` - `ok` or the OSError class name, recorded after the attempt;
+      * `reply` - `ok` once all 8 bytes arrived, `timeout` when the wait expired;
+      * `reply_ns` only with `ok`, so a timeout can never be read as an arrival.
+
+    With the switch off the transfer is unchanged and no file is written.
+    """
+
+    # Reuse the real-loopback fixture without inheriting that class's down-path tests.
+    setUp = AcrossARealTransfer.setUp
+    tearDown = AcrossARealTransfer.tearDown
+
+    def _run_up(self, seconds=0.1, patch_recv=None):
+        old = os.environ.get("BULK_PHASE_TRACE")
+        td = tempfile.TemporaryDirectory()
+        path = os.path.join(td.name, "phases.log")
+        os.environ["BULK_PHASE_TRACE"] = path
+        self.raised = None
+        try:
+            with redirect_stdout(io.StringIO()):
+                if patch_recv is not None:
+                    with mock.patch.object(echo, "recv_exact", side_effect=patch_recv):
+                        echo.bulk("127.0.0.1", self.port, "up", seconds)
+                else:
+                    echo.bulk("127.0.0.1", self.port, "up", seconds)
+        except (socket.timeout, EOFError) as exc:
+            # A timeout is a real transfer failure and `bulk` must still raise it. The record
+            # is written before the re-raise, so the assertions below read a real boundary
+            # instead of a swallowed error.
+            self.raised = exc
+        finally:
+            if old is None:
+                os.environ.pop("BULK_PHASE_TRACE", None)
+            else:
+                os.environ["BULK_PHASE_TRACE"] = old
+        try:
+            lines = [l for l in Path(path).read_text().splitlines() if l.strip()]
+        finally:
+            td.cleanup()
+        recs = {}
+        for line in lines:
+            kv = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+            if "role" in kv:
+                recs[kv["role"]] = kv
+        return recs
+
+    def test_uplink_record_separates_write_close_and_reply(self):
+        recs = self._run_up()
+        self.assertIn("client", recs, "the uplink branch wrote no phase record")
+        client = recs["client"]
+        for key in ("write_done_ns", "shutdown", "reply"):
+            self.assertIn(key, client)
+        self.assertEqual("ok", client["shutdown"])
+        self.assertEqual("ok", client["reply"])
+        self.assertIn("reply_ns", client)
+        self.assertLessEqual(int(client["write_done_ns"]), int(client["reply_ns"]),
+                             "the reply cannot precede the local last write")
+
+    def test_uplink_record_names_a_silent_peer_as_a_timeout(self):
+        # The peer accepts the upload but never sends the count back: the 8-byte wait
+        # must end as `reply=timeout`, not as a missing record and not as `ok`.
+        recs = self._run_up(patch_recv=socket.timeout("no reply"))
+        self.assertIsInstance(self.raised, socket.timeout,
+                              "the 8-byte timeout must still propagate")
+        self.assertIn("client", recs)
+        client = recs["client"]
+        self.assertEqual("timeout", client.get("reply"), client)
+        self.assertNotIn("reply_ns", client, "a timeout must not carry an arrival reading")
+
+    def test_uplink_record_names_a_short_reply_then_eof(self):
+        recs = self._run_up(patch_recv=EOFError("short read"))
+        self.assertIsInstance(self.raised, EOFError,
+                              "the short-reply EOFError must still propagate")
+        client = recs["client"]
+        self.assertEqual("EOFError", client.get("reply"), client)
+        self.assertIn("reply_end_ns", client)
+        self.assertNotIn("reply_ns", client,
+                         "an incomplete reply must not carry an arrival reading")
+
+    def test_uplink_record_off_leaves_no_file_and_no_change(self):
+        old = os.environ.pop("BULK_PHASE_TRACE", None)
+        td = tempfile.TemporaryDirectory()
+        try:
+            with redirect_stdout(io.StringIO()):
+                echo.bulk("127.0.0.1", self.port, "up", 0.1)
+            self.assertEqual([], os.listdir(td.name))
+        finally:
+            if old is not None:
+                os.environ["BULK_PHASE_TRACE"] = old
+            td.cleanup()
 
 
 def _free_port():

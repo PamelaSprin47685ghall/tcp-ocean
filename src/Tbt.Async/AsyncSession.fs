@@ -111,6 +111,7 @@ type AsyncSessionCoordinator(carrier: SessionCarrier, clock: CachedClock, ?polle
     let mutable settleOwner = 0
     let mutable beforeWait: Poller -> unit = fun _ -> ()
     let mutable beforeService: Poller -> unit = fun _ -> ()
+    let mutable onOwnerExit: unit -> unit = ignore
     let stoppedSignal = new ManualResetEventSlim(false)
     let mutable statsEveryMs = 0L
     let mutable onStats: unit -> unit = ignore
@@ -230,6 +231,7 @@ type AsyncSessionCoordinator(carrier: SessionCarrier, clock: CachedClock, ?polle
                 (try carrier.Session.Fail("loop: " + ex.GetType().Name + ": " + ex.Message)
                  with _ -> ())
         finally
+            (try onOwnerExit() with _ -> ())
             (try carrier.Close() with ex ->
                 // A failed close must not kill the release below, and the session must still say
                 // so: the paths it did not close hold pooled buffers.
@@ -278,6 +280,11 @@ type AsyncSessionCoordinator(carrier: SessionCarrier, clock: CachedClock, ?polle
     member _.BeforeService
         with get () = beforeService
         and set (value: Poller -> unit) = beforeService <- value
+
+    /// Called before the owner releases its carrier and publishes Stopped.
+    member _.OnOwnerExit
+        with get () = onOwnerExit
+        and set (value: unit -> unit) = onOwnerExit <- value
 
     /// Start the session thread. Idempotent while the loop exists; one-shot for the coordinator.
     ///

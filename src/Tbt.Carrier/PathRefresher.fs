@@ -32,6 +32,9 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
     /// third of the healthy median while it still had a backlog. A single RTT spike
     /// must not kill a path; a carrier policer that stays slow must be replaced.
     let slowStreak = Dictionary<uint16, int>()
+    /// Last TCP_INFO sample timestamp counted per id. A cached snapshot reread on
+    /// a later tick carries the same SampledNs and is not new evidence.
+    let slowSeen = Dictionary<uint16, int64>()
     let slowZombieSamples = 3
     let mutable lastTickNs = 0L
     let mutable lastRotateNs = 0L
@@ -67,6 +70,7 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
         joinedAt.Remove id |> ignore
         dueAt.Remove id |> ignore
         slowStreak.Remove id |> ignore
+        slowSeen.Remove id |> ignore
 
     /// Ids to re-JOIN now: present, not already refreshing, older than maxAge, oldest
     /// first; at most perTick per tick (perTickIdle while the session is idle) and
@@ -111,7 +115,7 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
         else
             lastTickNs <- nowNs
             let room = min perTick (maxInFlight - inFlight.Count)
-            if room <= 0 || paths.Length = 0 then Array.empty
+            if paths.Length = 0 then Array.empty
             else
                 // Compute median positive delivery rate among valid peers.
                 let rates = ResizeArray<int64>(paths.Length)
@@ -123,7 +127,18 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                     else
                         rates.Sort()
                         rates.[rates.Count / 2]
-                let cands = ResizeArray<struct (int64 * uint16)>()
+                // Ids that left the path set must not keep bookkeeping alive.
+                if slowSeen.Count > paths.Length then
+                    let live = HashSet<uint16>()
+                    for i in 0 .. paths.Length - 1 do
+                        let struct (id, _) = paths.[i]
+                        live.Add id |> ignore
+                    let gone = ResizeArray<uint16>()
+                    for k in slowSeen.Keys do
+                        if not (live.Contains k) then gone.Add k
+                    for k in gone do slowSeen.Remove k |> ignore
+                // A full refresh budget prevents admission, not observation.
+                let mutable cands = ValueNone
                 for i in 0 .. paths.Length - 1 do
                     let struct (id, h) = paths.[i]
                     if not (inFlight.Contains id) then
@@ -136,26 +151,41 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                             // RTT sample so "not yet measured" is not treated as dead.
                             let stalled =
                                 medRate > 0L && h.DeliveryRate = 0L && demand && h.RttUs > 0u
+                            // A clean path is not collapsed because one 5 s sample fell below
+                            // the peer median: a policer holds a mature path low with no loss,
+                            // and replacing its 5-tuple resets cwnd, minRtt and repair state
+                            // mid-transfer. The slow streak below still replaces a path that
+                            // stays slow on repeated samples.
+                            let clean = h.RetransRate < 0.05 && h.CaState < 4uy
                             let collapsedRate =
                                 medRate > 0L && h.DeliveryRate > 0L
-                                && h.DeliveryRate * 4L < medRate && demand
+                                && h.DeliveryRate * 4L < medRate && demand && not clean
                             // A carrier policer can hold a mature path at a low positive
                             // rate with no loss. Grace after repeated samples only; one
                             // transient jitter cannot evict a path.
                             let slowNow =
                                 h.Valid && medRate > 0L && h.DeliveryRate > 0L
                                 && h.DeliveryRate < medRate / 3L && demand && h.RttUs > 0u
+                            // Only a newer sample is evidence: a cached snapshot repeated on
+                            // a later tick must neither advance nor reset the streak.
+                            let fresh =
+                                h.SampledNs > 0L
+                                && (match slowSeen.TryGetValue id with
+                                    | true, seen -> h.SampledNs > seen
+                                    | _ -> true)
+                            if fresh then slowSeen.[id] <- h.SampledNs
+                            let prior =
+                                match slowStreak.TryGetValue id with
+                                | true, n -> n
+                                | _ -> 0
                             let streak =
-                                if slowNow then
-                                    let prior =
-                                        match slowStreak.TryGetValue id with
-                                        | true, n -> n
-                                        | _ -> 0
-                                    prior + 1
+                                if not fresh then prior
+                                elif slowNow then min slowZombieSamples (prior + 1)
                                 else 0
                             if streak = 0 then slowStreak.Remove id |> ignore
                             else slowStreak.[id] <- streak
-                            let zombie = slowNow && not collapsedRate && streak >= slowZombieSamples
+                            let zombie =
+                                slowNow && not collapsedRate && streak >= slowZombieSamples
                             let degraded =
                                 h.Valid
                                 && (h.CaState >= 4uy
@@ -163,7 +193,7 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                                     || stalled
                                     || collapsedRate
                                     || zombie)
-                            if degraded then
+                            if room > 0 && degraded then
                                 // Lower severity score goes first: Loss, then zero-rate
                                 // backlog, then high-retrans, then collapsed/zombie slow rate.
                                 let severity =
@@ -171,16 +201,25 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                                     elif stalled then 500_000L
                                     elif h.RetransRate >= 0.45 then 1_000_000L - int64 (h.RetransRate * 1000.0)
                                     else 2_000_000L + h.DeliveryRate
-                                cands.Add(struct (severity, id))
+                                let items =
+                                    match cands with
+                                    | ValueSome items -> items
+                                    | ValueNone ->
+                                        let items = ResizeArray<struct (int64 * uint16)>()
+                                        cands <- ValueSome items
+                                        items
+                                items.Add(struct (severity, id))
                         | true, _ -> ()
-                        | _ ->
+                        | _ when room > 0 ->
                             joinedAt.[id] <- nowNs
                             dueAt.[id] <- nowNs + ageFor ()
-                if cands.Count = 0 then Array.empty
-                else
-                    cands.Sort(fun (struct (a, x)) (struct (b, y)) -> if a <> b then compare a b else compare x y)
-                    let n = min room cands.Count
-                    let out = Array.init n (fun i -> let struct (_, id) = cands.[i] in id)
+                        | _ -> ()
+                match cands with
+                | ValueNone -> Array.empty
+                | ValueSome items ->
+                    items.Sort(fun (struct (a, x)) (struct (b, y)) -> if a <> b then compare a b else compare x y)
+                    let n = min room items.Count
+                    let out = Array.init n (fun i -> let struct (_, id) = items.[i] in id)
                     for id in out do inFlight.Add id |> ignore
                     started <- started + int64 n
                     out
@@ -256,24 +295,47 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
 /// way: the initial JOINs right after the handshake, or rejoins after a mass reset
 /// (the server keeps the session --no-path-grace-s). Exiting while JOINs are in
 /// flight threw away a live session 3 s after "session up" (bench fr13 ERRs).
+/// Why the empty-path watch wants to exit. The rules differ in what they say
+/// afterwards: no JOIN activity for exitNs means nothing was being attempted,
+/// while the cap means attempts were in flight but never landed. Only the
+/// terminal log line depends on the distinction.
+[<Struct>]
+type NoPathExitReason =
+    | NoneYet
+    | NoJoinsIdleExpired
+    | AbsoluteCapReached
+
 /// Exit after exitNs with no path and no JOIN in flight, or after capNs with no path.
 [<Sealed>]
 type NoPathWatch(exitNs: int64, capNs: int64) =
     let mutable watching = false
     let mutable since = 0L
     let mutable lastBusy = 0L
-    /// Call on every housekeeping pass; true when the client should exit.
-    member _.ShouldExit(nowNs: int64, noPath: bool, joinsInFlight: int) =
+    /// One state transition for both faces below, so one observation can never
+    /// advance the watch twice.
+    member private _.Step(nowNs: int64, noPath: bool, joinsInFlight: int) =
         if not noPath then
             watching <- false
-            false
+            NoPathExitReason.NoneYet
         else
             if not watching then
                 watching <- true
                 since <- nowNs
                 lastBusy <- nowNs
             if joinsInFlight > 0 then lastBusy <- nowNs
-            nowNs - lastBusy >= exitNs || (capNs > 0L && nowNs - since >= capNs)
+            // Cap first when both rules close on one call. The label is not a
+            // cause: the cap is a time limit and says nothing about whether an
+            // attempt was in flight, and the idle rule only says this watch saw
+            // no attempt activity - neither explains why the paths went away.
+            if capNs > 0L && nowNs - since >= capNs then NoPathExitReason.AbsoluteCapReached
+            elif nowNs - lastBusy >= exitNs then NoPathExitReason.NoJoinsIdleExpired
+            else NoPathExitReason.NoneYet
+    /// Call on every housekeeping pass; true when the client should exit.
+    member this.ShouldExit(nowNs: int64, noPath: bool, joinsInFlight: int) =
+        this.Step(nowNs, noPath, joinsInFlight) <> NoPathExitReason.NoneYet
+    /// The same transition, keeping the reason for the exit log.
+    member this.Evaluate(nowNs: int64, noPath: bool, joinsInFlight: int) : NoPathExitReason =
+        this.Step(nowNs, noPath, joinsInFlight)
     /// True while the list is empty (the caller keeps a timer wake running).
     member _.Watching = watching
 

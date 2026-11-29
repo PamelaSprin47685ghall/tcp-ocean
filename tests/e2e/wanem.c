@@ -56,22 +56,25 @@
 
 enum { MODE_SHAPER = 0, MODE_POLICER = 1 };
 enum { LOSS_BEFORE = 0, LOSS_AFTER = 1 };
+enum { ACK_SHADOW_OFF = 0, ACK_SHADOW_TO_FAR = 1 };
 
 typedef struct {
     double owd_ms, jitter_ms, rate_mbit, loss, ge_p, ge_r, ge_1h, ge_1k, out_ms, out_every_s;
     long limit; uint64_t seed; long drop_synack;
     double tuple_mbit; long tuple_bucket_bytes;
     int tuple_mode;   /* MODE_SHAPER or MODE_POLICER */
+    int tuple_dirs;   /* bit0 = to_far (uplink), bit1 = to_near (downlink); 3 = both */
     int loss_point;   /* LOSS_BEFORE or LOSS_AFTER */
     long write_queue; /* pending-write cap (EAGAIN) */
     /* 0 = use rate_mbit. to_far is uplink (not 10.200.1.0/24); to_near is downlink. */
     double rate_to_far_mbit, rate_to_near_mbit;
+    int tuple_ack_shadow; /* ACK_SHADOW_OFF or ACK_SHADOW_TO_FAR */
 } cfg_t;
 
 typedef struct {
     double tx_free_ns;
     int ge_bad;
-    uint64_t in, out, drop_loss, drop_out, drop_limit, drop_tuple;
+    uint64_t in, out, drop_loss, drop_out, drop_limit, drop_tuple, ack_shadow;
     uint64_t write_attempt, write_ok, write_retry, write_error_drop;
 } dir_t;
 
@@ -196,9 +199,32 @@ static tuple_t *tuple_get(uint32_t sip, uint32_t dip, uint16_t sp, uint16_t dp, 
  * Charge from that virtual time, not from max(next_free, now): clamping to now cancelled the burst.
  * Returns 0 and writes the earliest time this packet may enter the shared link;
  * returns -1 if a policer drops it (drop_tuple already counted). */
-static int tuple_accept(const unsigned char *pkt, int n, uint64_t tn, uint64_t *ready_out) {
+/* Complete, unfragmented IPv4/TCP ACK with no payload and no SYN/FIN/RST.
+ * DF is allowed; zero offset forbids non-first fragments and MF forbids first fragments. */
+static int plain_tcp_ack(const unsigned char *p, int n) {
+    if (n < 40 || (p[0] >> 4) != 4) return 0;
+    int ihl = (p[0] & 15) * 4;
+    if (ihl < 20 || n < ihl + 20) return 0;
+    if ((((p[6] << 8) | p[7]) & 0x3fff) != 0) return 0;
+    if (p[9] != 6 || ((p[2] << 8) | p[3]) != n) return 0;
+    int doff = (p[ihl + 12] >> 4) * 4;
+    if (doff < 20 || ihl + doff > n) return 0;
+    uint8_t f = p[ihl + 13];
+    return (f & 0x10) != 0 && (f & (0x02 | 0x01 | 0x04)) == 0 && n == ihl + doff;
+}
+
+/* shadow_out is optional. -1 is a real policer drop; a would-drop plain ACK may be
+ * admitted with shadow=1 only by the explicit to_far opt-in, with no token charge. */
+static int tuple_accept_ex(const unsigned char *pkt, int n, uint64_t tn, int di,
+                           uint64_t *ready_out, int *shadow_out) {
+    if (shadow_out) *shadow_out = 0;
     uint32_t sip, dip; uint16_t sp, dp; uint8_t proto;
     if (C.tuple_mbit <= 0) { *ready_out = tn; return 0; }
+    /* Direction scope. A bypassed direction does no bucket work at all: no table entry, no
+     * charge, no debt. That is the only honest way to isolate "the feedback direction is
+     * policed" - raising the rate instead would still write next_free_ns and carry the
+     * skipped traffic as a future debt. Shared-link pacing below is untouched. */
+    if (!(C.tuple_dirs & (1 << di))) { *ready_out = tn; return 0; }
     if (parse_tuple(pkt, n, &sip, &dip, &sp, &dp, &proto) < 0) { *ready_out = tn; return 0; }
     tuple_t *e = tuple_get(sip, dip, sp, dp, proto, tn);
     if (!e) { *ready_out = tn; return 0; }
@@ -216,7 +242,15 @@ static int tuple_accept(const unsigned char *pkt, int n, uint64_t tn, uint64_t *
         double tokens = 0;
         if (virt <= tn && rate_bps > 0)
             tokens = (double)(tn - virt) * rate_bps / 8.0 / 1e9;
-        if (tokens + 1e-9 < (double)n) return -1;
+        if (tokens + 1e-9 < (double)n) {
+            if (di == 0 && C.tuple_ack_shadow == ACK_SHADOW_TO_FAR &&
+                shadow_out && plain_tcp_ack(pkt, n)) {
+                *shadow_out = 1;
+                *ready_out = tn;
+                return 0;
+            }
+            return -1;
+        }
     }
     uint64_t ser = (rate_bps > 0) ? (uint64_t)(n * 8.0 / rate_bps * 1e9) : 0;
     e->next_free_ns = virt + ser;
@@ -227,6 +261,19 @@ static int tuple_accept(const unsigned char *pkt, int n, uint64_t tn, uint64_t *
         *ready_out = tn;
     }
     return 0;
+}
+
+/* The one admission helper for both the live reader and the schedule test, so the two
+ * cannot disagree about a drop or a shadow admission. Confined here on purpose: one
+ * place increments drop_tuple and ack_shadow. Returns -1 for a real drop, 1 only for a
+ * plain ACK admitted by the to_far opt-in, 0 for an ordinary admission. */
+static int admit_packet(dir_t *d, const unsigned char *pkt, int n, uint64_t tn, int di,
+                        uint64_t *ready_out) {
+    int shadow = 0;
+    int r = tuple_accept_ex(pkt, n, tn, di, ready_out, &shadow);
+    if (r < 0) { d->drop_tuple++; return -1; }
+    if (shadow) d->ack_shadow++;
+    return shadow;
 }
 
 static int lost(dir_t *d, uint64_t t) {
@@ -302,12 +349,17 @@ static const char *err_class(void) {
 }
 
 static void wq_push(unsigned char *buf, uint32_t len, uint32_t seq) {
+    /* The top bit of seq names the direction, exactly as in write_one and
+     * flush_pending. A packet dropped here must be counted or the conservation
+     * check (in == out + drop) silently loses it. */
+    int di = (int)(seq >> 31);
+    dir_t *d = &D[di];
     if (wqn == wq_cap) {
         long cap = wq_cap ? wq_cap * 2 : 64;
         if (cap > WQ_MAX) cap = WQ_MAX;
-        if (cap <= wq_cap) { free(buf); return; }
+        if (cap <= wq_cap) { d->write_error_drop++; free(buf); return; }
         wpending_t *n = realloc(wq, (size_t)cap * sizeof *wq);
-        if (!n) { free(buf); return; }
+        if (!n) { d->write_error_drop++; free(buf); return; }
         wq = n; wq_cap = cap;
     }
     wq[wqn].buf = buf; wq[wqn].len = len; wq[wqn].seq = seq; wqn++;
@@ -416,31 +468,36 @@ static void write_stats(const char *path) {
     if (!s) return;
     for (int i = 0; i < 2; i++) {
         fprintf(s, "%s in %llu out %llu drop_loss %llu drop_outage %llu drop_limit %llu drop_tuple %llu"
-                    " write_attempt %llu write_ok %llu write_retry %llu write_error_drop %llu\n",
+                    " write_attempt %llu write_ok %llu write_retry %llu write_error_drop %llu ack_shadow %llu\n",
                 i ? "to_near" : "to_far",
                 (unsigned long long)D[i].in, (unsigned long long)D[i].out,
                 (unsigned long long)D[i].drop_loss, (unsigned long long)D[i].drop_out,
                 (unsigned long long)D[i].drop_limit, (unsigned long long)D[i].drop_tuple,
                 (unsigned long long)D[i].write_attempt, (unsigned long long)D[i].write_ok,
-                (unsigned long long)D[i].write_retry, (unsigned long long)D[i].write_error_drop);
+                (unsigned long long)D[i].write_retry, (unsigned long long)D[i].write_error_drop,
+                (unsigned long long)D[i].ack_shadow);
     }
     fprintf(s, "queued %ld wait %ld due %ld write_pending %ld write_pending_hi %ld"
                 " tuples %llu shaped %llu write_err_class %s write_err_last %d"
                 " write_err_eagain %llu write_err_intr %llu write_err_other %llu wanem_version %s"
-                " tuple_mode %s loss_point %s write_queue %ld\n",
+                " tuple_mode %s tuple_dirs %d loss_point %s write_queue %ld tuple_ack_shadow %s\n",
             queued_total(), wait_h.n, due_h.n, wqn, wq_hi,
             (unsigned long long)tuple_active, (unsigned long long)tuple_shaped,
             err_class(), write_err_last,
             (unsigned long long)write_err_eagain, (unsigned long long)write_err_intr,
             (unsigned long long)write_err_other, WANEM_VERSION,
             C.tuple_mode == MODE_POLICER ? "policer" : "shaper",
+            C.tuple_dirs,
             C.loss_point == LOSS_AFTER ? "after" : "before",
-            C.write_queue);
+            C.write_queue,
+            C.tuple_ack_shadow == ACK_SHADOW_TO_FAR ? "to_far" : "off");
     fclose(s);
 }
 
 static void load(const char *path) {
-    cfg_t c = { 200, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 100000, 1, 0, 0, 32000, MODE_SHAPER, LOSS_BEFORE, 4096, 0, 0 };
+    /* tuple_dirs defaults to 3 (both) so a config that predates the key behaves exactly
+     * as it always did; memset alone would mean 0 and silently disable the bucket. */
+    cfg_t c = { 200, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 100000, 1, 0, 0, 32000, MODE_SHAPER, 3, LOSS_BEFORE, 4096, 0, 0, ACK_SHADOW_OFF };
     FILE *f = fopen(path, "r"); char line[256], k[64], val[128];
     if (f) {
         while (fgets(line, sizeof line, f)) {
@@ -450,6 +507,18 @@ static void load(const char *path) {
             if (sscanf(s, "%63[^=]=%127s", k, val) != 2) continue;
             if (!strcmp(k, "tuple_mode")) {
                 c.tuple_mode = !strcmp(val, "policer") ? MODE_POLICER : MODE_SHAPER;
+            } else if (!strcmp(k, "tuple_dirs")) {
+                if (!strcmp(val, "both")) c.tuple_dirs = 3;
+                else if (!strcmp(val, "to_far")) c.tuple_dirs = 1;
+                else if (!strcmp(val, "to_near")) c.tuple_dirs = 2;
+                else {
+                    fprintf(stderr, "wanem: bad tuple_dirs '%s' (both|to_far|to_near)\n", val);
+                    exit(2);
+                }
+            } else if (!strcmp(k, "tuple_ack_shadow")) {
+                if (!strcmp(val, "off")) c.tuple_ack_shadow = ACK_SHADOW_OFF;
+                else if (!strcmp(val, "to_far")) c.tuple_ack_shadow = ACK_SHADOW_TO_FAR;
+                else { fprintf(stderr, "wanem: bad tuple_ack_shadow %s (off|to_far)\n", val); exit(2); }
             } else if (!strcmp(k, "loss_point")) {
                 c.loss_point = !strcmp(val, "after") ? LOSS_AFTER : LOSS_BEFORE;
             } else {
@@ -480,14 +549,16 @@ static void load(const char *path) {
     C = c; rng = c.seed * 0x2545F4914F6CDD1DULL;
     fprintf(stderr, "wanem %s: owd %.1f ms jitter %.1f rate %.0f Mbit (to_far %.0f to_near %.0f) loss %.4f ge(%.3f,%.3f,%.3f,%.3f) "
                     "outage %.0f ms/%.1f s limit %ld seed %llu tuple %.3f Mbit bucket %ld B "
-                    "tuple_mode %s loss_point %s write_queue %ld\n",
+                    "tuple_mode %s tuple_dirs %d loss_point %s write_queue %ld tuple_ack_shadow %s\n",
             WANEM_VERSION, C.owd_ms, C.jitter_ms, C.rate_mbit, dir_rate_mbit(0), dir_rate_mbit(1),
             C.loss, C.ge_p, C.ge_r, C.ge_1h, C.ge_1k,
             C.out_ms, C.out_every_s, C.limit, (unsigned long long)C.seed,
             C.tuple_mbit, C.tuple_bucket_bytes,
             C.tuple_mode == MODE_POLICER ? "policer" : "shaper",
+            C.tuple_dirs,
             C.loss_point == LOSS_AFTER ? "after" : "before",
-            C.write_queue);
+            C.write_queue,
+            C.tuple_ack_shadow == ACK_SHADOW_TO_FAR ? "to_far" : "off");
 }
 
 #ifdef WANEM_SCHED_TEST
@@ -519,8 +590,7 @@ static unsigned char *fake_pkt(int flow, int len) {
 static void ingest(int flow, int len, uint64_t arrival, int di) {
     unsigned char *buf = fake_pkt(flow, len);
     uint64_t ready = arrival;
-    if (tuple_accept(buf, len, arrival, &ready) < 0) {
-        D[di].drop_tuple++;
+    if (admit_packet(&D[di], buf, len, arrival, di, &ready) < 0) {
         free(buf);
         return;
     }
@@ -554,6 +624,48 @@ static void expect(const char *name, int cond) {
     else fprintf(stderr, "ok   %s\n", name);
 }
 
+/* Test-only packet builder: di picks the real direction address. declared_total
+ * may differ from the allocation, which is how length validation is tested. */
+static unsigned char *ack_case_pkt(int flow, int di, int ip_words, int tcp_words,
+                                   uint8_t flags, int payload, int frag_off,
+                                   int more_frags, int declared, uint8_t proto) {
+    int len = ip_words * 4 + tcp_words * 4 + payload;
+    unsigned char *p = calloc(1, (size_t)len);
+    if (!p) return NULL;
+    int total = declared >= 0 ? declared : len;
+    p[0] = (unsigned char)(0x40 | ip_words);
+    p[2] = (unsigned char)(total >> 8); p[3] = (unsigned char)total;
+    p[6] = (unsigned char)(((frag_off >> 8) & 0x1f) | (more_frags ? 0x20 : 0));
+    p[7] = (unsigned char)(frag_off & 0xff);
+    p[8] = 64; p[9] = proto;
+    p[12] = 10; p[13] = 200; p[14] = 1; p[15] = (unsigned char)(100 + flow);
+    if (di == 1) { p[16] = 10; p[17] = 200; p[18] = 1; p[19] = 2; }
+    else         { p[16] = 10; p[17] = 200; p[18] = 2; p[19] = 2; }
+    int b = tcp_words * 4;
+    p[b] = (unsigned char)(0xC000 >> 8); p[b + 1] = (unsigned char)(0xC000 + flow);
+    p[b + 2] = 0x20; p[b + 3] = 0xFB;
+    p[b + 12] = (unsigned char)(tcp_words << 4); p[b + 13] = flags;
+    return p;
+}
+
+/* tuple_accept_ex returns -1 only for a real drop; shadow=1 only for a would-drop
+ * plain ACK admitted without token charge. Admitted packets still use the shared link. */
+static int ack_case(int flow, int di, int ip_words, int tcp_words, uint8_t flags,
+                    int payload, int frag, int mf, int declared, uint8_t proto,
+                    uint64_t arrival) {
+    int len = ip_words * 4 + tcp_words * 4 + payload;
+    unsigned char *buf = ack_case_pkt(flow, di, ip_words, tcp_words, flags, payload,
+                                      frag, mf, declared, proto);
+    if (!buf) return -2;
+    uint64_t ready = arrival;
+    int shadow = admit_packet(&D[di], buf, len, arrival, di, &ready);
+    if (shadow < 0) { free(buf); return -1; }
+    if (queued_total() >= C.limit) { D[di].drop_limit++; free(buf); return -2; }
+    pkt_t p = { arrival, (uint32_t)len, (uint32_t)((seqc++ & 0x7fffffff) | ((uint32_t)di << 31)), 0, buf };
+    hpush(&wait_h, p);
+    return shadow ? 1 : 0;
+}
+
 int main(void) {
     /* Shared 1 Gbit, per-flow 4 Mbit, 32 kB burst, no delay (we assert on depart times). */
     memset(&C, 0, sizeof C);
@@ -561,6 +673,8 @@ int main(void) {
     C.tuple_mbit = 4;
     C.tuple_bucket_bytes = 32000;
     C.tuple_mode = MODE_SHAPER;
+    C.tuple_dirs = 3;
+    /* The default above is what every case below relies on: both directions policed. */
     C.loss_point = LOSS_BEFORE;
     C.limit = 100000;
     C.write_queue = 4096;
@@ -627,6 +741,128 @@ int main(void) {
     promote_ready(t_idle);
     expect("policer drops the over-bucket packet", D[0].drop_tuple == 1 && wait_h.n == 0 && due_h.n == 21);
     C.tuple_mode = MODE_SHAPER;
+
+    /* Direction-scoped per-tuple bucket (config key `tuple_dirs`, default 3 =
+     * both). reset_sched() zeroes D, so every count below is from zero - asserting a
+     * "delta" captured before a reset would compare against a wiped counter. */
+    {
+        /* Default: both directions are policed exactly as before. */
+        reset_sched();
+        C.tuple_mode = MODE_POLICER;
+        C.tuple_dirs = 3;
+        for (int i = 0; i < 22; i++) ingest(10, 1500, t_idle, 1);
+        expect("dirs=both: downlink policer drops the over-bucket packet",
+               D[1].drop_tuple == 1);
+        for (int i = 0; i < 22; i++) ingest(11, 1500, t_idle, 0);
+        expect("dirs=both: uplink policer drops the over-bucket packet",
+               D[0].drop_tuple == 1);
+
+        /* Downlink only: the uplink bucket is not consulted at all. */
+        reset_sched();
+        C.tuple_dirs = 2;
+        for (int i = 0; i < 22; i++) ingest(12, 1500, t_idle, 0);
+        promote_ready(t_idle);
+        expect("dirs=to_near: uplink keeps every packet",
+               D[0].drop_tuple == 0 && wait_h.n == 0 && due_h.n == 22);
+        expect("dirs=to_near: bypassed uplink creates no per-tuple entry",
+               tuple_active == 0);
+
+        for (int i = 0; i < 22; i++) ingest(13, 1500, t_idle, 1);
+        promote_ready(t_idle);
+        expect("dirs=to_near: downlink still drops the over-bucket packet",
+               D[1].drop_tuple == 1);
+
+        /* Mirror: to_far alone bypasses the downlink and polices the uplink. */
+        reset_sched();
+        C.tuple_dirs = 1;
+        for (int i = 0; i < 22; i++) ingest(14, 1500, t_idle, 1);
+        promote_ready(t_idle);
+        expect("dirs=to_far: downlink keeps every packet",
+               D[1].drop_tuple == 0 && due_h.n == 22);
+        expect("dirs=to_far: bypassed downlink creates no per-tuple entry",
+               tuple_active == 0);
+        for (int i = 0; i < 22; i++) ingest(15, 1500, t_idle, 0);
+        promote_ready(t_idle);
+        expect("dirs=to_far: uplink still drops the over-bucket packet",
+               D[0].drop_tuple == 1);
+
+        /* The bypass must not tax shared-link pacing: a bypassed packet is ready at
+         * arrival, so its departure carries at most one shared-link serialization
+         * (1500 B at 1 Gbit ~ 12 us), never the 3 ms per-tuple bucket interval. */
+        reset_sched();
+        C.tuple_dirs = 2;
+        ingest(16, 1500, t_idle, 0);
+        uint64_t bp[2]; int nb = collect_due(t_idle, bp, 2);
+        expect("dirs=to_near: bypassed uplink leaves pacing to the shared link",
+               nb == 1 && bp[0] <= t_idle + 20000ULL);
+
+        C.tuple_mode = MODE_SHAPER;
+        C.tuple_dirs = 3;
+    }
+
+
+    /* Opt-in plain ACK shadow: only a would-drop, complete, unfragmented IPv4 TCP ACK
+     * in to_far is admitted without charging the exhausted bucket; every other packet
+     * class and direction keeps the real policer decision and count. */
+    {
+        uint64_t ack_t = t_idle + 1000000000ULL;
+        reset_sched();
+        C.tuple_mode = MODE_POLICER; C.tuple_dirs = 3; C.tuple_ack_shadow = ACK_SHADOW_OFF;
+        /* Fill the bucket through the same builder the ACK uses. The bucket is keyed
+         * by the whole 5-tuple, and ingest()'s addresses differ from ack_case_pkt()'s,
+         * so filling through ingest() left the ACK on a fresh tuple with full credit. */
+        for (int i = 0; i < 21; i++) ack_case(30, 0, 5, 5, 0x18, 1460, 0, 0, -1, 6, ack_t);
+        ack_case(30, 0, 5, 5, 0x18, 460, 0, 0, -1, 6, ack_t); /* 32000 B: tokens exhausted */
+        int off_r = ack_case(30, 0, 5, 5, 0x10, 0, 0, 0, -1, 6, ack_t);
+        expect("shadow off: exhausted-bucket plain ACK is really dropped",
+               off_r < 0 && D[0].ack_shadow == 0 && D[0].drop_tuple == 1);
+
+        reset_sched();
+        C.tuple_mode = MODE_POLICER; C.tuple_dirs = 3; C.tuple_ack_shadow = ACK_SHADOW_TO_FAR;
+        for (int i = 0; i < 21; i++) ack_case(31, 0, 5, 5, 0x18, 1460, 0, 0, -1, 6, ack_t);
+        ack_case(31, 0, 5, 5, 0x18, 460, 0, 0, -1, 6, ack_t); /* 32000 B: tokens exhausted */
+        int on_r = ack_case(31, 0, 5, 5, 0x10, 0, 0, 0, -1, 6, ack_t);
+        expect("shadow to_far: would-drop plain ACK admitted, not charged, counted",
+               on_r == 1 && D[0].ack_shadow == 1 && D[0].drop_tuple == 0);
+        int data_r = ack_case(31, 0, 5, 5, 0x18, 4, 0, 0, -1, 6, ack_t);
+        expect("shadow does not pay the next data packet's debt",
+               data_r < 0 && D[0].drop_tuple == 1 && D[0].ack_shadow == 1);
+        /* Same 5-tuple as the exhausted bucket: the key is addresses, ports and protocol. */
+        int options_r = ack_case(31, 0, 6, 6, 0x10, 0, 0, 0, -1, 6, ack_t);
+        expect("plain ACK with IP and TCP options is still shadowed",
+               options_r == 1 && D[0].ack_shadow == 2);
+        int syn_r = ack_case(31, 0, 5, 5, 0x12, 0, 0, 0, -1, 6, ack_t);
+        int fin_r = ack_case(31, 0, 5, 5, 0x11, 0, 0, 0, -1, 6, ack_t);
+        int rst_r = ack_case(31, 0, 5, 5, 0x14, 0, 0, 0, -1, 6, ack_t);
+        int payload_r = ack_case(31, 0, 5, 5, 0x10, 4, 0, 0, -1, 6, ack_t);
+        int frag_r = ack_case(31, 0, 5, 5, 0x10, 0, 8, 0, -1, 6, ack_t);
+        int mf_r = ack_case(31, 0, 5, 5, 0x10, 0, 0, 1, -1, 6, ack_t);
+        int badlen_r = ack_case(31, 0, 5, 5, 0x10, 0, 0, 0, 41, 6, ack_t);
+        int udp_r = ack_case(31, 0, 5, 5, 0x10, 0, 0, 0, -1, 17, ack_t);
+        /* A non-first fragment has no readable ports, so the existing parser lets it
+         * bypass the bucket without a charge (result 0). A first fragment still has its
+         * ports and is policed. UDP is a different key, charged on fresh credit. The
+         * rest are policed and dropped. None of these outcomes is a shadow admission. */
+        expect("non-pure and malformed packets never shadow",
+               syn_r < 0 && fin_r < 0 && rst_r < 0 && payload_r < 0 && badlen_r < 0 &&
+               mf_r < 0 && frag_r == 0 && udp_r == 0 && D[0].ack_shadow == 2);
+        reset_sched();
+        C.tuple_dirs = 3;
+        for (int i = 0; i < 21; i++) ack_case(41, 1, 5, 5, 0x18, 1460, 0, 0, -1, 6, ack_t);
+        ack_case(41, 1, 5, 5, 0x18, 460, 0, 0, -1, 6, ack_t);
+        int down_r = ack_case(41, 1, 5, 5, 0x10, 0, 0, 0, -1, 6, ack_t);
+        expect("downlink never shadows", down_r < 0 && D[1].ack_shadow == 0);
+        reset_sched();
+        C.tuple_dirs = 2;
+        for (int i = 0; i < 21; i++) ack_case(42, 0, 5, 5, 0x18, 1460, 0, 0, -1, 6, ack_t);
+        ack_case(42, 0, 5, 5, 0x18, 460, 0, 0, -1, 6, ack_t);
+        int bypass_r = ack_case(42, 0, 5, 5, 0x10, 0, 0, 0, -1, 6, ack_t);
+        expect("bypassed uplink does not create shadow admissions",
+               bypass_r == 0 && D[0].ack_shadow == 0 && D[0].drop_tuple == 0);
+        C.tuple_ack_shadow = ACK_SHADOW_OFF;
+        C.tuple_mode = MODE_SHAPER;
+        C.tuple_dirs = 3;
+    }
 
     /* Asymmetric shared-link rates: to_far 20 Mbit, to_near 200 Mbit.
      * One 1500 B packet each way at t=0; no per-tuple shaper. The unused
@@ -698,6 +934,16 @@ int main(int argc, char **argv) {
                 rt.tv_sec + rt.tv_nsec / 1e9, WANEM_FREEZE_MS);
         fflush(freeze_log);
     }
+    // Read the configuration before announcing readiness. `reload` starts at 1, so the
+    // load used to happen only inside the loop - after this line - and a rejected value
+    // could then surface *after* the first stats line had already told the testbed the
+    // emulator was ready. Loading here makes the startup signal mean what it says and
+    // keeps a bad value's exit status and stderr ahead of it. SIGHUP still reloads.
+    load(argv[2]);
+    reload = 0;
+    // One complete stats line right here is the startup signal: the configuration
+    // loaded and the TUN is up, and forwarding has not started yet.
+    write_stats(argv[3]);
     unsigned char tmp[65536]; uint64_t next_stats = now_ns() + 1000000000ULL;
     for (;;) {
         if (ending) {
@@ -748,7 +994,7 @@ int main(int argc, char **argv) {
             if (C.loss_point == LOSS_BEFORE && lost(d, tn)) continue;
             if (synack && C.loss_point == LOSS_BEFORE) { C.drop_synack--; d->drop_loss++; continue; }
             uint64_t ready = tn;
-            if (tuple_accept(tmp, (int)n, tn, &ready) < 0) { d->drop_tuple++; continue; }
+            if (admit_packet(d, tmp, (int)n, tn, di, &ready) < 0) continue;
             if (queued_total() >= C.limit) { d->drop_limit++; continue; }
             unsigned char flags = 0;
             if (synack && C.loss_point == LOSS_AFTER) { C.drop_synack--; flags = 1; }

@@ -206,6 +206,36 @@ let ``receiver exposes only accepted snapshot step lengths and forgets released 
     Assert.Equal(ValueNone, rx.TryStepUsed 2UL)
 
 [<Fact>]
+let ``releasing a completed window allocates no scratch list and retires its tracker`` () =
+    // ReleaseThrough walks the tracker table once per completed window and used to collect the
+    // ids into a scratch list first. Traffic crosses a window boundary every four steps, so the
+    // walk sits on the receive path; it must not allocate. Warming alone proves little, so the
+    // retired window is shown gone in both directions and the live one is re-read byte for byte.
+    let rx = WindowReceive(32, 3, 1L <<< 20)
+    let retired = fill 32 41
+    let live = fill 32 42
+    Assert.True(rx.AddSource(0UL, 0, 1, retired))
+    Assert.True(rx.AddSource(4UL, 0, 1, retired))
+    Assert.True(rx.AddSource(8UL, 0, 1, live))
+    // The accepted source above already gave window 1 a tracker entry (any accepted add
+    // stores one). Pin that it is really there before measuring: without an entry the walk
+    // would have nothing to delete and the allocation assertion would measure an empty loop.
+    Assert.Equal(ValueSome 1, rx.TryStepUsed 4UL)
+    // Warm the walk on window 0: the first enumeration compiles the dictionary enumerator.
+    rx.ReleaseThrough 4UL
+    let before = GC.GetAllocatedBytesForCurrentThread()
+    rx.ReleaseThrough 8UL
+    let allocated = GC.GetAllocatedBytesForCurrentThread() - before
+    Assert.Equal(0L, allocated)
+    let dst = Array.zeroCreate<byte> 32
+    // The retired window cannot be borrowed or copied any more.
+    Assert.True(rx.Source(4UL, 0).IsEmpty)
+    Assert.False(rx.TryCopyKnown(4UL, 0, Span dst))
+    // The live window survived with its own bytes, so the walk did its work rather than skipping.
+    Assert.True(rx.TryCopyKnown(8UL, 0, Span dst))
+    Assert.Equal<byte[]>(live, dst)
+
+[<Fact>]
 let ``steady receiver calls allocate no managed memory`` () =
     let rx = WindowReceive(32, 2, 1L <<< 20)
     let source = fill 32 4

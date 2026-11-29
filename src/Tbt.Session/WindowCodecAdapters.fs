@@ -35,6 +35,12 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
     // failed send can retry exactly the same authenticated parity metadata.
     let parityPending = Dictionary<uint64, struct (int * byte[] * Meta)>()
     let parityCursor = Dictionary<uint64, int>()
+    // One recycled payload, or Array.empty when none is held. A pending entry must keep its own
+    // bytes until it is committed or released, because a failed send re-renders exactly what was
+    // authenticated; a payload nobody can reach any more is free to reuse. Keeping at most one
+    // bounds the cost at a single symbolSize array however many windows are live, and turns a
+    // steady render/commit cycle into zero allocations.
+    let mutable spare : byte[] = Array.empty<byte>
     let mutable head = 0UL
     let mutable tail = 0UL
     let mutable opened = false
@@ -91,9 +97,11 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
         if head = 0UL || windowId < tail / 4UL || windowId > (head - 1UL) / 4UL || index >= 48 then -1 else index
     member _.CommitParityIndex(windowId: uint64) =
         match parityPending.TryGetValue windowId with
-        | true, struct (index, _, _) ->
+        | true, struct (index, bytes, _) ->
             parityPending.Remove windowId |> ignore
             parityCursor.[windowId] <- index + 1
+            // Committed: that frame can no longer be retried, so its payload is recyclable.
+            if spare.Length <> symbolSize then spare <- bytes
         | _ -> invalidOp "no rendered parity is awaiting commit"
     member this.TryRenderWindowParity(t: uint64, p: int, dst: Span<byte>, meta: byref<Meta>) =
         let id = WindowBridge.windowId t
@@ -105,26 +113,47 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
                 meta <- saved
                 true
             | _ ->
-                let bytes = Array.zeroCreate<byte> symbolSize
+                // Use the recycled payload when there is one. The store clears its destination
+                // before XOR-ing the masked sources, so bytes left by a previous frame cannot
+                // reach the output; a fresh array is allocated only when nothing was recycled.
+                let bytes =
+                    if spare.Length <> symbolSize then Array.zeroCreate<byte> symbolSize
+                    else
+                        let recycled = spare
+                        spare <- Array.empty<byte>
+                        recycled
                 match store.TryRenderParity(id, p, Span<byte>(bytes)) with
                 | ValueSome result ->
                     parityPending.Add(id, struct (p, bytes, result))
                     ReadOnlySpan<byte>(bytes).CopyTo(dst)
                     meta <- result
                     true
-                | ValueNone -> false
+                | ValueNone ->
+                    // Refused renders leave the payload untouched, so keep it instead of
+                    // dropping it as garbage (the guards reject before the store writes).
+                    if spare.Length <> symbolSize then spare <- bytes
+                    false
     member _.Release(below: uint64) =
         let complete = (min below head / 4UL) * 4UL
         if complete > tail then
             store.ReleaseThrough(complete, true)
-            let obsolete = ResizeArray<uint64>()
+            // One pass per dictionary, removing each released key as it is walked. Since .NET
+            // Core 3.0, Remove is a documented exception to the no-mutation-during-enumeration
+            // rule, and the enumerator is a struct, so this needs neither a scratch list nor a
+            // second pass - the same premise WindowTxStore.ReleaseThrough and the receive-side
+            // pool already rely on. Neither loop touches the other dictionary.
+            //
+            // Dropping a released window parityCursor entry is unobservable (the window is below
+            // tail), so that half is memory reclamation. Dropping its parityPending entry is
+            // observable: a retained entry would still accept CommitParityIndex for a window that
+            // no longer exists.
+            let releasedBefore = complete / 4UL
             for KeyValue(id, _) in parityCursor do
-                if id < complete / 4UL then obsolete.Add id
-            for id in obsolete do parityCursor.Remove id |> ignore
-            obsolete.Clear()
-            for KeyValue(id, _) in parityPending do
-                if id < complete / 4UL then obsolete.Add id
-            for id in obsolete do parityPending.Remove id |> ignore
+                if id < releasedBefore then parityCursor.Remove id |> ignore
+            for KeyValue(id, struct (_, bytes, _)) in parityPending do
+                if id < releasedBefore then
+                    parityPending.Remove id |> ignore
+                    if spare.Length <> symbolSize then spare <- bytes
             tail <- complete
     interface IWindowEncoderMeta with
         member x.NextParityIndex(id) = x.NextParityIndex id
@@ -294,6 +323,13 @@ type WindowSnapshotDecoder(symbolSize: int, maxWindows: int, maxBytes: int64) =
         recovered.RemoveWhere(Predicate<_>(fun struct (s, _) -> s < floor)) |> ignore
     member _.TryNackRange(nowNs: int64, span: byref<int>) =
         gap.Advance(custody.DecodedFrontier, nowNs) |> ignore
+        // Do not invent a range when the tracker reports none. An unconditional ceiling of
+        // DecodedFrontier + window budget looked like a cure for a stalled decoder, but on an
+        // idle link where both sides are aligned (rx_ack == peer tx_head, no hole at all) it
+        // asked for repairs every 10 ms forever: the peer answered with parity that could not
+        // help, and the extra traffic pushed iperf_1..3 from 115/108/102 down to 5.6/19.3/0.7
+        // Mbit/s in the 5 %-loss matrix. A real stall still asks: TryRange reports any range
+        // the grant admits, and the grant stays ahead of the decoded frontier on its own.
         gap.TryRange(nowNs, &span)
     interface ISourceStore with
         member _.Source(step, slot) = (custody :> ISourceStore).Source(step, slot)

@@ -4,6 +4,41 @@ open Xunit
 open Tbt.Session
 
 [<Fact>]
+let ``cancel step withdraws an active candidate and lets the next step proceed`` () =
+    let d = WindowRepairDispatch(16)
+    Assert.True(d.TryRequest(1UL, 1us))
+    Assert.True(d.TryRequest(2UL, 1us))
+    let mutable step = 0UL
+    let mutable slot = 0
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(1UL, step)
+    Assert.Equal(0, slot)
+    // The proof for step 1 arrives while that step is the active candidate.
+    d.CancelStep 1UL
+    Assert.Equal(1, d.Count)
+    // Completion of a cancelled candidate must not keep step 1 alive.
+    Assert.False(d.Complete false)
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(2UL, step)
+    Assert.Equal(0, slot)
+    Assert.True(d.Complete true)
+    Assert.False(d.TryBegin(&step, &slot))
+    // A repeated request for the active step must not leave `repeated` behind
+    // after that step is withdrawn.
+    Assert.True(d.TryRequest(3UL, 1us))
+    Assert.True(d.TryRequest(4UL, 1us))
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(3UL, step)
+    Assert.True(d.TryRequest(3UL, 1us))
+    d.CancelStep 3UL
+    Assert.False(d.Complete true)
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(4UL, step)
+    Assert.Equal(0, slot)
+    Assert.True(d.Complete true)
+    Assert.Equal(0, d.Count)
+
+[<Fact>]
 let ``failed submission retains exactly the same repair candidate`` () =
     let d = WindowRepairDispatch(2)
     Assert.True(d.TryRequest(4UL, 0b1010us))

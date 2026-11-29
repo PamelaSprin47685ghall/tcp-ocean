@@ -195,6 +195,11 @@ type AsyncPollerGroup(threadCount: int) =
     // it, and the thread blocks in epoll instead of timing out every millisecond.
     let threadWakes: int[] =
         Array.init width (fun _ -> try Native.eventFd () with _ -> -1)
+    // ClearWake consumes the shared wakeFd from one of several session
+    // threads. Give each thread its own 8-byte scratch: the eventfd read
+    // allocates on first use only, never on the wake hot path, and no buffer
+    // is shared across threads.
+    let clearWakeBuffer = new ThreadLocal<byte[]>(fun () -> Array.zeroCreate<byte> 8)
     let threadArmed: int[] = Array.zeroCreate width
     // 1 while the IO thread is inside, or entering, epoll_wait. A producer that
     // publishes a frame after the loop's last HasPendingTx scan but before the
@@ -240,8 +245,7 @@ type AsyncPollerGroup(threadCount: int) =
     /// Consume the wake token.
     member _.ClearWake() =
         if wakeFd >= 0 then
-            let buffer = Array.zeroCreate<byte> 8
-            Native.read wakeFd (Span<byte> buffer) |> ignore
+            Native.read wakeFd (Span<byte> clearWakeBuffer.Value) |> ignore
 
     member private _.Loop(index: int) =
         let poller = polls.[index]
@@ -353,7 +357,8 @@ type AsyncPollerGroup(threadCount: int) =
 /// advances the tail. Receive frames are copied into pooled buffers and queued.
 [<Sealed>]
 type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPollerGroup,
-                            channel: RxChannel, rx: byte[], rxStart0: int, rxEnd0: int, slots: int) =
+                            channel: RxChannel, rx: byte[], rxStart0: int, rxEnd0: int, slots: int,
+                            initialTx: byte[] | null, initialStart: int, initialEnd: int) =
     static let bufferLength = 65536
     let slotCount = if slots < 1 then 16 else slots
     // The session frame is about 1.3 KiB at the default MSS; 2 KiB per slot.
@@ -366,6 +371,9 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     let mutable preOpener: RxPreOpener | null = null
     let mutable rxStart = rxStart0
     let mutable rxEnd = rxEnd0
+    // Only the IO thread advances this offset; the final buffer reference owns cleanup.
+    let mutable bootstrapTx: byte[] | null = initialTx
+    let mutable bootstrapStart = initialStart
     let mutable bytesWritten = 0L
     // Single pooled slab for all tx slots + pooled gather buffer, returned once
     // both the session thread and IO thread release their references.
@@ -405,6 +413,9 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         if Interlocked.Decrement(&bufRefs) = 0 then
             // Interlocked.Exchange returns the nullable field type; pattern-match the
             // null away instead of asserting the element is non-nullable.
+            match Interlocked.Exchange(&bootstrapTx, null) with
+            | null -> ()
+            | b -> ArrayPool<byte>.Shared.Return b
             match Interlocked.Exchange(&rxBuf, null) with
             | null -> ()
             | r -> ArrayPool<byte>.Shared.Return r
@@ -453,12 +464,12 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     /// Take the socket and the bytes already read from a synchronous link.
     /// The source link must not be used again.
     static member TakeOver(link: PathLink, group: AsyncPollerGroup, channel: RxChannel, slots: int) =
-        let struct (socket, rx, rxStart, rxEnd, probe) = link.Detach()
+        let struct (socket, rx, rxStart, rxEnd, probe, tx, txStart, txEnd) = link.Detach()
         // The session thread never blocks on a socket: the IO thread must get
         // WouldBlock back instead of sleeping inside Send/Receive with the
         // whole path group behind it.
         try socket.Blocking <- false with _ -> ()
-        let path = AsyncPathLink(socket, probe, group, channel, rx, rxStart, rxEnd, slots)
+        let path = AsyncPathLink(socket, probe, group, channel, rx, rxStart, rxEnd, slots, tx, txStart, txEnd)
         path.Id <- link.PathId
         path.Length <- link.FrameLength
         path.Incarnation <- link.Incarnation
@@ -596,8 +607,39 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                             left <- 0
                     n = used
 
+    /// Flush the transferred response before any framed traffic. The IO thread
+    /// owns the offset; a blocked socket resumes only after writable readiness.
+    member private this.PumpBootstrap() =
+        let mutable go = true
+        while go && bootstrapStart < initialEnd && Volatile.Read(&alive) = 1 do
+            match bootstrapTx with
+            | null -> go <- false
+            | b ->
+                let mutable err = SocketError.Success
+                Interlocked.Increment(&sendAttempts) |> ignore
+                let n = socket.Send(ReadOnlySpan<byte>(b, bootstrapStart, initialEnd - bootstrapStart), SocketFlags.None, &err)
+                if err = SocketError.WouldBlock then
+                    Interlocked.Increment(&wouldBlockCount) |> ignore
+                    Volatile.Write(&txBlocked, 1)
+                    go <- false
+                elif err <> SocketError.Success then
+                    this.FailSocket()
+                    go <- false
+                elif n <= 0 then
+                    Volatile.Write(&txBlocked, 1)
+                    go <- false
+                else
+                    bootstrapStart <- bootstrapStart + n
+                    bytesWritten <- bytesWritten + int64 n
+        if bootstrapStart >= initialEnd then
+            match Interlocked.Exchange(&bootstrapTx, null) with
+            | null -> ()
+            | b -> ArrayPool<byte>.Shared.Return b
+            true
+        else false
+
     member private this.PumpTx() =
-        if Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0 then
+        if Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0 && this.PumpBootstrap() then
             match txSlab with
             | null -> ()
             | slab ->
@@ -692,7 +734,8 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
 
     /// Frames committed to the ring but not yet handed to the kernel, in bytes.
     member _.PendingTxBytes =
-        max 0 (Volatile.Read(&txHead) - Volatile.Read(&txTail)) * Volatile.Read(&frameLength)
+        let bootstrap = if isNull (Volatile.Read(&bootstrapTx)) then 0 else max 0 (initialEnd - Volatile.Read(&bootstrapStart))
+        bootstrap + max 0 (Volatile.Read(&txHead) - Volatile.Read(&txTail)) * Volatile.Read(&frameLength)
 
     member private this.FailSocket() =
         if Interlocked.Exchange(&alive, 0) = 1 then
@@ -719,10 +762,12 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                 if Volatile.Read(&txBlocked) = 1 then poller.WatchWrite socket
         member this.PumpRx(poller) = this.PumpRx poller
         member this.PumpTx() = this.PumpTx()
-        member _.HasPendingTx = Volatile.Read(&alive) = 1 && Volatile.Read(&txTail) < Volatile.Read(&txHead)
+        member _.HasPendingTx =
+            Volatile.Read(&alive) = 1
+            && ((not (isNull (Volatile.Read(&bootstrapTx)))) || Volatile.Read(&txTail) < Volatile.Read(&txHead))
         member _.HasRunnableTx =
             Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0
-            && Volatile.Read(&txTail) < Volatile.Read(&txHead)
+            && ((not (isNull (Volatile.Read(&bootstrapTx)))) || Volatile.Read(&txTail) < Volatile.Read(&txHead))
         member _.AcquireIoRef() = Interlocked.Increment(&bufRefs) |> ignore
         member _.ReleaseIoRef() =
             if Interlocked.Exchange(&ioReleased, 1) = 0 then
@@ -749,9 +794,20 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             // TryBeginFrame refused it, and the live 24 %-loss run logged 2 579 328 such
             // refusals — 95.4 % of all admitted attempts — while the session thread spun at
             // full speed. The ring is part of the path's backlog, so it is part of this number.
-            let queued = max 0 (Volatile.Read(&txHead) - Volatile.Read(&txTail)) * Volatile.Read(&frameLength)
+            let bootstrap = if isNull (Volatile.Read(&bootstrapTx)) then 0 else max 0 (initialEnd - Volatile.Read(&bootstrapStart))
+            let queued = bootstrap + max 0 (Volatile.Read(&txHead) - Volatile.Read(&txTail)) * Volatile.Read(&frameLength)
             let kernel = try probe.NotSent socket with _ -> 0
             if kernel < 0 then kernel else kernel + queued
+        /// The tx ring is the queue: ask it before admitting, not after.
+        // Exactly the conditions BeginFrame checks. A null slab and an oversized frame were
+        // invisible here, so an admitted path could still refuse: live, that ratio reached
+        // 98.49 % of gate1 and read as a transport bottleneck when it was one static state.
+        // Inlined because an interface implementation has no `this`.
+        member _.CanBeginFrame =
+            Volatile.Read(&alive) = 1
+            && Volatile.Read(&frameLength) <= maxFrame
+            && Volatile.Read(&txHead) - Volatile.Read(&txTail) < slotCount
+            && (match txSlab with null -> false | _ -> true)
         member this.TryBeginFrame(frame) = this.BeginFrame(&frame)
         member this.CommitFrame() =
             let head = Volatile.Read(&txHead)

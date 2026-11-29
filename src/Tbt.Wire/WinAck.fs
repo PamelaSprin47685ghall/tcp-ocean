@@ -76,14 +76,28 @@ module WinAck =
         BinaryPrimitives.WriteUInt16LittleEndian(d.Slice 10, p.Late10ms)
         BinaryPrimitives.WriteInt32LittleEndian(d.Slice 12, p.OwdDeltaUs)
 
-    /// Read the head. False on nonzero reserved bytes, span outside 1..4 with a deficit,
-    /// or a path count that does not fit the symbol.
+    /// Widest span a legacy (non-window) repair request may name: one step-ring burst.
+    [<Literal>]
+    let NackSpanLegacy = 4uy
+
+    /// Widest span a windowed reporter may name. `WindowRxGapTracker.TryRange` produces it, the
+    /// window `OnNack` arm consumes it, and `tryReadHead` accepts it - one owner for a number
+    /// three places act on, because the last time they diverged the extra range was thrown away
+    /// at the peer.
+    [<Literal>]
+    let NackSpanWindow = 32uy
+
+    /// Read the head. False on nonzero reserved bytes, a path count that does not fit the symbol,
+    /// or a deficit whose span falls outside the range the frame's own flags announce:
+    /// 1..NackSpanLegacy for a legacy request, 1..NackSpanWindow when bit 1 (per-step masks,
+    /// window codec) is set.
     let tryReadHead (src: ReadOnlySpan<byte>) (h: byref<WinAckHead>) =
         let paths = int (BinaryPrimitives.ReadUInt16LittleEndian(src.Slice 32))
         let span = src.[10]
         let deficit = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice 8)
+        let widest = if (src.[11] &&& 2uy) <> 0uy then NackSpanWindow else NackSpanLegacy
         if src.[34] <> 0uy || src.[35] <> 0uy || src.Slice(88, 8).IndexOfAnyExcept(0uy) >= 0
-           || paths > maxPaths src.Length || (deficit <> 0us && (span < 1uy || span > 4uy)) then
+           || paths > maxPaths src.Length || (deficit <> 0us && (span < 1uy || span > widest)) then
             false
         else
             h <- { TLo = BinaryPrimitives.ReadUInt64LittleEndian src

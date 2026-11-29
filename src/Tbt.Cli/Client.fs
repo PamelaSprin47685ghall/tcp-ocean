@@ -107,6 +107,7 @@ let private bootstrap (server: IPEndPoint) (host: string) (boot: byte[]) (window
         reraise()
 
 let private runCore (o: Options) =
+    markFromOptions o
     let windowMode = windowCodec o
     let asyncMode = AsyncMode.isEnabled ()
     let server = endpoint (o.Text "server")
@@ -169,6 +170,7 @@ let private runCore (o: Options) =
         let bridge = FlowBridge ValueNone
         let clock = CachedClock(SystemClock())
         let session = Session(Role.Client, p, bridge, clock, config)
+        let statsTag = " session_tag=" + sessionTag p.Keys.SessionId
         bridge.Attach session
         let pace = o.Int("uplink-pace", 0) <> 0
         let tupleMbit = if pace then max 0.0 (o.Float("tuple-mbit", 0.0)) else 0.0
@@ -417,7 +419,9 @@ let private runCore (o: Options) =
         use interrupted = new ManualResetEventSlim(false)
         use _interrupt = onInterrupt (fun () ->
             if stopAt = 0L then stopAt <- Environment.TickCount64 + 2000L
-            interrupted.Set())
+            interrupted.Set()
+            // The sync fallback waits in poller.Wait, not WaitAny: wake it too.
+            poller.Wake())
         // Registration must happen before Wait: a WatchRead after Wait clears
         // the readiness Wait just filled. Accept runs after Wait, where the
         // listener's readiness is still visible.
@@ -436,7 +440,10 @@ let private runCore (o: Options) =
             // mass reset into a session the server keeps --no-path-grace-s) hold the
             // exit off; see NoPathWatch.
             let noPath = carrier.PathOpsPending = 0 && carrier.PathCount = 0 && pending.Count = 0
-            let exitNow = noPathWatch.ShouldExit(clock.FreshNs(), noPath, pool.InFlight + events.Count)
+            // One transition per pass: the reason rides along for the exit log, so an
+            // operator can tell "nothing was being tried" from "the attempts never landed".
+            let pathExit = noPathWatch.Evaluate(clock.FreshNs(), noPath, pool.InFlight + events.Count)
+            let exitNow = pathExit <> NoPathExitReason.NoneYet
             if noPathWatch.Watching && not noPathWakePending then
                 // Nothing else may wake an empty session: come back every 250 ms.
                 match rxChannel with
@@ -448,7 +455,8 @@ let private runCore (o: Options) =
                         ch.Wake()) |> ignore
                 | None -> ()
             if stopAt = 0L && not session.Closed && pool.Target > 0 && exitNow then
-                log "session lost: no path remains, exiting for restart"
+                log ("session lost: no path remains, exiting for restart exit_reason="
+                     + (if pathExit = NoPathExitReason.AbsoluteCapReached then "cap" else "idle"))
                 Environment.Exit 75
             if stopAt > 0L && session.CloseState = CloseState.Open then
                 log "closing the session"
@@ -460,7 +468,7 @@ let private runCore (o: Options) =
                 lastStats <- Environment.TickCount64
                 log ("stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
                          + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
-                         + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax)
+                         + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax + statsTag)
                 Tbt.Contracts.Trace.flush ()
         let acceptNow (pl: Poller) =
             if pl.IsReadable listener then
@@ -491,7 +499,7 @@ let private runCore (o: Options) =
                     log ("stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
                          + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
                          + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax
-                         + coordinator.Stats.DescribeWindow())
+                         + coordinator.Stats.DescribeWindow() + statsTag)
                     Tbt.Contracts.Trace.flush ())
             coordinator.Start()
             // Block on the coordinator's completion signal. The only timed part
@@ -520,7 +528,18 @@ let private runCore (o: Options) =
                 clock.Tick() |> ignore
                 acceptNow poller
                 carrier.Service poller
-        log (if session.Closed then "session closed" else "all paths closed")
+        // Which terminal state, not just that it ended: a peer-confirmed close and a local
+        // retry limit both set Closed, and an operator needs to tell them apart. The existing
+        // prefix is kept so current readers still match.
+        let closeOutcome =
+            match session.CloseOutcome with
+            | CloseOutcome.PeerConfirmed -> "peer-confirmed"
+            | CloseOutcome.PeerResponseAcknowledged -> "peer-acknowledged"
+            | CloseOutcome.RetryExhausted -> "retry-exhausted"
+            | _ -> "none"
+        log (if session.Closed
+             then "session closed close_outcome=" + closeOutcome
+             else "all paths closed")
         joinCts.Cancel()
         if not asyncMode then attachJoined ()
         closePool ()

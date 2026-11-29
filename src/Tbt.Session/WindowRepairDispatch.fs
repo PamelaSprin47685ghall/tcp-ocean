@@ -51,6 +51,15 @@ type WindowRepairDispatch(maxSteps: int) =
             active <- false
             removed
 
+    /// The peer proved this step decoded, so it is no longer a repair target. Dropping a
+    /// held candidate here keeps an already-delivered step from occupying the single slot
+    /// while a real hole at a later step waits.
+    member _.CancelStep(step: uint64) =
+        ledger.RemoveStep step
+        if active && activeStep = step then
+            active <- false
+            repeated <- false
+
     /// ACK is exclusive, authenticated and bounded by the sender's frontier.
     /// An ACK invalidates a held candidate if the peer already has that step.
     member _.AdvanceAck(exclusiveStep: uint64) =

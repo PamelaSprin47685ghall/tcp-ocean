@@ -16,7 +16,25 @@ def read_runs(paths):
     return runs
 
 
-def scenario(run):
+def probe_receipt_state(run):
+    """Whether this run enabled the two-end probe receipts: 1, 0, or "unknown".
+
+    Only `RECORD_PROBE_RECEIPT` is the switch. `run.sh` enables receipts when that value is
+    exactly `1`, so any other recorded value - including `null` for a record where the
+    variable was unset - is off. `PROBE_RECEIPT_TRACE` is deliberately not consulted: `in_ns`
+    clears it inside the namespace and only two launch sites set it, so a recorded value names
+    what the caller exported, never what the run used.
+
+    An absent key is a record from before the switch was captured. Nothing in that file says
+    which way it ran, so it is unknown rather than off.
+    """
+    options = run.get("requested_options", {})
+    if "RECORD_PROBE_RECEIPT" not in options:
+        return "unknown"
+    return 1 if options.get("RECORD_PROBE_RECEIPT") == "1" else 0
+
+
+def scenario(run, segment=None):
     # Omit only seed and result/provenance fields. Keep all effective network
     # settings, pre-run traffic, test durations and product switches together.
     keys = ("owd_ms", "rate_mbit", "loss", "paths", "window", "window_clamp", "seconds",
@@ -35,7 +53,15 @@ def scenario(run):
                                     if line.startswith("server_extra=")), "unknown")
     result["stats_gap_s"] = run.get("stats_gap_s")
     result["instrumentation"] = {key: bool(run.get("requested_options", {}).get(key))
-                                 for key in ("TBT_TRACE", "PING_TRACE", "ECHO_PROBE_LOG")}
+                                   for key in ("TBT_TRACE", "PING_TRACE", "ECHO_PROBE_LOG")}
+    # The receipt switch is not a boolean: an absent key means the record predates the switch
+    # and cannot say which way the run went. Carried both here and in the scenario key so a
+    # marked run never shares a pool with a plain or undated one.
+    # Only the probe stream is instrumented. Keep the receipt out of every other
+    # segment's scenario key so ordinary evidence still pools across the switch.
+    if segment is None or segment == "pingbulk":
+        result["probe_receipt"] = probe_receipt_state(run)
+        result["instrumentation"]["probe_receipt"] = result["probe_receipt"]
     return result
 
 
@@ -136,7 +162,7 @@ def compare(baseline, candidate):
                 metrics = ["ontime_rate", "goodput_mbit"] if record["name"] == "pingbulk" else [
                     "ontime_rate" if record["name"] == "ping" else "goodput_mbit"]
                 for metric in metrics:
-                    key = {"scenario": scenario(run), "segment": record["name"], "metric": metric,
+                    key = {"scenario": scenario(run, record["name"]), "segment": record["name"], "metric": metric,
                            "residual_class": record["transition"]["residual_class"]}
                     encoded = json.dumps(key, sort_keys=True)
                     group = groups.setdefault(encoded, {"key": key, "baseline": [], "candidate": []})
@@ -161,9 +187,21 @@ def compare(baseline, candidate):
         free["median_delta"] = free_delta
         free["status"] = ("review_required" if free["baseline"]["enough_samples"]
                           and free["candidate"]["enough_samples"] and class_known else "insufficient")
+        # A receipt-enabled (or undatable) `pingbulk` is an attribution aid, not a latency
+        # measurement: the server appends a file per frame and that can lengthen the turn-around.
+        # Both sides counting as enabled does not make it a transport measurement. The samples
+        # stay visible, but no verdict is issued from them, and the freeze-free view agrees.
+        withheld = None
+        state = group["key"]["scenario"].get("probe_receipt", 0)
+        if group["key"]["segment"] == "pingbulk" and state != 0:
+            withheld = ("probe_receipt_enabled" if state == 1 else "probe_receipt_unknown")
+        verdict = "review_required" if enough else "insufficient"
+        if withheld is not None:
+            verdict = "instrumentation_excluded"
+            free["status"] = "instrumentation_excluded"
         result.append({**group["key"], "baseline": left, "candidate": right,
                        "median_delta": delta, "freeze_free": free,
-                       "status": "review_required" if enough else "insufficient",
+                       "status": verdict, "withheld": withheld,
                        "note": "Inspect stable floor and interaction failures; a single low sample is not a veto."})
     return result
 

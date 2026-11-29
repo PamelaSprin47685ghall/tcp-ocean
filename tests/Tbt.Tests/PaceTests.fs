@@ -24,7 +24,7 @@ let ``PathPacer 4 Mbit starts with a 4-frame burst then waits for refill`` () =
         n <- n + 1
     Assert.Equal(4, n)
     Assert.False(p.TryTake(L, now))
-    // 1.25 × 4 Mbit × 20 ms (refill dt cap) ≈ 12.5 KiB: at least one more frame.
+    // 1.0 × 4 Mbit × 20 ms (refill dt cap) = 10 KiB: at least one more frame.
     Assert.True(p.TryTake(L, now + 20_000_000L))
 
 [<Fact>]
@@ -47,6 +47,35 @@ let ``PathPacer depth follows 1.25 BDP and a late min-RTT does not grant a full 
         p.OnSent L
         extra <- extra + 1
     Assert.True(extra <= 8, sprintf "late min-RTT bursted %d extra frames" extra)
+
+[<Fact>]
+let ``4 Mbit pacer with wire overhead never overflows a 4 Mbit token-bucket policer over 10 seconds`` () =
+    let frameLen = 1415
+    let wireBytes = frameLen + PathPacer.WireOverheadBytes
+    Assert.Equal(1455, wireBytes)
+    let p = PathPacer(4.0)
+    p.SetMinRtt 800_000_000L
+    // wanem.c:tuple_accept_ex model: strict 4 Mbit/s (500_000 B/s), 32 KiB bucket
+    // = 64 ms burst credit, zero buffering: an overflow is dropped, never queued.
+    let rateBps = 4_000_000.0
+    let burstNs = 64_000_000L
+    let mutable nextFreeNs = 0L
+    let mutable accepted = 0
+    let mutable dropped = 0
+    let start = 1_000_000_000L
+    for ms in 0 .. 10_000 do
+        let now = start + int64 ms * 1_000_000L
+        if p.TryTake(wireBytes, now) then
+            p.OnSent wireBytes
+            let virt = max nextFreeNs (now - burstNs)
+            let tokens = float (now - virt) * rateBps / 8.0 / 1e9
+            if tokens + 1e-9 < float wireBytes then
+                dropped <- dropped + 1
+            else
+                nextFreeNs <- virt + int64 (float wireBytes * 8.0 / rateBps * 1e9)
+                accepted <- accepted + 1
+    Assert.True(accepted >= 3400, sprintf "only %d frames accepted in 10 s" accepted)
+    Assert.Equal(0, dropped)
 
 type Mem() =
     member val InflightV = 0 with get, set

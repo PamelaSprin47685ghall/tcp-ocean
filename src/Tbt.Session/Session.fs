@@ -25,6 +25,21 @@ type CloseState =
     | Draining = 2
     | Closed = 3
 
+/// Why the close transaction reached its terminal state (rule 6).
+///
+/// `Closed` alone cannot tell a peer-confirmed close from a local retry limit, and those
+/// are different facts to an operator: one means the peer agreed, the other means we gave
+/// up. The reason is recorded once, when the state first becomes Closed, and is never
+/// rewritten by a later tick.
+type CloseOutcome =
+    | NoneYet = 0
+    /// We sent SESSION_CLOSE and the peer's SESSION_CLOSED arrived.
+    | PeerConfirmed = 1
+    /// The peer sent SESSION_CLOSE and our SESSION_CLOSED was acknowledged.
+    | PeerResponseAcknowledged = 2
+    /// The control retry limit passed without the peer's answer.
+    | RetryExhausted = 3
+
 /// PATH_CLOSE / PATH_CLOSED (spec 6.10a). A path_id stays blocked until the
 /// transaction ends and the host notes a new join of that id.
 type PathCloseState =
@@ -241,6 +256,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     let ctrl = ControlLog()
     let ctrlBody = Array.zeroCreate<byte> 16
     let mutable closeState = CloseState.Open
+    let mutable closeOutcome = CloseOutcome.NoneYet
     let mutable closeSeq = 0u
     let mutable replySeq = 0u
     let mutable peerCloseReason = -1
@@ -275,6 +291,10 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     let localPathMss: uint16[] = Array.zeroCreate config.MaxPaths
     let pathMssSeq: uint32[] = Array.zeroCreate config.MaxPaths
     let mutable winAcksSent = 0L
+    // WIN_ACK cells that authenticated as cell type WinAck but whose head did not parse.
+    // Without it "never arrived" and "arrived and unreadable" print identically: the frame
+    // entered OnOpened, matched CellType.WinAck, and vanished in the else branch.
+    let mutable winAcksRejected = 0L
     let mutable nackSpan = 0
     let mutable nackDeficit = 0
     let mutable lastNackNs = 0L
@@ -309,6 +329,11 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
               MissingMasks = (if nackDeficit > 0 && windowMode then rx.MissingBitmaps rx.AckStepLo else 0UL) }
         symbol.Clear()
         WinAck.writeHead head symbol
+        // Render only, and only when the header actually carries a request: this is the point
+        // where "the receiver decided to ask" becomes "a frame was built that asks".
+        if Tbt.Contracts.TraceGate.On && (head.NackFlags &&& 1uy) <> 0uy then
+            Tbt.Contracts.Trace.record
+                Tbt.Contracts.Trace.NackRendered head.TLo (uint16 head.Span) (int head.Deficit)
         let meta =
             { Type = CellType.WinAck; Flags = MetaFlags.None; Slot = 0uy; StepUsed = 0uy; Aux = 0us
               RxWinGrant = rx.Grant; StepId = 0UL; AckStepLo = rx.AckStepLo; CarrierWm = tx.CarrierWm path
@@ -317,7 +342,13 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         Meta.write meta (frame.Slice(Layout.MetaOffset, Layout.MetaLength))
         frame.[frame.Length - 2] <- 13uy
         frame.[frame.Length - 1] <- 10uy
+        // The counter the seal is about to consume: Seal bumps NextCounter, so reading after it
+        // would name the next frame instead of this one.
+        let sealedCounter = tx.NextCounter
         tx.Seal(frame, path)
+        if Tbt.Contracts.TraceGate.On && (head.NackFlags &&& 1uy) <> 0uy then
+            Tbt.Contracts.Trace.record
+                Tbt.Contracts.Trace.NackFrameSealed sealedCounter path 0
         winAcksSent <- winAcksSent + 1L
 
     let renderCtrl (frame: Span<byte>) (path: uint16) (now: int64) =
@@ -367,6 +398,12 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         && pathState.[i] = PathCloseState.Idle
         && mss > 0us
         && (pathFits mss || (p.Caps &&& Caps.StraddleOk) <> 0us)
+
+    /// End the close transaction with its reason. The first terminal reason stands: a later
+    /// tick may observe the same closed session again but must not relabel why it closed.
+    let closeWith (reason: CloseOutcome) =
+        closeState <- CloseState.Closed
+        if closeOutcome = CloseOutcome.NoneYet then closeOutcome <- reason
 
     let markPath (i: int) (st: PathCloseState) =
         let was = pathState.[i]
@@ -425,7 +462,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
                 | CtrlOp.SessionClosed ->
                     ctrl.Executed h.ControlSeq
                     ctrlExecuted <- ctrlExecuted + 1L
-                    if closeSeq <> 0u then closeState <- CloseState.Closed
+                    if closeSeq <> 0u then closeWith CloseOutcome.PeerConfirmed
                 | CtrlOp.KeyPrepare ->
                     let next = BinaryPrimitives.ReadUInt32LittleEndian body
                     let cut = BinaryPrimitives.ReadUInt64LittleEndian(body.Slice 4)
@@ -594,6 +631,9 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
             if closeSeq <> 0u then closeState <- CloseState.Closing
             closeSeq <> 0u
     member _.CloseState = closeState
+    /// Why the close ended, or NoneYet while it is still running. Diagnostic only: no
+    /// decision in the session reads it.
+    member _.CloseOutcome = closeOutcome
     /// The close transaction ended: the carrier may close the last path.
     member _.Closed = closeState = CloseState.Closed
     /// The reason byte of the peer's SESSION_CLOSE, or -1.
@@ -706,6 +746,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     member _.MemTier = MemTier.ofCaps p.Caps
     member _.InteractiveSources = interactiveSources
     member _.WinAcksSent = winAcksSent
+    member _.WinAcksRejected = winAcksRejected
     member _.Opener = opener
     /// Decode frontier t_lo of the receive half.
     member _.Frontier = rx.AckStepLo
@@ -713,15 +754,16 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     /// Receive pipeline for one whole data frame of path (spec 6.6). Returns the cell's
     /// authenticated carrier_wm, or UInt64.MaxValue when the frame did not authenticate.
     member this.OnFrame(path: uint16, frame: Span<byte>) : uint64 =
-        match rx.Open(frame, path) with
+        let mutable counter = 0UL
+        match rx.OpenCounted(frame, path, &counter) with
         | ValueNone -> UInt64.MaxValue
-        | ValueSome m -> this.OnOpened(path, frame, m)
+        | ValueSome m -> this.OnOpened(path, frame, m, counter)
 
     /// OnFrame for a frame a pre-opener already authenticated and decrypted.
     member this.OnFramePreOpened(path: uint16, frame: Span<byte>, counter: uint64) : uint64 =
         match rx.OpenPre(frame, counter) with
         | ValueNone -> UInt64.MaxValue
-        | ValueSome m -> this.OnOpened(path, frame, m)
+        | ValueSome m -> this.OnOpened(path, frame, m, counter)
 
     /// A pre-opener for one IO-thread path: its own mask, buffers and key copy, kept in
     /// step with the receive key table through the published snapshot.
@@ -730,7 +772,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         let pre = CellPreOpener(rxDir, s, table, mask (if client then keys.HpDown else keys.HpUp))
         RxPreOpener(pre, (fun () -> Volatile.Read(&rxEpoch)), (fun () -> Volatile.Read(&rxSnapshot)))
 
-    member private _.OnOpened(path: uint16, frame: Span<byte>, m: Meta) : uint64 =
+    member private _.OnOpened(path: uint16, frame: Span<byte>, m: Meta, counter: uint64) : uint64 =
             peerSeen <- true
             tx.OnPeerAck(m.AckStepLo, m.RxWinGrant)
             tx.OnPeerErasure m.ErasureQ16
@@ -752,7 +794,18 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
                     tx.OnPeerDecodedBitmap(h.TLo, h.DecodedBitmap0, h.DecodedBitmap1, h.DecodedBitmap2, h.DecodedBitmap3)
                     if h.NackFlags &&& 1uy <> 0uy then
                         let masks = if h.NackFlags &&& 2uy <> 0uy then h.MissingMasks else 0UL
+                        // Authenticated inbound request, before the transmit half decides:
+                        // recorded here so "never asked" and "asked and refused" differ.
+                        if Tbt.Contracts.TraceGate.On then
+                            Tbt.Contracts.Trace.record
+                                Tbt.Contracts.Trace.NackReceived (uint64 h.TLo) (uint16 h.Span) (int h.Deficit)
+                            // The exact frame, not just the step: this counter is the one the
+                            // sender sealed under, so a reader can match it to that seal and
+                            // tell "never authenticated here" apart from "never asked".
+                            Tbt.Contracts.Trace.record
+                                Tbt.Contracts.Trace.NackFrameAccepted counter path 0
                         tx.OnNack(h.TLo, int h.Span, int h.Deficit, masks)
+                else winAcksRejected <- winAcksRejected + 1L
             | CellType.Heartbeat -> rx.OnHeartbeat m.StepId
             | CellType.Ctrl -> onCtrl (Span<byte>.op_Implicit (frame.Slice(Layout.SymbolOffset, s)))
             | CellType.FlowState when credit.Enabled ->
@@ -835,9 +888,11 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         // Close transaction (rule 6): our close ends with the peer's SESSION_CLOSED; the
         // peer's close ends when our SESSION_CLOSED is acknowledged or the retry limit passes.
         if ctrl.Pending > 0 && ctrl.CheckLimit now then
-            if closeState <> CloseState.Open then closeState <- CloseState.Closed
+            // Unanswered past the retry limit: this is a local give-up, not a peer agreement.
+            if closeState <> CloseState.Open then closeWith CloseOutcome.RetryExhausted
             elif fault.Length = 0 then fault <- "control retry limit"
-        if closeState = CloseState.Draining && not (ctrl.Contains replySeq) then closeState <- CloseState.Closed
+        if closeState = CloseState.Draining && not (ctrl.Contains replySeq) then
+            closeWith CloseOutcome.PeerResponseAcknowledged
         if txAwaitingReady && not tx.CanSeal && fault.Length = 0 then fault <- "rekey failed"
         if closeState = CloseState.Open && not txAwaitingReady && retireSeq = 0u && txKeys.Count = 1 then
             if now - genStartedNs >= rekeyAgeNs || tx.NextCounter - txKeys.NewestStart >= rekeyCells then
@@ -856,6 +911,12 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
                         markPath i PathCloseState.Closed
         rx.Service now
         rx.Release()
+        // Reclaim half-open flows. tryClose needs both directions done, and a peer that drops
+        // its connection without a FIN leaves a slot Active forever, still charged for its C0
+        // of the shared pool. Live: flows=55 with zero established sockets, a live flow capped
+        // at C0, the carrier buffer full and the peer's cwnd at 1-2 MSS. A minute is far above
+        // any carrier RTT seen live, and Reap refreshes on byte progress, so a slow flow lives.
+        flows.Reap(now, 60_000_000_000L)
         // StepRing allocates capacity * 16 * symbol once and never returns it.
         // Decoder rows have no public byte owner, so they are not guessed.
         // PoolUsed is a credit promise and is never reported as memory.
@@ -904,6 +965,10 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
                 nackDeficit <- deficit
                 lastNackNs <- now
                 ackDue <- true
+                // Local handoff only: the frame that carries this is rendered below.
+                if Tbt.Contracts.TraceGate.On then
+                    Tbt.Contracts.Trace.record
+                        Tbt.Contracts.Trace.NackRequested (uint64 rx.AckStepLo) 0us deficit
             else nackDeficit <- 0
         // FLOW_STATE (spec 6.10b.4, FST-1): changes at most every 10 ms, a snapshot every 1 s.
         if credit.Enabled && not flowStateDue then
@@ -991,16 +1056,30 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     /// As TryBeginSource, for slot: an interactive flow uses the interactive reserve and its
     /// step goes before bulk cells (spec 16.3).
     member this.TryBeginSourceFor(slot: int, app: byref<Span<byte>>) =
-        // A full interactive reserve sends the source on the bulk path (no wait for it).
-        let interactive =
-            this.IsInteractive slot && (tx.CanFillUrgent || (tx.NoteUrgentFull(); false))
+        // An interactive flow prefers the reserve; a full reserve still admits the source
+        // on the bulk path. Charge NoteUrgentFull only when such a source was actually
+        // admitted - a retry that admits nothing must not inflate the overflow counter.
+        let wantUrgent = this.IsInteractive slot
+        let canUrgent = wantUrgent && tx.CanFillUrgent
         let mutable symbol = Span<byte>.Empty
-        if governor.Order.StopIntake && not interactive then false
-        elif tx.TryBeginSource(&symbol, interactive) then
-            beganInteractive <- interactive
+        if governor.Order.StopIntake && not wantUrgent then false
+        elif tx.TryBeginSource(&symbol, canUrgent) then
+            if wantUrgent && not canUrgent then tx.NoteUrgentFull()
+            beganInteractive <- canUrgent
             app <- symbol.Slice Layout.EnvelopeLength
             true
-        else false
+        else
+            // Back-pressure: CommitSource never runs, so the HHF window would age out
+            // and whitewash a stalled heavy hitter into an interactive flow. Nudge the
+            // window forward (keeping the heavy byte total in the last window) so the
+            // flow stays non-interactive across the stall.
+            if not wantUrgent then
+                let now = clock.NowNs()
+                let age = now - hhfStart.[slot]
+                if age >= hhfWindowNs then
+                    hhfLast.[slot] <- max hhfBytes.[slot] hhfLast.[slot]
+                    hhfStart.[slot] <- now - (age % hhfWindowNs)
+            false
 
     /// Commit the source begun last: len user bytes of slot; fin ends the stream.
     member _.CommitSource(slot: int, len: int, fin: bool) =
@@ -1047,6 +1126,16 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     member _.PumpFlow(slot: int) =
         flows.Pump slot
         rx.Release()
+
+    /// Drain the reserved bytes of every flow. The owner thread calls this once per service
+    /// round: reserved custody is not in the bridge's writable set, so no socket event will
+    /// ever ask for it (see `FlowTable.PumpReserved`).
+    member _.PumpReserved() =
+        flows.PumpReserved()
+        rx.Release()
+
+    /// True when some flow holds reserved bytes that the local socket has not taken.
+    member _.HasFlowReserve = flows.HasReserve
 
     /// End of an input round: send pending RSTs, then seal a partly filled step.
     /// RST uses the close reserve, not the bulk fill path: a full data queue must not

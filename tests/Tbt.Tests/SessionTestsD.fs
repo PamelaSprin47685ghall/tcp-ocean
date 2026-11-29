@@ -315,6 +315,43 @@ let ``256 flows opened one after another with readers that take nothing stay wit
 
 
 [<Fact>]
+let ``five open flows leave pool room, so a sixth still grows past C0`` () =
+    let config = { SessionConfig.defaults with WindowSteps = 2048 }
+    let pair = Pair(config, 4, 0.0, 11)
+    pair.ServerPort.WriteLimit <- 0
+    let c = pair.Client
+    let s = pair.Server
+    let c0 = int64 config.Credit.Initial
+    let pool = int64 config.Credit.PoolBytes
+    // The byref lives inside the closure: a byref cannot be captured from an enclosing scope.
+    let openOne () =
+        let mutable slot = -1
+        let mutable app = Span<byte>.Empty
+        Assert.True(c.TryOpenFlow(&slot))
+        Assert.True(c.TryBeginSourceFor(slot, &app))
+        c.CommitSource(slot, 0, false)
+        c.Flush()
+        for _ in 1 .. 20 do pair.Round() |> ignore
+        slot
+    // Five flows hold promises and deliver nothing: every promise stays charged to the pool.
+    let first = [| for _ in 1 .. 5 -> openOne () |]
+    Assert.Equal(5, s.Flows.RxActive)
+    let usedFive = s.Flows.PoolUsed
+    // A per-flow split of the pool spends it exactly, so five flows would hold ~all of it.
+    // Half a pool is 24 MiB; the limit leaves 8 MiB of slack for promises made at a lower count.
+    Assert.True(usedFive <= pool * 5L / 8L, sprintf "five flows hold %d of %d" usedFive pool)
+    for slot in first do
+        Assert.True(s.Flows.[slot].RxLimit >= uint64 c0)
+    // The promise of the newcomers must not be C0: that is the stall seen on a live session.
+    let sixth = openOne ()
+    Assert.Equal(6, s.Flows.RxActive)
+    let limit = s.Flows.[sixth].RxLimit
+    // The seed promise is C0 plus an eighth of the fair share; before the fix it was C0 alone.
+    Assert.True(limit >= uint64 (8L * c0), sprintf "sixth flow limit %d, C0 %d" limit c0)
+    // And the pool must still have free room after that promise, not sit at 100%.
+    Assert.True(s.Flows.PoolUsed <= pool * 5L / 8L, sprintf "pool used %d of %d" s.Flows.PoolUsed pool)
+
+[<Fact>]
 let ``unpaced repair slots do not preempt unsent originals, except a 1-in-4 share`` () =
     // Empty original queue: a waiting repair may go at once.
     Assert.True(RepairSendOrder.canSendRepair 0 true 0)

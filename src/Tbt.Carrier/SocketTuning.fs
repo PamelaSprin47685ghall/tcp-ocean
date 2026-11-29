@@ -164,9 +164,47 @@ module SocketTuning =
             | :? ObjectDisposedException as e ->
                 { Requested = clamp; Applied = false; Supported = true; Error = e.Message }
 
+    /// Linux SO_MARK from `TBTUN_SO_MARK` (decimal, or hex with a 0x prefix). 0 means unset.
+    ///
+    /// A host whose local proxy TUN claims every destination (`ip rule ... lookup 2022`) also captures
+    /// the carrier sockets themselves, so the tunnel runs inside the proxy that runs inside it:
+    /// TBTun then measures a 0.1 ms loopback RTT and a 2.5 Gbit/s imaginary bandwidth, and every
+    /// rho, credit and cwnd decision is made on a link that does not exist. IPv6 has no uidrange
+    /// matcher, so a per-destination `ip rule to <server>` is the only address-based escape, and it
+    /// breaks when the server address changes. A mark is address-free: mark the carrier socket
+    /// here and route it with `ip -6 rule fwmark 0x1 lookup main pref 8896` (and the IPv4 twin).
+    let soMarkFromEnv () =
+        match Environment.GetEnvironmentVariable "TBTUN_SO_MARK" |> Option.ofObj with
+        | None -> 0
+        | Some raw when String.IsNullOrWhiteSpace raw -> 0
+        | Some raw ->
+            let text = raw.Trim()
+            let hex = text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            let body = if hex then text.Substring 2 else text
+            let style =
+                if hex then Globalization.NumberStyles.HexNumber
+                else Globalization.NumberStyles.Integer
+            match Int32.TryParse(body, style, Globalization.CultureInfo.InvariantCulture) with
+            | true, v -> v
+            | _ -> 0
+
+    let private soMark = lazy (soMarkFromEnv ())
+
+    /// Apply SO_MARK (SOL_SOCKET = 1, SO_MARK = 36) to a carrier socket before connect.
+    /// Needs CAP_NET_ADMIN. A failure is silent: an unmarked socket still works, it just
+    /// stays visible to the TUN, and the operator sees the double tunnel in its metrics.
+    let applySoMark (socket: Socket) =
+        let mark = soMark.Value
+        if mark <> 0 && OperatingSystem.IsLinux() then
+            try socket.SetRawSocketOption(1, 36, ReadOnlySpan(BitConverter.GetBytes mark))
+            with
+            | :? SocketException -> ()
+            | :? ObjectDisposedException -> ()
+
     /// Settings for a path socket: no Nagle, small unsent queue (Linux TCP_NOTSENT_LOWAT).
     /// clamp is TCP_WINDOW_CLAMP in bytes (default WindowClamp, spec ch. 9).
     let pathWith (socket: Socket, clamp: int, notsentLowat: int, userTimeoutMs: int) =
+        applySoMark socket
         let notsentLowat = if notsentLowat <= 0 then NotSentLimit else notsentLowat
         socket.NoDelay <- true
         // Linux TCP_CONGESTION (level 6, option 13). Some hosts default to cubic;
@@ -305,12 +343,38 @@ module WriteGate =
     /// 6 KiB (40 ms), not the 64 KiB floor that queued for 488 ms. A 1.3 MiB/s daytime
     /// path opens to its 40 ms budget, capped at 128 KiB. No sample uses a 16 KiB probe
     /// so the first measurement can complete without a one-second self-queue.
-    let rateAwareLimits (configuredMax: int) (valid: bool) (deliveryRateBps: int64) (caState: int) =
+    let rateAwareLimits (configuredMax: int) (valid: bool) (deliveryRateBps: int64) (caState: int) (cwndBytes: uint32) =
         let configured = max SocketTuning.GatePass1Limit configuredMax
         if not valid || deliveryRateBps <= 0L then
             struct (SocketTuning.GatePass1Limit, min configured 16384)
         else
-            let pass1 = clamp 4096 16384 (bytesFor deliveryRateBps 12L)
+            // The kernel's own in-flight size does not depend on our measurement, so flooring
+            // both gates at it cannot close the starvation loop. Pass 1 used to be the bare
+            // 12 ms budget, with the floor applied only to pass 2: at 5 % loss the sampled rate
+            // fell to a few hundred kbit/s, the pass-1 ceiling collapsed to 4-8 KiB, the kernel
+            // socket's unsent bytes stayed above it, and 96.8 % of admissions were refused
+            // (gate1 = 59 235 passed against 1 786 691 denied) while the uplink ran at
+            // 5 Mbit/s. Pass 1 is the gate a path sees first, so it must break the loop too.
+            let cwndFloor =
+                if cwndBytes = 0u then 0 else min 32768 (int cwndBytes)
+            let pass1 = max (clamp 4096 16384 (bytesFor deliveryRateBps 12L)) cwndFloor
             let mutable pass2 = clamp 6144 131072 (bytesFor deliveryRateBps 40L)
-            if caState >= 3 then pass2 <- min pass2 8192
+            // The ceiling above is 40 ms at the path's *own* delivered rate, and that rate is
+            // produced by the ceiling it sets: a path we starved measures slow, and the slow
+            // rate yields a ceiling that keeps starving it. Live, a path with a 281-segment
+            // cwnd (407 KiB) at 435 ms RTT measured a few hundred kbit/s, so its ceiling fell
+            // to about 10 KiB — 23 KiB/s of allowance at 435 ms — and it sent 1415 bytes in
+            // eight seconds while three of four carriers sat idle and the tunnel ran at
+            // 13 Mbit/s. Floor the ceiling at the cwnd the kernel itself keeps in flight:
+            // that quantity does not depend on our measurement, so it cannot close the loop.
+            // No more than 32 KiB, and never more than the kernel itself holds. A larger floor
+            // let the gate admit far more per path than one frame, so TryBeginFrame failed right
+            // after admission: live, beginFail 1 940 193 against gate1Pass 2 053 378.
+            let cwndFloor =
+                if cwndBytes = 0u then 0 else min 32768 (int cwndBytes)
+            // Recovery keeps its tightening, but only down to the floor: the old 8 KiB cap at
+            // 435 ms RTT is 75 KiB/s, which is the starvation above wearing a different hat.
+            let floorHere = if caState >= 3 then min cwndFloor 32768 else cwndFloor
+            if caState >= 3 then pass2 <- min pass2 (min 8192 floorHere)
+            pass2 <- max pass2 floorHere
             struct (pass1, min configured pass2)

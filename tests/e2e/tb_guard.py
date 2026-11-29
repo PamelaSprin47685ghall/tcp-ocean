@@ -34,6 +34,21 @@ def process_start(pid, proc=Path('/proc')):
     return fields[19], int(fields[1]), fields[0]
 
 
+def verify_run(state, netns, work=None, name=None):
+    # One ownership test, shared by Scope.check and the optional cleanup signal, so the
+    # two can never drift. A missing namespace, a changed inode, or a work directory
+    # that is not this run's is a refusal, never an empty run.
+    if work is not None and state.get('work') != work:
+        raise RuntimeError('Work directory does not belong to this run')
+    if name is not None and name not in state['namespaces']:
+        raise RuntimeError('Namespace does not belong to this run: ' + name)
+    for ns_name, expected in state['namespaces'].items():
+        path = netns / ns_name
+        if path.is_symlink() or not path.exists() or identity(path) != expected:
+            raise RuntimeError('Namespace ownership changed; refusing: ' + ns_name)
+    return state
+
+
 class Scope:
     def __init__(self, base=BASE, netns=NETNS, boot=None):
         self.base = base
@@ -89,11 +104,7 @@ class Scope:
         state = self.load()
         if complete and set(state['namespaces']) != set(state['names']):
             raise RuntimeError('Run is incomplete')
-        for name, expected in state['namespaces'].items():
-            path = self.netns / name
-            if path.is_symlink() or not path.exists() or identity(path) != expected:
-                raise RuntimeError('Namespace ownership changed; refusing: ' + name)
-        return state
+        return verify_run(state, self.netns)
 
     def record_process(self, role, pid, parent):
         state = self.load()
@@ -139,6 +150,126 @@ class Scope:
             self.save(state)
 
 
+def terminate_owned_child(pid, parent, grace_seconds, proc=Path('/proc')):
+  """Signal one proven direct child of `parent`; never a bare numeric PID.
+
+  Returns 'exited' (already gone, nothing sent), 'terminated' (gone after TERM inside
+  the grace window), 'killed' (SIGKILL, observed to land), 'refused' (no signal: the
+  target is not a direct child of `parent`, is this helper itself, or its identity
+  could not be read - the process may therefore still be alive) or 'still_live' (both
+  polls timed out, so nothing proved the SIGKILL landed). Only 'exited', 'terminated'
+  and 'killed' are cleanup success. Every signal goes over a pidfd opened before the
+  parentage check, so a recycled PID cannot be hit. The helper never waits: the owning
+  shell collects the status."""
+  pid = int(pid)
+  if pid == os.getpid():
+      return 'refused'
+  fd = None
+  try:
+      fd = os.pidfd_open(pid, 0)
+  except (ProcessLookupError, FileNotFoundError):
+      return 'exited'
+  except (PermissionError, ValueError):
+      return 'refused'
+  try:
+      try:
+          _, actual_parent, status = process_start(pid, proc)
+      except (FileNotFoundError, ProcessLookupError, IndexError):
+          return 'exited'
+      if actual_parent != int(parent) or status == 'Z':
+          return 'refused'
+      poller = select.poll()
+      poller.register(fd, select.POLLIN)
+      signal.pidfd_send_signal(fd, signal.SIGTERM)
+      if poller.poll(max(0, int(float(grace_seconds) * 1000))):
+          return 'terminated'
+      signal.pidfd_send_signal(fd, signal.SIGKILL)
+      # A timeout is not an exit: only a poll that reports the child gone proves the
+      # SIGKILL landed. An unconfirmed kill must not be reported as cleanup success.
+      if poller.poll(2000):
+          return 'killed'
+      return 'still_live'
+  except ProcessLookupError:
+      return 'exited'
+  finally:
+      os.close(fd)
+
+
+def server_pid(far_pids, server_exe, pid_exe):
+    matches = []
+    for pid in far_pids:
+        try:
+            if pid_exe(pid) == server_exe:
+                matches.append(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    if len(matches) > 1:
+        raise RuntimeError('Multiple server processes in owned namespace')
+    return matches[0] if matches else None
+
+
+def owned_pids(scope, work, name, executable):
+    state = scope.check()
+    if state.get('work') != work or name not in state['namespaces']:
+        raise RuntimeError('Work directory or namespace does not belong to this run')
+    expected = state['namespaces'][name]
+    exe = os.path.realpath(executable)
+    listed = subprocess.check_output(['ip', 'netns', 'pids', name], text=True)
+    found = []
+    for token in listed.split():
+        pid = int(token)
+        try:
+            if identity(Path('/proc') / str(pid) / 'ns/net') != expected:
+                continue
+            if os.readlink(f'/proc/{pid}/exe') == exe:
+                found.append(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    scope.check()
+    return found
+
+
+def signal_owned(scope, work, name, executable, sig):
+    for pid in owned_pids(scope, work, name, executable):
+        try:
+            fd = os.pidfd_open(pid, 0)
+            try:
+                state = scope.check()
+                if state.get('work') != work or name not in state['namespaces']:
+                    raise RuntimeError('Run ownership changed before signalling')
+                if identity(Path('/proc') / str(pid) / 'ns/net') != state['namespaces'][name]:
+                    continue
+                if os.readlink(f'/proc/{pid}/exe') != os.path.realpath(executable):
+                    continue
+                signal.pidfd_send_signal(fd, sig)
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def signal_if_owned(scope, work, name, executable, sig):
+    """The optional cleanup signal: silent only when this run has no manifest left.
+
+    `run.sh` cleanup resumes and terminates carriers that a run may have left paused.
+    A startup that failed before the carriers existed has already had its manifest
+    removed by the owning rollback, so those signals have no target and must be quiet -
+    they used to print `[Errno 2] No such file` four times after the real failure.
+
+    Only the manifest read itself may answer `no-run`. One read decides it, and the
+    same state is then checked for this run's work directory and namespaces, so a
+    corrupt, unreadable, foreign, or no-longer-owned manifest still raises, sends
+    nothing, and stays on disk for the operator.
+    """
+    try:
+        state = scope.load()
+    except FileNotFoundError:
+        return 'no-run'
+    verify_run(state, scope.netns, work=work, name=name)
+    signal_owned(scope, work, name, executable, sig)
+    return 'signal'
+
+
 def protected_base():
     if os.geteuid() != 0:
         raise RuntimeError('Run the testbed explicitly as root')
@@ -179,6 +310,36 @@ def main(args):
         state = scope.check(complete=args[0] != 'partial' if args else True)
         for name in state['namespaces']:
             print(name)
+    elif command == 'signal-if-owned':
+        work, name, executable, sig_name = args[:4]
+        signal_if_owned(scope, work, name, executable,
+                        {'TERM': signal.SIGTERM, 'STOP': signal.SIGSTOP,
+                         'CONT': signal.SIGCONT}[sig_name])
+    elif command in ('pids', 'server-pid', 'signal'):
+        work, name, executable = args[:3]
+        if command == 'signal':
+            sig = {'TERM': signal.SIGTERM, 'STOP': signal.SIGSTOP,
+                   'CONT': signal.SIGCONT}[args[3]]
+            signal_owned(scope, work, name, executable, sig)
+        else:
+            pids = owned_pids(scope, work, name, executable)
+            if command == 'server-pid':
+                pid = server_pid(pids, os.path.realpath(executable),
+                                 lambda p: os.readlink(f'/proc/{p}/exe'))
+                if pid is not None:
+                    print(pid)
+            else:
+                for pid in pids:
+                    print(pid)
+    elif command == 'terminate-child':
+        pid, parent, grace = int(args[0]), int(args[1]), float(args[2])
+        # The caller cannot name an arbitrary parent: it must be the process that
+        # spawned this CLI. Bash only exec-optimises a trailing command and netns.sh
+        # keeps running after the call, so getppid() is the launching shell itself.
+        if parent != os.getppid():
+            print('refused')
+        else:
+            print(terminate_owned_child(pid, parent, grace))
     elif command == 'down':
         if not scope.file.exists():
             print('No owned run; no namespace or process touched')

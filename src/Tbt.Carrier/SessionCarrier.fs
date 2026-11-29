@@ -8,6 +8,14 @@ open System.Collections.Concurrent
 open Tbt.Contracts
 open Tbt.Session
 
+/// Pure accounting for the unpaced repair budget. A repair attempt that Prepare invalidated
+/// and that fell through to ordinary DATA is not a repair and must not reset the counter.
+module SessionCarrierInternals =
+    let advanceRepairCredit (previous: int) (renderedRepair: bool) (renderedData: bool) =
+        if renderedRepair then 0
+        elif renderedData then previous + 1
+        else previous
+
 /// One session-level member of the client uplink RateGroup. Delivery for rate
 /// samples is arrival evidence (WIN_ACK t_hi / UniqueArrived), not only
 /// cumulative peer_ack: a later-seen step means the bottleneck already carried
@@ -95,6 +103,25 @@ type PathSet() =
             next.[cur.Length] <- p
             publish next)
 
+    /// Publish one replacement snapshot and return the displaced path, if any.
+    member _.Swap(p: IPath) =
+        lock gate (fun () ->
+            let cur = snapshot ()
+            let mutable i = 0
+            while i < cur.Length && cur.[i].PathId <> p.PathId do i <- i + 1
+            if i = cur.Length then
+                let next = Array.zeroCreate<IPath>(cur.Length + 1)
+                Array.blit cur 0 next 0 cur.Length
+                next.[cur.Length] <- p
+                publish next
+                None
+            else
+                let next = Array.copy cur
+                let old = next.[i]
+                next.[i] <- p
+                publish next
+                Some old)
+
     member _.RemoveAt(i: int) =
         lock gate (fun () ->
             let cur = snapshot ()
@@ -175,6 +202,7 @@ and [<Struct>] PathEnum =
 /// threads made the enumerator throw InvalidOperation_EnumFailedVersion.
 type private PathOp =
     | PathAdd of IPath
+    | PathReplace of IPath
     | PathRemove of uint16
 
 [<Sealed>]
@@ -240,6 +268,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// the stale/foreign/regression counters. Separate from `flow_credit` so the existing field
     /// keeps its exact meaning and no parser has to re-learn it.
     let peerDiagBuf = System.Text.StringBuilder(128)
+    /// Queued-but-undeliverable sources per flow slot: `<slot>:<gen>:<count>:<headOffset>`.
+    /// Both `Bind` and `Deliver` are traced only after the per-flow gate opens, so without this
+    /// field a run cannot tell "still in the decoder" from "decoded, waiting for a lower offset".
+    /// `headOffset` is -1 for an empty queue. A positive count alone is NOT a hole: the queue also
+    /// fills behind a slow reader, so read it with `reserve` and the `flow_credit` frontier.
+    let pendDiagBuf = System.Text.StringBuilder(128)
     let describeBuf = System.Text.StringBuilder(4096)
 
     let classOf (id: uint16) =
@@ -275,7 +309,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// `TCP_CA_Loss` (4) is genuinely not moving right now.
     let healthTier (h: PathHealth) =
         if not h.Valid then 0
-        elif h.CaState >= 4uy then 2
+        // A path retransmitting more than it delivers is not "lossy but working": it spends
+        // capacity without carrying payload (live: 1.09 retransmissions per byte sent, 14.3 %
+        // of the queued bytes, cwnd 29, 205 kbit/s). Tier 1 keeps it in the deficit rotation
+        // where its weight is now near zero; Tier 2 lets the write loop skip it entirely until
+        // the kernel's retransmission count falls back below the line.
+        elif h.CaState >= 4uy || h.RetransRate > 0.5 then 2
         elif h.CaState >= 2uy || h.Lost > 0u then 1
         elif h.CaState = 0uy && h.Retrans = 0u && h.RetransRate < 0.15
              && (h.CwndBytes = 0u || h.UnackedBytes < (h.CwndBytes * 9u) / 10u)
@@ -349,7 +388,16 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         if floor = Int64.MaxValue then floor <- 1L
         for i in 0 .. n - 1 do
             let struct (_, h) = pSnap.[i]
-            weights.[i] <- DeficitWheel.Share h.DeliveryRate floor
+            // Weight by *effective* delivery, not raw delivery. `DeliveryRate` counts bytes
+            // the kernel acknowledged, including bytes it had to retransmit, so a path losing
+            // most of its segments still reports a healthy rate: live, one carrier had
+            // bytes_retrans / bytes_sent = 1.09 (it delivered more retransmissions than the
+            // application put in) and the wheel handed it the largest deficit share while
+            // `healthRank` sorted it last. Ranking and weighting said opposite things, and the
+            // slowest carrier with the worst loss won the most frames.
+            let effRate =
+                int64 (float h.DeliveryRate * (1.0 - min 1.0 h.RetransRate))
+            weights.[i] <- DeficitWheel.Share effRate floor
         // Credit is added once per published sample, not once per frame.
         deficit.Refill weights
         let stale = ResizeArray<uint16>()
@@ -582,12 +630,16 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
 
     let mutable tuplePacerDenied = false
 
+    // pathAllows/chargePath take the payload frame length (fl). The bucket is billed on
+    // wire bytes, so add the IPv4+TCP header here once for every caller. group.OnSent and
+    // wireOut stay on payload bytes; this is the same split TunPath.CommitFrame uses.
     let pathAllows (pathId: uint16) (bytes: int) (now: int64) =
         match pacerOf pathId with
         | None -> true
         | Some p ->
             p.SetMinRtt session.Tx.MinRttNs
-            let ok = p.TryTake(bytes, now)
+            let wireBytes = bytes + PathPacer.WireOverheadBytes
+            let ok = p.TryTake(wireBytes, now)
             // A tuple pacer refusal is capacity evidence exactly like a gate refusal.
             // Without this, --tuple-mbit sessions could stay pinned to the initial
             // working set while spare paths sat idle (the 64 -> 27 shrink signature).
@@ -596,7 +648,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
 
     let chargePath (pathId: uint16) (bytes: int) =
         match pacerOf pathId with
-        | Some p -> p.OnSent bytes
+        | Some p -> p.OnSent (bytes + PathPacer.WireOverheadBytes)
         | None -> ()
 
     let uniqueInflight (fl: int) =
@@ -678,6 +730,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// it instead of asking the kernel twice, and only revisits paths whose gate
     /// refused them in pass 1.
     let mutable batchNotSent = Array.zeroCreate<int> 512
+    // Indexed by live slot, cleared once per batch. A link that refused TryBeginFrame is
+    // not re-picked inside the same batch: see the skip branch in writeBatch.
+    let mutable beginFailed = Array.zeroCreate<bool> 512
     /// writeBatch gate diagnostics. Cumulative; the difference between two
     /// Describe windows is the per-window rate.
     let mutable gate1Pass = 0L
@@ -697,7 +752,10 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let now = session.Clock.NowNs()
         primeSample ()
         if paths.Count > batchNotSent.Length then
-            batchNotSent <- Array.zeroCreate<int> (max paths.Count (batchNotSent.Length * 2))
+            let grown = max paths.Count (batchNotSent.Length * 2)
+            batchNotSent <- Array.zeroCreate<int> grown
+            beginFailed <- Array.zeroCreate<bool> grown
+        Array.fill beginFailed 0 beginFailed.Length false
         // Rank against one snapshot, then index *that* array. `rankedOrder` holds positions, so
         // reading `paths.[idx]` would apply an old position to a newer array: after a concurrent
         // removal that is an out-of-range read or a different path than the ranking described.
@@ -708,10 +766,26 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             rebuildRanking ()
         let live = rankSnap
         let mutable batchLimited = false
+        // Set when every position scanned in a pass had already refused TryBeginFrame in
+        // this batch. Nothing can advance then, so the pass loop must stop rather than
+        // spin: live, the same full ring was re-picked 31 698 212 times.
+        let mutable beginBlockedAll = false
         // Control frames and repairs are work even when the application has nothing to send.
         // Gating the whole batch on WantsToSend is what let a server with a pending WIN_ACK
         // spin (WaitUs returns 0 while ControlWaiting) and emit nothing for 8 s.
-        while progress && passes < 4 && budget > 0 && paths.Count > 0
+        // A pass offers each path one frame; a step needs SlotsPerStep (16) frames, so a
+        // four-pass batch could advance the encoder by exactly one step per round. At 5 %
+        // loss the round rate fell to ~70 rounds/s (carrier 218 Mbit/s, grant 500+ steps
+        // spare, queued 0), which pinned a live download at 67 steps/s = 7.7 Mbit/s while
+        // the 0 %-loss matrix, same code, ran 1400 rounds/s and hit 177. Passes are bounded
+        // by `budget` (a frame count), `beginBlockedAll` (no path accepted anything) and the
+        // work predicate, so raising the ceiling only lets a productive round use its
+        // budget instead of discarding 240 of 256 frames.
+        while progress
+              && passes < budget
+              && budget > 0
+              && paths.Count > 0
+              && not beginBlockedAll
               && (session.WantsToSend || session.ControlWaiting || session.RepairWaiting) do
             progress <- false
             gated <- false
@@ -774,16 +848,33 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             let mutable healthSkipBudget = max 1 scanLimit
             let mutable maxRate = 0L
             let mutable measured = 0
+            // Credit follows the same effective rate as the deficit wheel. Using the raw
+            // rate here while the wheel used the effective one left a path that retransmits
+            // more than it delivers with prompt credit and no weight — two schedulers
+            // disagreeing about the same carrier.
+            let effRateOf (h: PathHealth) =
+                if h.Valid && h.DeliveryRate > 0L then
+                    int64 (float h.DeliveryRate * (1.0 - min 1.0 h.RetransRate))
+                else 0L
             for k in 0 .. scanLimit - 1 do
                 let h = healthOf live.[rankedOrder.[k]]
-                if h.Valid && h.DeliveryRate > 0L then
+                let e = effRateOf h
+                if e > 0L then
                     measured <- measured + 1
-                    maxRate <- max maxRate h.DeliveryRate
+                    maxRate <- max maxRate e
             let weighted = measured >= 2 && maxRate > 0L
             let refillCredit (link: IPath) =
                 let h = healthOf link
-                let rate = if h.Valid && h.DeliveryRate > 0L then h.DeliveryRate else max 1L (maxRate / 64L)
-                let quantum = max 1L (int64 (float fl * (float (min rate maxRate) / float maxRate)))
+                let e = effRateOf h
+                let rate = if e > 0L then e else max 1L (maxRate / 64L)
+                // Anti-starvation floor. A path that carries nothing measures nothing, and a
+                // zero rate share then yields a one-byte quantum: 1448 rounds to earn a single
+                // frame. That is the live picture of three of four carriers sending zero bytes
+                // for eight seconds while the tunnel ran at one carrier's rate. A quarter-frame
+                // quantum lets a starved path earn a frame in four rounds; the deficit wheel
+                // still decides how often, so rate weighting survives.
+                let proportional = int64 (float fl * (float (min rate maxRate) / float maxRate))
+                let quantum = max (max 1L (int64 fl / 4L)) proportional
                 let mutable old = 0L
                 weightedCredits.TryGetValue(link, &old) |> ignore
                 weightedCredits.[link] <- min (int64 fl * 4L) (old + quantum)
@@ -793,6 +884,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             for pass in 1 .. 2 do
               if (pass = 1 || gated || healthSkipBudget <= 0) && not idle then
                 let mutable j = 0
+                let mutable blocked = 0
                 while j < scanLimit && budget > 0 && not idle do
                     let rankPos = (next + j) % scanLimit
                     let idx = rankedOrder.[rankPos]
@@ -806,6 +898,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                         // accumulating its fractional quantum. Advance the bounded
                         // pass loop so an eligible slow path is not stranded.
                         if weighted then progress <- true
+                    elif beginFailed.[idx] then
+                        // Already refused TryBeginFrame in this batch; its ring is still
+                        // full, so re-picking it cannot succeed. Count the blocked
+                        // position and end the batch once every scanned path is blocked.
+                        blocked <- blocked + 1
+                        if blocked >= scanLimit then beginBlockedAll <- true
                     elif skipForHealth then
                         deficit.Charge(idx, 1)
                         healthSkipBudget <- healthSkipBudget - 1
@@ -835,7 +933,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                             match policed with
                             | ValueSome limits -> limits
                             | ValueNone ->
-                                WriteGate.rateAwareLimits gatePass2 h.Valid h.DeliveryRate (int h.CaState)
+                                WriteGate.rateAwareLimits gatePass2 h.Valid h.DeliveryRate (int h.CaState) h.CwndBytes
                         let mutable frame = Span<byte>.Empty
                         let notSent =
                             if pass = 1 then
@@ -846,11 +944,17 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                             else batchNotSent.[idx]
                         let eligible = pass = 1 || (notSent <> 0 && notSent <> Int32.MaxValue)
                         let admitted =
-                            if not eligible then false
+                            if not link.CanBeginFrame then
+                                // One frame is already in flight, or the ring is full. Admitting
+                                // it anyway only to have TryBeginFrame refuse it made beginfail
+                                // 97 % of gate1 on a live 5 %-loss run, and the refused rounds
+                                // crowded out the carriers that could move. Skip it this round,
+                                // as a byte-gate denial does, so the batch continues elsewhere.
+                                beginFailed.[idx] <- true
+                                false
+                            elif not eligible then false
                             elif (if pass <= 1 then notSent >= 0 && notSent <= pathPass1
                                       else notSent < 0 || notSent <= pathPass2) then
-                                if pass = 1 then gate1Pass <- gate1Pass + 1L
-                                else gate2Pass <- gate2Pass + 1L
                                 true
                             else
                                 deficit.Charge(idx, 1)
@@ -861,11 +965,23 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                 batchLimited <- true
                                 false
                         let begun = admitted && link.TryBeginFrame(&frame)
+                        if begun then
+                            // The admission counter counts frames that started, never attempts. On
+                            // the attempt, any condition the gate could not see inflated beginfail to
+                            // 98.5 % of gate1 at every loss level, and the number read as a transport
+                            // bottleneck when it was bookkeeping.
+                            if pass = 1 then gate1Pass <- gate1Pass + 1L
+                            else gate2Pass <- gate2Pass + 1L
                         if weighted && not begun then weightedCredits.Remove link |> ignore
                         if admitted && not begun then
+                            // A path that cannot start a frame this instant is not a reason to end
+                            // the batch. Setting batchLimited/activeSaturated here stopped the loop
+                            // before it reached the healthy carriers, so one congested path starved
+                            // the whole session: live, three of four carriers idle while the tunnel
+                            // ran at a single carrier's rate. Count it, skip this link this round,
+                            // and let the others carry the batch.
                             beginFail <- beginFail + 1L
-                            batchLimited <- true
-                            activeSaturated <- true
+                            beginFailed.[idx] <- true
                         if begun then
                             let mutable allowRepair = true
                             let mutable charge = 0
@@ -896,14 +1012,15 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                             if produced then
                                 let uniqueDelta = session.Tx.UniqueRendered - uniqueBefore
                                 link.CommitFrame()
+                                if charge = 2 && tupleMbit > 0.0 && uniqueDelta > 0L then
+                                    Trace.record Trace.PacedSourceCommitted 0UL link.PathId (int uniqueDelta)
                                 if weighted then weightedCredits.[link] <- max 0L (credit - int64 fl)
                                 deficit.Charge(idx, fl)
                                 framesOut <- framesOut + 1L
                                 budget <- budget - 1
                                 progress <- true
                                 if not (session.WantsToSend || session.RepairWaiting) then idle <- true
-                                if unpacedRepair then originalsSinceRepair <- 0
-                                elif unpacedData then originalsSinceRepair <- originalsSinceRepair + 1
+                                originalsSinceRepair <- SessionCarrierInternals.advanceRepairCredit originalsSinceRepair session.Tx.LastRenderedWasRepair (unpacedRepair || unpacedData)
                                 if charge = 1 || charge = 2 then
                                     uniqueOut <- uniqueOut + uniqueDelta * int64 fl
                                 if charge = 1 then
@@ -948,23 +1065,30 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                 | ValueSome v when v.Kind = PathKind.Policed && v.Confidence >= 600 ->
                                     PathBudget.GateLimits gatePass2 v.CapBps fl
                                 | _ ->
-                                    WriteGate.rateAwareLimits gatePass2 h.Valid h.DeliveryRate (int h.CaState)
+                                    WriteGate.rateAwareLimits gatePass2 h.Valid h.DeliveryRate (int h.CaState) h.CwndBytes
                             let v = link.UnsentBytes
                             batchNotSent.[idx] <- v
                             if v <> 0 then gated <- true
                             let admitted =
-                                if v >= 0 && v <= pathPass1 then
-                                    gate1Pass <- gate1Pass + 1L
-                                    true
+                                if not link.CanBeginFrame then
+                                    // Same rule as the pass-1 site: one frame in flight is a
+                                    // skip, not an admission that fails.
+                                    beginFailed.[idx] <- true
+                                    false
+                                elif v >= 0 && v <= pathPass1 then true
                                 else
                                     gate1Deny <- gate1Deny + 1L
                                     batchLimited <- true
                                     false
                             let mutable frame = Span<byte>.Empty
                             let begun = admitted && link.TryBeginFrame(&frame)
+                            if begun then
+                                // Same rule as the pass-1 site: count started frames only.
+                                gate1Pass <- gate1Pass + 1L
                             if admitted && not begun then
+                                // Same rule as the pass-1 site: skip one link, not the batch.
                                 beginFail <- beginFail + 1L
-                                batchLimited <- true
+                                beginFailed.[idx] <- true
                             if weighted && not begun then weightedCredits.Remove link |> ignore
                             if begun then
                                 let mutable allowRepair = true
@@ -994,6 +1118,8 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                 if produced then
                                     let uniqueDelta = session.Tx.UniqueRendered - uniqueBefore
                                     link.CommitFrame()
+                                    if charge = 2 && tupleMbit > 0.0 && uniqueDelta > 0L then
+                                        Trace.record Trace.PacedSourceCommitted 0UL link.PathId (int uniqueDelta)
                                     if weighted then
                                         let mutable previous = 0L
                                         weightedCredits.TryGetValue(link, &previous) |> ignore
@@ -1002,8 +1128,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                     budget <- budget - 1
                                     progress <- true
                                     if not (session.WantsToSend || session.RepairWaiting) then idle <- true
-                                    if unpacedRepair then originalsSinceRepair <- 0
-                                    elif unpacedData then originalsSinceRepair <- originalsSinceRepair + 1
+                                    originalsSinceRepair <- SessionCarrierInternals.advanceRepairCredit originalsSinceRepair session.Tx.LastRenderedWasRepair (unpacedRepair || unpacedData)
                                     if charge = 1 || charge = 2 then
                                         uniqueOut <- uniqueOut + uniqueDelta * int64 fl
                                     if charge = 1 then
@@ -1153,7 +1278,13 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// Poller wait when the uplink group is token-limited: a 5 s wait would stall the pipe.
     /// Pure query (no side-effecting group.Service(); Watch/Service advance the group).
     member _.WaitMs() =
-        if rxMore then 0
+        // Same order as WaitUs, in this member's own unit (milliseconds). A round that put
+        // nothing on the wire while the session still has data is backpressure, not an idle
+        // link: `rxMore` reports that reading can proceed, never that a path can accept a
+        // frame. Asked first, it made every token-limited round wait 0 and the host spun at
+        // the read-event rate.
+        if lastRoundSent = 0 && session.WantsToSend then 1
+        elif rxMore then 0
         elif not pace then 5000
         elif session.ControlWaiting || not session.WantsToSend then 5000
         else
@@ -1183,15 +1314,19 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             if System.Threading.Volatile.Read(&closed) <> 0 then -1
             elif System.Threading.Interlocked.CompareExchange(&pathOpsPending, 0, 0) > 0 then 1000
             else -1
-        elif rxMore then 0
-        elif session.ControlWaiting then (if lastRoundSent = 0 then 2 else 0)
-        elif lastRoundSent >= 256 then 0
         // A round that put nothing on the wire while the session still has data is blocked on
-        // transport backpressure (every path's ring full or gated), not waiting for a timer.
-        // Returning 0 here spun the session thread at ~120 000 rounds/s on a 2-vCPU host: it
-        // burned a whole core, starved the IO threads, and produced 2.58 M futile refusals.
-        // Sleep 1 ms; AsyncPathLink wakes this channel within microseconds once a ring drains.
+        // transport backpressure (every path's ring full, gated, or one frame already in
+        // flight), not waiting for an event. It must sleep BEFORE the `rxMore` branch: `rxMore`
+        // reports that reading can proceed, never that a path can accept a frame. Returning 0
+        // because `rxMore` was true spun the session thread at the read-event rate: a live
+        // 5 %-loss run logged 34 355 189 refusals out of 34 947 478 admissions (98.3 %) and its
+        // uplink fell to 4.4 Mbit/s, while the downlink (sparse ACKs, `rxMore` false) ran at
+        // 102 Mbit/s. 1 ms is a backoff, not a poll: the path wakes this channel within
+        // microseconds once a ring drains. `ControlWaiting` carried the same trap at 2 us.
         elif lastRoundSent = 0 && session.WantsToSend then 1000
+        elif rxMore then 0
+        elif session.ControlWaiting then (if lastRoundSent = 0 then 1000 else 0)
+        elif lastRoundSent >= 256 then 0
         else
             let timerUs = session.NextTimerUs()
             if not session.WantsToSend then int timerUs
@@ -1243,6 +1378,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let now = session.Clock.FreshNs()
         let creditDiag = creditDiagBuf.Clear()
         let peerDiag = peerDiagBuf.Clear()
+        let pendDiag = pendDiagBuf.Clear()
         let mutable shown = 0
         let mutable fs = 0
         while fs < 256 && shown < 4 do
@@ -1263,6 +1399,10 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     .Append(if f.TxReportNs > 0L then (now - f.TxReportNs) / 1_000_000L else -1L).Append(':')
                     .Append(f.TxReportsStale).Append('/').Append(f.TxReportsForeign).Append('/')
                     .Append(f.TxDeliveredRegressions) |> ignore
+                if pendDiag.Length > 0 then pendDiag.Append(' ') |> ignore
+                let head = f.PendingHeadOffset
+                pendDiag.Append(fs).Append(':').Append(f.Gen).Append(':').Append(f.Pending.Count).Append(':')
+                    .Append(if head = System.UInt64.MaxValue then -1L else int64 head) |> ignore
                 shown <- shown + 1
             fs <- fs + 1
         let ackRate =
@@ -1332,8 +1472,20 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
           .Append(" opened=").Append(session.Flows.Counters.Opened).Append(" closed=").Append(session.Flows.Counters.Closed)
           .Append(" local_fail=").Append(session.Flows.Counters.LocalFailures)
           .Append(" stale=").Append(session.Flows.Counters.StaleSources)
+          // reaped: half-open slots reclaimed after an idle interval. A number that keeps
+          // growing while the session is idle means the peer drops connections without a FIN,
+          // which used to pin every such slot's C0 of the shared credit pool forever.
+          // pool_used/shared_pool: when these meet, a live flow can only be promised C0, and
+          // the carrier receive window (and the peer's cwnd) collapses to a few tens of KiB.
+          .Append(" reaped=").Append(session.Flows.Reaped)
+          .Append(" pool_used=").Append(session.Flows.PoolUsed).Append('/').Append(session.Flows.SharedPool)
           .Append(" flow_state=").Append(session.FlowStatesSent).Append('/').Append(session.FlowStatesRejected)
+            .Append(" winack_rej=").Append(session.WinAcksRejected)
           .Append(" flow_credit=").Append(if creditDiag.Length = 0 then "-" else creditDiag.ToString())
+          // `flow_pending=<slot>:<gen>:<queued>:<headOffset>` — sources already out of the
+          // decoder and queued for this stream, and the oldest offset among them. -1 head means
+          // empty. A queue above `RxDelivered` with an empty reserve is a hole, not backpressure.
+          .Append(" flow_pending=").Append(if pendDiag.Length = 0 then "-" else pendDiag.ToString())
           // `flow_peer=<slot>:<gen>:<reportedDelivered>:<ageMs>:<stale>/<foreign>/<regr>` — the
           // peer's reported rx-custody frontier and how old that acceptance is on OUR clock.
           // It is a REPORTED offset: it lags one FLOW_STATE page and is not the peer's app read.
@@ -1345,6 +1497,13 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
           .Append(" hskip=").Append(healthSkips)
           .Append(" sealed=").Append(session.Tx.SealedCells).Append(" dropack=").Append(session.Tx.DroppedAcked)
           .Append(" qhigh=").Append(session.Tx.QueueHigh)
+          .Append(" srcgate=").Append(
+              if session.Tx.FillStepOpen then "-"
+              else
+                  string (
+                      (if session.Tx.FillGrantRoom then 0 else 1)
+                      ||| (if session.Tx.FillEncoderRoom then 0 else 2)
+                      ||| (if session.Tx.FillQueueRoom then 0 else 4)))
           .Append(" cons_tx_b=").Append(consTx).Append(" cons_ack_b=").Append(if ackKnown then string consAck else "-")
           .Append(" path_tx=").Append(pathTx.ToString()) |> ignore
         if kernel.Count > 0 then
@@ -1382,6 +1541,71 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         if pathOpsInline then this.AddPathNow link
         else this.PostPathOp(PathAdd link)
 
+    /// Atomically replace an existing id when the owner applies this operation.
+    member this.ReplacePath(link: IPath) =
+        if pathOpsInline then this.ReplacePathNow link |> ignore
+        else this.PostPathOp(PathReplace link)
+
+    /// Commit on the session owner; callers must not hold a live foreign owner.
+    member this.ReplacePathOnOwner(link: IPath) =
+        let owner = System.Threading.Volatile.Read(&ownerThread)
+        if owner <> 0 && owner <> Environment.CurrentManagedThreadId && System.Threading.Volatile.Read(&ownerExited) = 0 then
+            invalidOp "path replacement must run on the owner"
+        this.ReplacePathNow link
+
+    member private this.ReplacePathNow(link: IPath) =
+        if System.Threading.Volatile.Read(&closed) <> 0 then
+            (try link.Close() with _ -> ())
+            false
+        elif session.PathState link.PathId = PathCloseState.Closing then
+            (try link.Close() with _ -> ())
+            false
+        else
+            let mutable prepared: IPath = link
+            let mutable published = false
+            try
+                link.FrameLength <- session.FrameLength
+                let path, ioPath =
+                    match io, channel with
+                    | Some group, Some rx ->
+                        match link with
+                        | :? PathLink as pl ->
+                            let asyncPath = AsyncPathLink.TakeOver(pl, group, rx, txSlots)
+                            asyncPath :> IPath, Some asyncPath
+                        | _ -> link, None
+                    | _ -> link, None
+                prepared <- path
+                path.Attach this
+                session.NotePathJoined link.PathId |> ignore
+                let old = paths.Swap path
+                published <- true
+                System.Threading.Interlocked.Increment(&pathVersion) |> ignore
+                match old with
+                | Some victim ->
+                    weightedCredits.Remove victim |> ignore
+                    pacers.Remove victim.PathId |> ignore
+                | None -> ()
+                publishIds ()
+                match old with
+                | Some victim -> (try victim.Close() with _ -> ())
+                | None -> ()
+                match ioPath, io with
+                | Some asyncPath, Some group -> group.Add asyncPath
+                | _ -> ()
+                if System.Threading.Volatile.Read(&closed) <> 0 then
+                    match paths.TakeIf(fun p -> obj.ReferenceEquals(p, path)) with
+                    | Some victim ->
+                        System.Threading.Interlocked.Increment(&pathVersion) |> ignore
+                        publishIds ()
+                        weightedCredits.Remove victim |> ignore
+                        pacers.Remove victim.PathId |> ignore
+                        (try victim.Close() with _ -> ())
+                    | None -> ()
+                System.Threading.Volatile.Read(&closed) = 0
+            with _ ->
+                if not published then (try prepared.Close() with _ -> ())
+                reraise ()
+
     member private this.AddPathNow(link: IPath) =
         // After `Close` emptied the set, nothing owns a path added then: it would never be
         // closed nor removed, so its socket leaks and `HasPath` would keep reporting it. Refuse
@@ -1400,7 +1624,13 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         // A JOIN of a path_id whose PATH_CLOSE transaction has ended must clear the
         // session block (spec 6.10a). A path still in Closing is not reusable.
         session.NotePathJoined link.PathId |> ignore
-        if session.PathState link.PathId <> PathCloseState.Closing then
+        if session.PathState link.PathId = PathCloseState.Closing then
+            // The id is mid-PATH_CLOSE (spec 6.10a): the link may not be attached, but it must
+            // not be left ownerless either — no reader, no close, and the peer believes the
+            // path is live. Close it here exactly once. The close transaction still owns the
+            // id, so this branch deliberately touches no session state.
+            (try link.Close() with _ -> ())
+        else
             link.FrameLength <- session.FrameLength
             let path, ioPath =
                 match io, channel with
@@ -1435,7 +1665,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
 
     member _.HasPath(pathId: uint16) =
         Array.contains pathId (System.Threading.Volatile.Read(&pathIds))
-        || (pathOps |> Seq.exists (function PathAdd p -> p.PathId = pathId | _ -> false))
+        || (pathOps |> Seq.exists (function PathAdd p | PathReplace p -> p.PathId = pathId | _ -> false))
 
     /// Close and drop the path with pathId (replaced by a higher incarnation).
     member this.RemovePath(pathId: uint16) =
@@ -1470,6 +1700,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             try
                 match op with
                 | PathAdd p -> this.AddPathNow p
+                | PathReplace p -> this.ReplacePathNow p |> ignore
                 | PathRemove id -> this.RemovePathNow id
             finally
                 System.Threading.Interlocked.Decrement(&pathOpsPending) |> ignore
@@ -1484,7 +1715,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let mutable op = Unchecked.defaultof<PathOp>
         while pathOps.TryDequeue(&op) do
             match op with
-            | PathAdd p -> (try p.Close() with _ -> ())
+            | PathAdd p | PathReplace p -> (try p.Close() with _ -> ())
             | PathRemove _ -> ()
             if System.Threading.Interlocked.Decrement(&pathOpsPending) < 0 then
                 System.Threading.Interlocked.Exchange(&pathOpsPending, 0) |> ignore
@@ -1613,6 +1844,15 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 | _ -> ()
         prune ()
         refreshHealthAndRank nowNs
+        // Reserved custody drains only through `Flows.Pump`, which no socket event reaches for
+        // a slot whose reserve is non-empty (such a slot is not in `bridge.Writers`). Pump it
+        // here, before writes: otherwise a reserve that filled during a slow read blocks the
+        // peer's credit and the data plane stalls with the control plane still alive.
+        if session.HasFlowReserve then session.PumpReserved()
+        // A FIN whose staging failed on a full window is retried here, like the reset queue.
+        // Without it the EOF is consumed and the close is lost, leaving a half-open flow that
+        // holds its slot and its C0 of the shared pool until the idle reaper collects it.
+        bridge.FlushPendingCloses()
         let writers = bridge.Writers
         let mutable slot = writers.NextUp -1
         while slot >= 0 do

@@ -120,6 +120,56 @@ let ``WIN_ACK carries 78 path stats at S = 1344 and round trips`` () =
     b.[32] <- 79uy
     Assert.False(WinAck.tryReadHead (ReadOnlySpan b) &r)
 
+[<Fact>]
+let ``window WIN_ACK feedback carries a span wider than four steps`` () =
+    // Ordinary windowed traffic: the gap tracker names up to 32 steps
+    // (`WindowRxGapTracker.TryRange`) and the repair side honours 32 (`OnNack` clamps to
+    // `MaxBoosterSpan`, whose comment records that clamping to four pinned a single flow near
+    // 37 Mbit/s). `tryReadHead` still refused `span > 4` with a non-zero deficit, so those
+    // cells were dropped at the peer before `OnNack` could act on them. This contract states
+    // the bounds the two ends actually agree on: 1..32, reserved bytes still zero.
+    let head span masks =
+        { TLo = 4096UL; Deficit = 17us; Span = span; NackFlags = 3uy; ErasureMeanQ16 = 1us
+          ErasureP95Q16 = 2us; THi = 4200UL; RxTimeUs = 7UL; PathCount = 0; DecodedBitmap0 = 0UL
+          DecodedBitmap1 = 0UL; DecodedBitmap2 = 0UL; DecodedBitmap3 = 0UL; CtrlAckHi = 0u
+          CtrlAckBitmap = 0UL; MissingMasks = masks }
+    let roundTrip (h: WinAckHead) =
+        let b = Array.zeroCreate<byte> 1344
+        WinAck.writeHead h (Span b)
+        let mutable r = Unchecked.defaultof<WinAckHead>
+        Assert.True(WinAck.tryReadHead (ReadOnlySpan b) &r, "a legal window WIN_ACK head was refused")
+        Assert.Equal(h, r)
+        b
+    roundTrip (head 5uy 0xF0F0F0F0F0F0F0F0UL) |> ignore
+    roundTrip (head 32uy 0x0123456789ABCDEFUL) |> ignore
+    // A legacy request (bit 0 only, no masks) still names at most `WinAck.NackSpanLegacy` steps,
+    // and that older bound is still enforced for it.
+    let legacy span = { head span 0UL with NackFlags = 1uy }
+    roundTrip (legacy WinAck.NackSpanLegacy) |> ignore
+    let lb = Array.zeroCreate<byte> 1344
+    WinAck.writeHead (legacy (WinAck.NackSpanLegacy + 1uy)) (Span lb)
+    let mutable lr = Unchecked.defaultof<WinAckHead>
+    Assert.False(WinAck.tryReadHead (ReadOnlySpan lb) &lr, "a legacy request accepted a wide span")
+    // The bounds are narrowed, not removed: a deficit with span 0, 33 or 255 is still refused.
+    for bad in [ 0uy; 33uy; 255uy ] do
+        let b = Array.zeroCreate<byte> 1344
+        WinAck.writeHead (head bad 0UL) (Span b)
+        let mutable r = Unchecked.defaultof<WinAckHead>
+        Assert.False(WinAck.tryReadHead (ReadOnlySpan b) &r, "an out-of-range span was accepted")
+    let rsv = roundTrip (head 5uy 1UL)
+    // A zero deficit stays legal with any span, because it carries no repair request.
+    let quiet = Array.zeroCreate<byte> 1344
+    WinAck.writeHead { head 5uy 0UL with Deficit = 0us } (Span quiet)
+    let mutable q = Unchecked.defaultof<WinAckHead>
+    Assert.True(WinAck.tryReadHead (ReadOnlySpan quiet) &q)
+    // Reserved bytes remain a format fault.
+    rsv.[34] <- 1uy
+    let mutable r2 = Unchecked.defaultof<WinAckHead>
+    Assert.False(WinAck.tryReadHead (ReadOnlySpan rsv) &r2)
+    rsv.[34] <- 0uy
+    rsv.[90] <- 1uy
+    Assert.False(WinAck.tryReadHead (ReadOnlySpan rsv) &r2)
+
 let private refusesSeqZero (buffer: byte[]) =
     try
         (Ctrl.write 0u CtrlOp.KeyReady (Span buffer)).Length < 0

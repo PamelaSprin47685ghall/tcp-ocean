@@ -321,8 +321,11 @@ type WindowReceive(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserveCo
         let completed = ackStep / uint64 WindowBridge.StepsPerWindow
         if completed > releasedBefore then
             pool.ReleaseThrough(completed - 1UL)
-            let removed = ResizeArray<uint64>()
+            // One pass: the retired windows are removed while the table is enumerated. Since
+            // .NET Core 3.0 `Remove` of the current key is a documented exception to the
+            // no-mutation-during-enumeration rule, and the enumerator is a struct, so this
+            // needs no id scratch list - the same premise the pool, the tx store and the
+            // step encoder already rely on. Nothing else in the loop touches `trackers`.
             for KeyValue(id, _) in trackers do
-                if id < completed then removed.Add id
-            for id in removed do trackers.Remove id |> ignore
+                if id < completed then trackers.Remove id |> ignore
             releasedBefore <- completed

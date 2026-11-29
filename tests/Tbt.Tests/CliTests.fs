@@ -1,6 +1,11 @@
 module Tbt.Tests.CliTests
 
 open System
+open System.Collections.Concurrent
+open System.Diagnostics
+open System.Net
+open System.Net.Sockets
+open System.Threading
 open Xunit
 open Tbt.Crypto.Bootstrap
 open Tbt.Cli.Common
@@ -94,10 +99,11 @@ let ``an explicit window codec selects window mode rather than silently running 
     Assert.True(windowCodec (Options([| "--codec"; " WiNdOw " |])))
 
 [<Fact>]
-let ``an unknown codec name is a usage error and legacy stays the default`` () =
+let ``an unknown codec name is a usage error and window stays the default`` () =
     Assert.Contains("legacy or window",
                     usageMessage (fun () -> windowCodec (Options([| "--codec"; "bogus" |]))))
-    Assert.False(windowCodec (Options([| |])))
+    // The window codec is the product path; legacy is an explicit escape hatch only.
+    Assert.True(windowCodec (Options([| |])))
     Assert.False(windowCodec (Options([| "--codec"; "legacy" |])))
     Assert.False(windowCodec (Options([| "--codec"; " LeGaCy " |])))
 
@@ -190,6 +196,71 @@ let ``the spawned CLI is the same configuration and framework as these tests`` (
     Assert.Contains("/src/Tbt.Cli/bin/", declaredUnix)
     Assert.True(System.IO.Directory.Exists declared, "declared CLI output directory does not exist: " + declared)
 
+let private cliDllForHelp () =
+    let overridePath = System.Environment.GetEnvironmentVariable "TBTUN_CLI_DLL"
+    if not (System.String.IsNullOrWhiteSpace overridePath) then
+        if System.IO.File.Exists overridePath then overridePath
+        else failwith ("TBTUN_CLI_DLL points at no file: " + overridePath)
+    else
+        let declared =
+            System.Reflection.Assembly.GetExecutingAssembly()
+                .GetCustomAttributes(typeof<System.Reflection.AssemblyMetadataAttribute>, false)
+            |> Array.map (fun a -> a :?> System.Reflection.AssemblyMetadataAttribute)
+            |> Array.tryFind (fun a -> a.Key = "TbtCliOutput")
+            |> Option.map (fun a -> a.Value)
+        match declared with
+        | None ->
+            failwith
+                "the test assembly carries no TbtCliOutput metadata; build it from tests/Tbt.Session.Tests \\
+                 or set TBTUN_CLI_DLL"
+        | Some dir ->
+            let candidate = System.IO.Path.Combine(dir, "tbtun.dll")
+            if not (System.IO.File.Exists candidate) then
+                failwith ("no tbtun.dll at " + candidate + "; build src/Tbt.Cli in the same configuration")
+            if not (System.IO.File.Exists(System.IO.Path.ChangeExtension(candidate, ".runtimeconfig.json"))) then
+                failwith ("tbtun.dll at " + candidate + " has no runtimeconfig.json")
+            candidate
+
+let private runCliCapturing (args: string list) =
+    // A child process owns its stderr, so parallel xUnit tests cannot race on Console.Error.
+    let dll = cliDllForHelp ()
+    let psi = System.Diagnostics.ProcessStartInfo "dotnet"
+    for a in dll :: args do psi.ArgumentList.Add a
+    psi.UseShellExecute <- false
+    psi.RedirectStandardError <- true
+    psi.RedirectStandardOutput <- true
+    use p = System.Diagnostics.Process.Start psi
+    let err = p.StandardError.ReadToEnd()
+    let _out = p.StandardOutput.ReadToEnd()
+    Assert.True(p.WaitForExit 60000, "the CLI process did not exit within 60 s")
+    p.ExitCode, err
+
+[<Fact>]
+let ``top-level help flags exit zero in-process while no arguments still exit two`` () =
+    // In-process calls only assert the exit code: Console.Error is process-global and xUnit may
+    // run tests in parallel. Usage text is checked through a child process below.
+    Assert.Equal(0, Tbt.Cli.Program.main [| "--help" |])
+    Assert.Equal(0, Tbt.Cli.Program.main [| "-h" |])
+    Assert.Equal(2, Tbt.Cli.Program.main [||])
+
+[<Fact>]
+let ``top-level help prints usage as a real process while no arguments still exit two`` () =
+    let longRc, longErr = runCliCapturing [ "--help" ]
+    Assert.Equal(0, longRc)
+    Assert.Contains("usage:", longErr)
+    Assert.DoesNotContain("   at ", longErr)
+
+    let shortRc, shortErr = runCliCapturing [ "-h" ]
+    Assert.Equal(0, shortRc)
+    Assert.Contains("usage:", shortErr)
+    Assert.DoesNotContain("   at ", shortErr)
+
+    // The existing CI contract remains: no arguments are an error and still print usage.
+    let bareRc, bareErr = runCliCapturing []
+    Assert.Equal(2, bareRc)
+    Assert.Contains("usage:", bareErr)
+    Assert.DoesNotContain("   at ", bareErr)
+
 [<Fact>]
 let ``the real process exits 2 with one readable line for a missing psk-file`` () =
     // In-process `Program.main` cannot prove what the OS sees. This spawns the built CLI, so a
@@ -244,3 +315,64 @@ let ``the real process exits 2 with one readable line for a missing psk-file`` (
     Assert.Equal(2, p.ExitCode)
     Assert.Contains("tbtun: psk-file not found", err)
     Assert.DoesNotContain("   at ", err) // a stack frame means the unhandled-exception path is back
+
+// ---- SIGTERM must wake the poller and drain in bounded time, not linger for 100 s ----
+
+let private freeLoopbackPort () =
+    // Reserve an ephemeral port and release it: the same narrow-window idiom the socket
+    // fixtures use. The server binds it immediately afterwards.
+    use probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+    probe.Bind(IPEndPoint(IPAddress.Loopback, 0))
+    (probe.LocalEndPoint :?> IPEndPoint).Port
+
+[<Fact>]
+let ``server exits promptly on SIGTERM and logs graceful shutdown`` () =
+    withPsk (String.replicate 32 "ab") (fun pskPath ->
+        let dll = cliDllForHelp ()
+        let port = freeLoopbackPort ()
+        let psi = ProcessStartInfo "dotnet"
+        for a in
+            [ dll
+              "server"
+              "--listen"; sprintf "127.0.0.1:%d" port
+              "--target"; "127.0.0.1:9"
+              "--psk-file"; pskPath ] do
+            psi.ArgumentList.Add a
+        psi.UseShellExecute <- false
+        psi.RedirectStandardError <- true
+        psi.RedirectStandardOutput <- true
+        use p = Process.Start psi
+        // Consume both streams on their own readers; a full pipe would block the child
+        // before it ever reached the shutdown path we are measuring.
+        let lines = ConcurrentQueue<string>()
+        p.OutputDataReceived.Add(fun e -> if not (isNull e.Data) then lines.Enqueue e.Data)
+        p.ErrorDataReceived.Add(fun e -> if not (isNull e.Data) then lines.Enqueue e.Data)
+        p.BeginOutputReadLine()
+        p.BeginErrorReadLine()
+        let logText () = String.concat "\n" (lines.ToArray())
+        let sawServerOn = ref false
+        let ready = Stopwatch.StartNew()
+        while not sawServerOn.Value && ready.Elapsed.TotalMilliseconds < 10_000.0 do
+            if lines |> Seq.exists (fun l -> l.Contains "server on") then sawServerOn.Value <- true
+            else Thread.Sleep 20
+        try
+            Assert.True(sawServerOn.Value, "server never printed 'server on': " + logText ())
+            // SIGTERM, not Kill(): the whole point is the cooperative, wake-driven drain.
+            use killer = Process.Start(ProcessStartInfo("/bin/kill", sprintf "-TERM %d" p.Id))
+            Assert.True(killer.WaitForExit(5000), "kill -TERM did not return")
+            Assert.Equal(0, killer.ExitCode)
+            let sent = Stopwatch.StartNew()
+            let exited = p.WaitForExit(5000)
+            sent.Stop()
+            Assert.True(exited, sprintf "server ignored SIGTERM after %.0f ms: %s" sent.Elapsed.TotalMilliseconds (logText ()))
+            p.WaitForExit() // flush the async stdout/stderr callbacks before reading
+            Assert.Equal(0, p.ExitCode)
+            let text = logText ()
+            Assert.Contains("shutdown requested", text)
+            Assert.Contains("draining", text)
+            Assert.Contains("stopped", text)
+        finally
+            if not p.HasExited then
+                try p.Kill(true) with _ -> ()
+                p.WaitForExit(2000) |> ignore
+        )

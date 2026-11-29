@@ -17,6 +17,8 @@ type PollerBackend =
 [<Sealed>]
 type Poller(backend: PollerBackend) =
     let caps = Platform.current.Value
+    let WakeSentinel = 0xFFFFFFFFFFFFFFFFUL
+    let wakeToken = [| 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
     let epfd =
         if caps.HasEpoll && backend = PollerBackend.Epoll then Native.epollCreate () else -1
     let backend =
@@ -49,6 +51,21 @@ type Poller(backend: PollerBackend) =
     // After a wait the results stay readable; the first watch call starts a new round.
     let mutable stale = false
 
+    // A private eventfd lets a signal thread break a blocked Wait at once. The
+    // descriptor is registered once with a sentinel no real fd can carry and is
+    // kept out of registered/entryOf, so ordinary interest reconciliation never
+    // removes or reinterprets it. Select keeps its bounded timeouts.
+    let mutable wakeFd =
+        if caps.HasEpoll && (backend = PollerBackend.Epoll || backend = PollerBackend.Poll) then
+            try Native.eventFd () with _ -> -1
+        else -1
+    let wakeBuffer = Array.zeroCreate<byte> 8
+    let mutable wakeDisposed = 0
+    let mutable wakeInFd = 0
+    let wakeRegistered =
+        backend = PollerBackend.Epoll && epfd >= 0 && wakeFd >= 0 &&
+        Native.epollCtlData epfd Native.EpollCtlAdd wakeFd 1u WakeSentinel = 0
+
     let watchFd (fd: int) (events: int16) (owner: obj) =
         if stale then
             stale <- false
@@ -70,6 +87,15 @@ type Poller(backend: PollerBackend) =
         match entryOf.TryGetValue fd with
         | true, i -> fds.[i].Revents &&& (events ||| Native.PollErr ||| Native.PollHup) <> 0s
         | _ -> false
+
+    let clearWake () =
+        if wakeFd >= 0 && Volatile.Read(&wakeDisposed) = 0 then
+            Interlocked.Increment(&wakeInFd) |> ignore
+            try
+                if Volatile.Read(&wakeDisposed) = 0 then
+                    Native.read wakeFd (Span<byte>(wakeBuffer, 0, wakeBuffer.Length)) |> ignore
+            finally
+                Interlocked.Decrement(&wakeInFd) |> ignore
 
     new() = new Poller(PollerBackend.Epoll)
 
@@ -125,7 +151,9 @@ type Poller(backend: PollerBackend) =
                 Native.epollCtl epfd Native.EpollCtlDel fd 0u scratch |> ignore
                 registered.Remove fd |> ignore
                 ownerRegistered.Remove fd |> ignore
-            if count = 0 then Thread.Sleep(max 1 (timeoutUs / 1000))
+            // A registered wake fd lives in the kernel set even with no watched
+            // descriptors; enter epoll_wait so it can still be interrupted.
+            if count = 0 && not wakeRegistered then Thread.Sleep(max 1 (timeoutUs / 1000))
             else
                 // A negative timeout means block until an event arrives.  Rounding it up
                 // to milliseconds with (t + 999) / 1000 turns -1 into 0, which makes the
@@ -135,17 +163,34 @@ type Poller(backend: PollerBackend) =
                 for k in 0 .. n - 1 do
                     let at = k * Native.epollEventSize
                     let ev = BitConverter.ToUInt32(events, at)
-                    let fd = int (BitConverter.ToUInt64(events, at + Native.epollDataOffset))
-                    match entryOf.TryGetValue fd with
-                    | true, i -> fds.[i].Revents <- int16 (uint16 (ev &&& 0xFFFFu))
-                    | _ -> ()
+                    let data = BitConverter.ToUInt64(events, at + Native.epollDataOffset)
+                    if data = WakeSentinel then clearWake ()
+                    else
+                        let fd = int data
+                        match entryOf.TryGetValue fd with
+                        | true, i -> fds.[i].Revents <- int16 (uint16 (ev &&& 0xFFFFu))
+                        | _ -> ()
             stale <- true
         elif usePoll then
-            if count = 0 then
+            // Append the wake fd past entryOf so has()/watchFd never mistake it
+            // for a watched socket; its slot is private to this Wait call.
+            let wakeIndex =
+                if wakeFd >= 0 then
+                    if count = fds.Length then Array.Resize(&fds, count * 2 + 1)
+                    fds.[count].Fd <- wakeFd
+                    fds.[count].Events <- Native.PollIn
+                    fds.[count].Revents <- 0s
+                    Some count
+                else None
+            let pollCount = count + (if wakeIndex.IsSome then 1 else 0)
+            if pollCount = 0 then
                 Thread.Sleep(max 1 (timeoutUs / 1000))
             else
                 let waitMs = if timeoutUs < 0 then -1 else (timeoutUs + 999) / 1000
-                Native.poll fds count waitMs |> ignore
+                Native.poll fds pollCount waitMs |> ignore
+                match wakeIndex with
+                | Some i when fds.[i].Revents <> 0s -> clearWake ()
+                | _ -> ()
             stale <- true
         else
             readable.Clear()
@@ -158,6 +203,18 @@ type Poller(backend: PollerBackend) =
             read.Clear()
             write.Clear()
 
+    /// Wake a thread blocked in Wait. Safe from a signal thread and after Dispose
+    /// (it becomes a no-op then); eventfd is a counter, so a wake cannot be lost
+    /// to an unrelated read.
+    member _.Wake() : unit =
+        if wakeFd >= 0 && Volatile.Read(&wakeDisposed) = 0 then
+            Interlocked.Increment(&wakeInFd) |> ignore
+            try
+                if Volatile.Read(&wakeDisposed) = 0 then
+                    Native.write wakeFd (ReadOnlySpan<byte>(wakeToken, 0, wakeToken.Length)) |> ignore
+            finally
+                Interlocked.Decrement(&wakeInFd) |> ignore
+
     /// Forget a descriptor that is about to close (epoll: it leaves the kernel set too).
     member _.Forget(fd: int) =
         if backend = PollerBackend.Epoll && registered.Remove fd then
@@ -165,4 +222,10 @@ type Poller(backend: PollerBackend) =
             Native.epollCtl epfd Native.EpollCtlDel fd 0u scratch |> ignore
 
     interface IDisposable with
-        member _.Dispose() = if epfd >= 0 then Native.sysClose epfd |> ignore
+        member _.Dispose() =
+            Interlocked.Exchange(&wakeDisposed, 1) |> ignore
+            while Volatile.Read(&wakeInFd) <> 0 do Thread.Yield() |> ignore
+            let fd = wakeFd
+            wakeFd <- -1
+            if fd >= 0 then Native.sysClose fd |> ignore
+            if epfd >= 0 then Native.sysClose epfd |> ignore

@@ -239,8 +239,15 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
             alive <- false
             headDone <- true
             rx <- null
-            returnBuffers false
-            struct (socket, rxBuf, rxStart, rxEnd, probe)
+            let pendingTx = tx
+            tx <- null
+            if txStart = txEnd then
+                match pendingTx with
+                | null -> ()
+                | b -> ArrayPool<byte>.Shared.Return b
+                struct (socket, rxBuf, rxStart, rxEnd, probe, null, 0, 0)
+            else
+                struct (socket, rxBuf, rxStart, rxEnd, probe, pendingTx, txStart, txEnd)
 
     /// Drain up to `budget` frames (decrementing `budget`); returns true when more
     /// buffered frames remain or the socket hit the budget while readable.
@@ -290,6 +297,8 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
                 if r = IoResult.Closed then this.Close()
 
         member _.UnsentBytes = probe.NotSent socket
+        /// Write gating, judged without side effects: one frame at a time.
+        member this.CanBeginFrame = alive && this.TxIdle
         /// Write gating (spec 3.14): one frame at a time, and only while the kernel holds
         /// at most NotSentLimit unsent bytes. The carrier prefers notsent = 0 first.
         member this.TryBeginFrame(frame) =

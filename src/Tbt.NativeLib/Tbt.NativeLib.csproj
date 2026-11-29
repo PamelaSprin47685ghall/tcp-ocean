@@ -6,6 +6,8 @@
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <PublishAot>true</PublishAot>
     <NativeLib>Shared</NativeLib>
+    <!-- Suppress third-party FSharp.Core summary trim warning; repo assemblies remain under nosinglewarnassembly and TreatWarningsAsErrors. -->
+    <NoWarn>$(NoWarn);IL2104</NoWarn>
     <!-- loadLibrary("tbt") looks for libtbt.so; publish may emit tbt.so, renamed after. -->
     <AssemblyName>tbt</AssemblyName>
     <Description>TBTun NativeAOT shared library (C ABI for Android VpnService / JNI)</Description>

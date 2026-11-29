@@ -158,13 +158,23 @@ module KernelTcpInfo =
 
     let private number value = if value < 0L then "-" else string value
 
+    /// SsthreshBytes is tcpi_snd_ssthresh times MSS, and Linux parks that counter at
+    /// 0x7FFFFFFF to mean "no ceiling yet". A path that has never lost therefore prints
+    /// 0x7FFFFFFF * 1380 = 2 963 527 432 860, a 2.96 TB congestion window that reads like a
+    /// unit bug. It was misread here once already as a corrupted min_rtt, so the sentinel is
+    /// now spelled out. No real ssthresh reaches 500 GB.
+    let private ssthresh value =
+        if value < 0L then "-"
+        elif value > 500_000_000_000L then "inf"
+        else string value
+
     /// Fixed order, documented in docs/cases/uplink-observation.md.
     let describePath (info: KernelTcpInfo) =
         [| info.CwndBytes; info.SsthreshBytes; info.UnackedBytes
            info.SendWindowBytes; info.NotSentBytes; info.RttUs; info.RtoUs
            info.TotalRetrans; info.TotalRto; int64 info.CaState
            info.AppLimited; info.DeliveryRate; info.PacingRate |]
-        |> Array.map number
+        |> Array.mapi (fun i v -> if i = 1 then ssthresh v else number v)
         |> String.concat "/"
 
 /// One aggregate snapshot. Any missing member makes that sum unknown; a known

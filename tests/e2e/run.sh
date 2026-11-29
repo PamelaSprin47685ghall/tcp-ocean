@@ -147,7 +147,9 @@ preflight() {
         echo "recovering leftover owned testbed"
         sudo TBTUN_NETNS_LOCK_HELD=1 "$here/netns.sh" down || { echo "refuse: leftover owned testbed could not be cleaned"; bad=1; }
     fi
-    if ip netns list | grep -q '^tbe_'; then echo "refuse: tbe_* network namespaces exist: $(ip netns list | grep '^tbe_' | tr '\n' ' ')"; bad=1; fi
+    local tbt_ns_list
+    tbt_ns_list=$(ip netns list)
+    if grep -q '^tbe_' <<<"$tbt_ns_list"; then echo "refuse: tbe_* network namespaces exist: $(grep '^tbe_' <<<"$tbt_ns_list" | tr '\n' ' ')"; bad=1; fi
     # Only our own resources: the box is shared with other agents, so other processes
     # (even an echo server) are not ours to judge. Ours are the tbe_* namespaces (checked
     # above) and processes started from an e2e work dir or the /tmp/dbg debug tree.
@@ -159,10 +161,23 @@ preflight() {
     fi
     (( bad == 0 )) || exit 2
 }
+
+# Poka-yoke: WANEM_EXTRA keys are separated by a literal backslash-n sequence, never
+# by spaces. printf %b decodes only backslash escapes, and wanem.c's sscanf("%127s")
+# stops at whitespace, so a space-separated list silently drops every key after the
+# first and yields a run that looks valid but never policed the intended direction.
+# Fail closed here, before any work dir, build, or netns is created.
+if [[ ${WANEM_EXTRA:-} == *[[:space:]]* ]]; then
+    echo "refuse: WANEM_EXTRA keys must use a literal backslash-n, not spaces; got: ${WANEM_EXTRA}" >&2
+    exit 2
+fi
 preflight
 commit=$(git -C "$repo" rev-parse --short HEAD)
 [[ -n $(git -C "$repo" status --porcelain) ]] && commit="$commit-dirty"
 work=$(mktemp -d /tmp/tbtun-e2e.XXXXXX)
+# wanem runs as root but opens these files in place. Keep them private and
+# owned by the invoking user so post-run analysis can read both artifacts.
+(umask 077; : > "$work/wanem.stats"; : > "$work/wanem.stats.freeze")
 python3 - "$work/run-options.json" <<'PY'
 import json
 import os
@@ -172,16 +187,16 @@ names = """PROFILE WINDOW WINDOW_CLAMP MAX_PATHS TBT_BIN SEED CARRIER ALLOW_DIRT
 SKIP_ECHO SKIP_IPERF SKIP_REF PING_COUNT HANDSHAKE_S JOIN_CONCURRENCY UPLINK_PACE
 TUPLE_MBIT NEW_REPAIR WANEM_EXTRA WANEM_TUPLE_MODE WANEM_LOSS_POINT
 HOST_PAUSE_DISCARD HOST_QUIET_S HOST_MIN_MEM_MIB HOST_QUIET_BYPASS STATS_GAP_S
-PAUSE TBT_SERVER_EXTRA TBT_CLIENT_EXTRA TBT_TRACE PING_TRACE ECHO_PROBE_LOG
+PAUSE TBT_SERVER_EXTRA TBT_CLIENT_EXTRA TBT_TRACE PING_TRACE ECHO_PROBE_LOG RECORD_PROBE_RECEIPT
 FREEZE_MS FREEZE_ICMP""".split()
 Path(sys.argv[1]).write_text(json.dumps({name: os.environ.get(name) for name in names}, indent=2) + "\n")
 PY
-stamp() { echo "$*" | tee -a "$work/stamp.txt"; }
+stamp() { echo "$*" | tee -a "$work/stamp.txt" || true; }
 dump_logs() {
     local name=$1 f
     for f in "$work/client-$name.log" "$work/server-$name.log"; do
         [[ -f $f ]] || continue
-        echo "--- $(basename "$f") (tail -60) ---"
+        echo "--- $(basename "$f") (tail -60) ---" || true
         tail -60 "$f" || true
     done
 }
@@ -196,18 +211,28 @@ if (( paths > max_paths )); then
 fi
 user=$(id -un)
 dotnet_root=${DOTNET_ROOT:-$(dirname "$(readlink -f "$(command -v dotnet)")")}
-in_ns() { local ns=$1; shift; sudo ip netns exec "tbe_$ns" sudo -u "$user" env DOTNET_ROOT="$dotnet_root" TBT_TRACE="${TBT_TRACE:-}" PING_TRACE="${PING_TRACE:-}" ECHO_PROBE_LOG="${ECHO_PROBE_LOG:-}" TBTUN_ASYNC_MODE="${TBTUN_ASYNC_MODE:-}" TBTUN_FEC_ADAPTIVE="${TBTUN_FEC_ADAPTIVE:-}" TBTUN_RHO="${TBTUN_RHO:-}" DOTNET_EnableHWIntrinsic="${DOTNET_EnableHWIntrinsic:-}" "$@"; }
+in_ns() { local ns=$1; shift; sudo ip netns exec "tbe_$ns" sudo -u "$user" env DOTNET_ROOT="$dotnet_root" TBT_TRACE="${TBT_TRACE:-}" PING_TRACE="${PING_TRACE:-}" ECHO_PROBE_LOG="${ECHO_PROBE_LOG:-}" PROBE_RECEIPT_TRACE="" TBTUN_ASYNC_MODE="${TBTUN_ASYNC_MODE:-}" TBTUN_FEC_ADAPTIVE="${TBTUN_FEC_ADAPTIVE:-}" TBTUN_RHO="${TBTUN_RHO:-}" BULK_RX_PROGRESS="${RUN_BULK_RX_LOG:-}" BULK_PHASE_TRACE="" DOTNET_EnableHWIntrinsic="${DOTNET_EnableHWIntrinsic:-}" "$@"; }
 
-# Processes whose executable is under the work directory (or iperf3/python3 started here).
+# Resolve processes only within this run's validated namespaces.
+path_namespace() {
+    case "$1" in
+        "$work/jit/tbtun") echo tbe_near ;;
+        "$work/aot/tbtun") echo tbe_far ;;
+        *) echo "refuse: unknown carrier executable" >&2; return 2 ;;
+    esac
+}
 pids_of() {
-    local want want_real exe
-    want=$1
-    want_real=$(readlink -f "$want" 2>/dev/null || echo "$want")
-    for p in /proc/[0-9]*; do
-        exe=$(sudo readlink "$p/exe" 2>/dev/null) || continue
-        if [[ $exe == "$want" || $exe == "$want_real" ]]; then echo "${p#/proc/}"; fi
-    done
-    true
+    local ns
+    ns=$(path_namespace "$1") || return
+    sudo python3 "$here/tb_guard.py" pids "$work" "$ns" "$1"
+}
+# Optional resume/terminate for carriers this run may have paused. `signal-if-owned`
+# is silent only when the manifest is already gone (a startup that failed before the
+# carriers existed, whose rollback removed it); every other state still refuses loudly.
+signal_path() {
+    local ns
+    ns=$(path_namespace "$1") || return
+    sudo python3 "$here/tb_guard.py" signal-if-owned "$work" "$ns" "$1" "$2"
 }
 pause_pid=""
 freeze_pid=""
@@ -220,13 +245,13 @@ stop_freeze() {
 # stop_pause: end the PAUSE loop and resume anything it left stopped.
 stop_pause() {
     if [[ -n $pause_pid ]]; then kill "$pause_pid" 2>/dev/null || true; wait "$pause_pid" 2>/dev/null || true; pause_pid=""; fi
-    for exe in "$work/aot/tbtun" "$work/jit/tbtun"; do pids_of "$exe" | xargs -r sudo kill -CONT 2>/dev/null || true; done
+    for exe in "$work/aot/tbtun" "$work/jit/tbtun"; do signal_path "$exe" CONT || true; done
 }
 cleanup() {
     local rc=$?
     stop_pause
     stop_freeze
-    for exe in "$work/aot/tbtun" "$work/jit/tbtun"; do pids_of "$exe" | xargs -r sudo kill 2>/dev/null || true; done
+    for exe in "$work/aot/tbtun" "$work/jit/tbtun"; do signal_path "$exe" TERM || true; done
     # Do not kill by the fixed namespace names. netns.sh down verifies ownership, then
     # signals leftover processes in the recorded namespaces only, then deletes them.
     # wanem is SIGTERM'd here (and waits), so wanem.stats is the final write-accounting flush.
@@ -244,16 +269,22 @@ finalize_stamp() {
     [[ -f $work/stamp-finalized ]] && return 0
     { LC_ALL=C dmesg -T 2>/dev/null || sudo env LC_ALL=C dmesg -T 2>/dev/null || true; } > "$work/dmesg-end.txt" || true
     if [[ -f $work/wanem.stats ]]; then
-        echo "wanem: $(tr '\n' ' ' < "$work/wanem.stats")"
+        echo "wanem: $(tr '\n' ' ' < "$work/wanem.stats")" || true
     fi
-    python3 "$here/stamp_end.py" "$work" "${run_started_s:-0}" "${host_pause_discard:-0}" | tee -a "$work/stamp.txt"
     : "${status:=$rc}"
-    # A bare "exit 1" or set -e failure must not be stamped or re-exited as success.
+    # Preserve the original failure and host-pause status before reporting an
+    # independent evidence failure. EXIT traps do not reliably propagate it.
     if (( rc != 0 && status == 0 )); then status=$rc; fi
+    local stamp_failed=0
+    if ! python3 "$here/stamp_end.py" "$work" "${run_started_s:-0}" "${host_pause_discard:-0}" | tee -a "$work/stamp.txt"; then
+        stamp_failed=1
+        stamp "stamp_end: analysis_failed=yes (no complete evidence verdict)"
+    fi
     if [[ -f $work/run-invalid ]]; then
         stamp "run_valid=no discarded=host_pause (pre-declared HOST_PAUSE_DISCARD=1; evidence in host-pause.txt)"
         if (( status == 0 )); then status=3; fi
     fi
+    if (( stamp_failed && status == 0 )); then status=2; fi
     stamp "stamp: script_commit=$commit owd_ms=$owd rate_mbit=$rate loss=$loss paths=$paths window=$window window_clamp=$window_clamp seed=$seed server_max_paths=$max_paths seconds=$seconds carrier=$carrier profile=${profile:-none} ping_count=$ping_count handshake_s=$handshake_s pause=${PAUSE:-none} join_concurrency=${JOIN_CONCURRENCY:-default} uplink_pace=$uplink_pace client_tuple_mbit=$tuple_mbit new_repair=$new_repair wanem_tuple_mode=${wanem_eff_mode:-?} wanem_loss_point=${wanem_eff_loss:-?} host_pause_discard=$host_pause_discard status=$status"
     if ! python3 "$here/measure_segments.py" "$work" --stats-gap-s "$stats_gap_s" --freeze-ms "$freeze_ms" | tee -a "$work/stamp.txt"; then
         stamp "segments: analysis_failed=yes (no validity verdict)"
@@ -263,14 +294,14 @@ finalize_stamp() {
         local f
         for f in "$work"/client-*.log "$work"/server-*.log; do
             [[ -f $f ]] || continue
-            echo "--- $(basename "$f") (tail -40) ---"
+            echo "--- $(basename "$f") (tail -40) ---" || true
             tail -40 "$f" || true
         done
     fi
-    echo "logs: $work"
+    echo "logs: $work" || true
     if [[ ${keep_work:-0} == 1 ]]; then
         chmod -R a+rX "$work" 2>/dev/null || true
-        echo "kept: $work (KEEP_WORK=1, readable)"
+        echo "kept: $work (KEEP_WORK=1, readable)" || true
     fi
     date +%s > "$work/stamp-finalized"
     if (( status != rc )); then exit "$status"; fi
@@ -364,13 +395,19 @@ grep -q '^loss_point=' "$work/wanem.conf" || echo "loss_point=$wanem_loss_point"
 wanem_eff_mode=$(awk -F= '$1=="tuple_mode"{v=$2} END{print v}' "$work/wanem.conf")
 wanem_eff_loss=$(awk -F= '$1=="loss_point"{v=$2} END{print v}' "$work/wanem.conf")
 wanem_eff_tuple=$(awk -F= '$1=="tuple_mbit"{v=$2} END{print v}' "$work/wanem.conf")
+# Direction scope of the per-tuple bucket (both|to_far|to_near). Recorded so a run's
+# stamp says which directions were actually policed, not merely that the key existed.
+wanem_eff_dirs=$(awk -F= '$1=="tuple_dirs"{v=$2} END{print v}' "$work/wanem.conf")
 wanem_eff_bucket=$(awk -F= '$1=="tuple_bucket_bytes"{v=$2} END{print v}' "$work/wanem.conf")
 wanem_eff_to_far=$(awk -F= '$1=="rate_to_far_mbit"{v=$2} END{print v}' "$work/wanem.conf")
 wanem_eff_to_near=$(awk -F= '$1=="rate_to_near_mbit"{v=$2} END{print v}' "$work/wanem.conf")
 wanem_eff_loss_rate=$(awk -F= '$1=="loss"{v=$2} END{print v}' "$work/wanem.conf")
 wanem_eff_seed=$(awk -F= '$1=="seed"{v=$2} END{print v}' "$work/wanem.conf")
+# Effective value of the testbed-only ACK shadow rule (off by default). Recorded so a
+# stamp says whether a shadowed plain ACK was even possible, not just that keys existed.
+wanem_eff_ack_shadow=$(awk -F= '$1=="tuple_ack_shadow"{v=$2} END{print v}' "$work/wanem.conf")
 validate_loss "$wanem_eff_loss_rate"
-stamp "flags: uplink_pace=$uplink_pace client_tuple_mbit=$tuple_mbit new_repair=$new_repair join_concurrency=${JOIN_CONCURRENCY:-default} window=$window window_clamp=$window_clamp max_paths=$max_paths carrier=$carrier profile=${profile:-none} wanem_tuple_mbit=${wanem_eff_tuple:-0} wanem_tuple_bucket=${wanem_eff_bucket:-default} wanem_rate_to_far=${wanem_eff_to_far:-} wanem_rate_to_near=${wanem_eff_to_near:-} wanem_tuple_mode=$wanem_eff_mode wanem_loss_point=$wanem_eff_loss wanem_seed=$seed wanem_version=2 host_pause_discard=$host_pause_discard skip_echo=${SKIP_ECHO:-0} skip_iperf=${SKIP_IPERF:-0} skip_ref=${SKIP_REF:-0} ping_count=$ping_count handshake_s=$handshake_s pause=${PAUSE:-none}"
+stamp "flags: uplink_pace=$uplink_pace client_tuple_mbit=$tuple_mbit new_repair=$new_repair join_concurrency=${JOIN_CONCURRENCY:-default} window=$window window_clamp=$window_clamp max_paths=$max_paths carrier=$carrier profile=${profile:-none} wanem_tuple_mbit=${wanem_eff_tuple:-0} wanem_tuple_bucket=${wanem_eff_bucket:-default} wanem_rate_to_far=${wanem_eff_to_far:-} wanem_rate_to_near=${wanem_eff_to_near:-} wanem_tuple_mode=$wanem_eff_mode wanem_tuple_dirs=${wanem_eff_dirs:-both} wanem_loss_point=$wanem_eff_loss wanem_ack_shadow=${wanem_eff_ack_shadow:-off} wanem_seed=$seed wanem_version=2 host_pause_discard=$host_pause_discard skip_echo=${SKIP_ECHO:-0} skip_iperf=${SKIP_IPERF:-0} skip_ref=${SKIP_REF:-0} ping_count=$ping_count handshake_s=$handshake_s pause=${PAUSE:-none}"
 stamp "flags: wanem_seed=$wanem_eff_seed wanem_loss=$wanem_eff_loss_rate host_quiet_s=$host_quiet_s host_min_mem_mib=$host_min_mem_mib host_quiet_bypass=$host_quiet_bypass stats_gap_s=$stats_gap_s freeze_ms=$freeze_ms freeze_icmp=$freeze_icmp"
 printf 'server_extra=%q\n' "${TBT_SERVER_EXTRA:-}" | tee -a "$work/stamp.txt"
 printf 'client_extra=%q\n' "${TBT_CLIENT_EXTRA:-}" | tee -a "$work/stamp.txt"
@@ -387,7 +424,31 @@ else
     echo "link: owd ${owd} ms each way, ${rate} Mbit/s, segment loss ${loss}; paths ${paths}; window ${window}; window_clamp ${window_clamp}; seed ${seed}; server_max_paths ${max_paths}; server carrier ${carrier}; client_tuple_mbit ${tuple_mbit}; uplink_pace ${uplink_pace}; wanem_tuple_mode ${wanem_eff_mode}; wanem_loss_point ${wanem_eff_loss}"
 fi
 
-in_ns far python3 "$work/echo.py" serve 7000 &
+# Opt-in only, and owned by this run. The echo target is launched once here, outside
+# every client's in_ns call, so its phase file can only be given at this launch - and it
+# is passed as an explicit env assignment rather than through a shell variable read
+# later, because the launch is backgrounded and this shell would otherwise clear the
+# variable before the subshell expanded it. `in_ns` also forwards BULK_PHASE_TRACE from
+# RUN_BULK_PHASE_LOG (empty unless opted in), so a caller's ambient value can neither
+# reach the namespace nor attach another segment to this file.
+phase_server=""
+phase_client=""
+phase_client_up=""
+# Opt-in probe receipts, also owned by this run: one private prefix, given to both ends as an
+# explicit env assignment. Empty means the probe stream keeps greeting with `E` and neither end
+# opens a file, so the default path pays nothing.
+probe_receipt=""
+if [[ ${RECORD_BULK_PHASE:-0} == 1 ]]; then
+    mkdir -p "$work/segments"
+    phase_server="$work/segments/echo-server.phase.log"
+    phase_client="$work/segments/bulk_down1.client.phase.log"
+    phase_client_up="$work/segments/bulk_up.client.phase.log"
+fi
+if [[ ${RECORD_PROBE_RECEIPT:-0} == 1 ]]; then
+    mkdir -p "$work/segments"
+    probe_receipt="$work/segments/probe-receipt"
+fi
+in_ns far env BULK_PHASE_TRACE="$phase_server" PROBE_RECEIPT_TRACE="$probe_receipt" python3 "$work/echo.py" serve 7000 &
 in_ns far iperf3 -s -p 5201 >/dev/null 2>&1 &
 sleep 0.5
 
@@ -423,11 +484,12 @@ tunnel() {
     # started" as an exit: pids_of is empty for a moment after launch.
     local i t0 t_up t1 now
     t0=$(date +%s%N)
-    local seen_client=0
+    local seen_client=0 client_pids
     local limit_ns=$((handshake_s * 1000000000))
     while :; do
         grep -q "session up" "$work/client-$name.log" && break
-        if [[ -n $(pids_of "$work/jit/tbtun") ]]; then
+        client_pids=$(pids_of "$work/jit/tbtun") || return 1
+        if [[ -n $client_pids ]]; then
             seen_client=1
         elif (( seen_client )); then
             echo "client exited before session up"
@@ -442,7 +504,8 @@ tunnel() {
     grep -q "session up" "$work/client-$name.log" || { echo "handshake failed in ${handshake_s} s"; dump_logs "$name"; exit 1; }
     while :; do
         grep -q "paths ready:" "$work/client-$name.log" && break
-        if [[ -z $(pids_of "$work/jit/tbtun") ]] && (( seen_client )); then
+        client_pids=$(pids_of "$work/jit/tbtun") || return 1
+        if [[ -z $client_pids ]] && (( seen_client )); then
             echo "client exited before paths ready"
             break
         fi
@@ -475,9 +538,11 @@ tunnel() {
                 ps=$(pids_of "$work/aot/tbtun"; pids_of "$work/jit/tbtun")
                 [[ -z $ps ]] && continue
                 echo "$(date +%T.%N) $name STOP $(echo $ps)" >> "$work/pause.log"
-                sudo kill -STOP $ps 2>/dev/null || true
+                signal_path "$work/aot/tbtun" STOP || true
+                signal_path "$work/jit/tbtun" STOP || true
                 sleep "$stop_s"
-                sudo kill -CONT $ps 2>/dev/null || true
+                signal_path "$work/aot/tbtun" CONT || true
+                signal_path "$work/jit/tbtun" CONT || true
                 echo "$(date +%T.%N) $name CONT" >> "$work/pause.log"
             done
         ) &
@@ -485,9 +550,10 @@ tunnel() {
         stamp "pause($name): stop ${stop_s}s every ${every_s}s"
     fi
 }
-server_pid() { pids_of "$work/aot/tbtun" | head -1; }
+server_pid() { sudo python3 "$here/tb_guard.py" server-pid "$work" tbe_far "$work/aot/tbtun"; }
 report() {
-    local pid; pid=$(server_pid)
+    local pid
+    if ! pid=$(server_pid); then echo "FAILED: server($1) lookup failed" >&2; status=1; return 1; fi
     if [[ -z $pid ]]; then echo "server($1): pid not found"; return 0; fi
     local hwm rss cpu
     hwm=$(sudo awk '/VmHWM/ {print $2}' "/proc/$pid/status")
@@ -499,20 +565,80 @@ report() {
 # the server must log the close by the peer before it is stopped.
 stop() {
     stop_pause
-    pids_of "$work/jit/tbtun" | xargs -r sudo kill
-    for _ in $(seq 30); do [[ -z $(pids_of "$work/jit/tbtun") ]] && break; sleep 0.1; done
-    sleep 0.3
-    if grep -q "closed by peer" "$work/server-$1.log"; then echo "session close($1): ok"
-    else echo "FAILED: session close($1): the server did not log a close by the peer"; status=1; fi
-    pids_of "$work/aot/tbtun" | xargs -r sudo kill
-    # A TUN queue remains attached until its owner exits. Do not start the next
-    # server on a timer while the previous server is still draining.
-    for _ in $(seq 100); do
-        [[ -z $(pids_of "$work/aot/tbtun") ]] && return 0
+    signal_path "$work/jit/tbtun" TERM
+    local live
+    for _ in $(seq 30); do
+        live=$(pids_of "$work/jit/tbtun") || return 1
+        [[ -z $live ]] && break
         sleep 0.1
     done
-    echo "FAILED: server($1) did not exit after SIGTERM; refusing to start another session" >&2
-    return 1
+    if [[ -n $live ]]; then
+        # A client that ignored SIGTERM still owns its namespace and its log may be
+        # mid-write; its receipt cannot be trusted, and leaving it to the teardown would
+        # let a stuck run look like a clean one.
+        echo "FAILED: client($1) did not exit after SIGTERM; refusing to trust its close receipt" >&2
+        return 1
+    fi
+    # A TUN queue remains attached until its owner exits. Do not start the next
+    # server on a timer while the previous server is still draining.
+    signal_path "$work/aot/tbtun" TERM
+    for _ in $(seq 100); do
+        live=$(pids_of "$work/aot/tbtun") || return 1
+        [[ -z $live ]] && break
+        sleep 0.1
+    done
+    if [[ -n $live ]]; then
+        echo "FAILED: server($1) did not exit after SIGTERM; refusing to start another session" >&2
+        return 1
+    fi
+    # Receipt: the client's own record of the authenticated SESSION_CLOSED answer.
+    # An async server drains before its poll loop can print "closed by peer", so that
+    # line is not a reliable receipt - a run whose close the peer really answered can
+    # lack it forever. The client's "session closed close_outcome=..." line is the
+    # authenticated fact, and it is what decides.
+    #
+    # Precedence, in order: exactly one distinct outcome and it is peer-confirmed;
+    # otherwise, only when the phase's client log carries no outcome line at all (an
+    # older build), this phase's server line. Any other outcome - retry-exhausted,
+    # peer-acknowledged, none - is a different fact and must not be laundered into
+    # confirmation, and a line from another phase's log never counts.
+    local client_log="$work/client-$1.log" receipt=none outcomes
+    if [[ -f $client_log ]]; then
+        # The presence of the field, not of a well-formed value, decides structured vs
+        # legacy: a malformed or unrecognised outcome must fail rather than fall back to
+        # the server line as if this build had never recorded an outcome.
+        if grep -q 'close_outcome=' "$client_log"; then
+            receipt=structured
+            # A well-formed line and a malformed one together would otherwise read as
+            # confirmation: the extractor silently drops what it cannot parse. Count the
+            # field, not just the matches, so a mixed log fails as malformed.
+            local seen wellformed
+            seen=$(grep -c 'close_outcome=' "$client_log" || true)
+            wellformed=$(grep -cE 'session closed close_outcome=[a-z-]+$' "$client_log" || true)
+            if [[ $seen == "$wellformed" ]]; then
+                outcomes=$(grep -oE 'session closed close_outcome=[a-z-]+$' "$client_log" | sed 's/.*close_outcome=//' | sort -u || true)
+            else
+                outcomes=""
+            fi
+        else
+            receipt=legacy
+        fi
+    fi
+    if [[ $receipt == structured && $outcomes == peer-confirmed ]]; then
+        echo "session close($1): ok"
+    elif [[ $receipt == legacy ]] && grep -q "closed by peer" "$work/server-$1.log"; then
+        echo "session close($1): ok"
+    else
+        # Keep the established wording (readers and callers match it) but say which
+        # fact was missing, so a structured non-confirmation is not mistaken for a
+        # missing legacy line.
+        local why
+        if [[ $receipt != structured ]]; then why="neither a client close_outcome nor a server peer-close line"
+        elif [[ -z $outcomes ]]; then why="the client close_outcome line is malformed"
+        else why="client close_outcome='"$outcomes"' is not peer-confirmed"; fi
+        echo "FAILED: session close($1): the server did not log a close by the peer ($why)"
+        status=1
+    fi
 }
 goodput() { python3 -c 'import json,sys; d=json.load(sys.stdin); print("%.1f" % (d["end"]["sum_received"]["bits_per_second"]/1e6))'; }
 
@@ -552,10 +678,24 @@ run_case() {
 run_case echo1 both in_ns near timeout 120 python3 -u "$work/echo.py" check 127.0.0.1 1080 8 1000000
 run_case echo_small both in_ns near timeout 120 python3 -u "$work/echo.py" check 127.0.0.1 1080 64 20000
 run_case ping both in_ns near timeout $(( 90 + (2 * owd + 20) * ping_count / 1000 )) python3 -u "$work/echo.py" ping 127.0.0.1 1080 "$ping_count"
-run_case bulk_up up in_ns near timeout $(( seconds + 90 )) python3 -u "$work/echo.py" bulk 127.0.0.1 1080 up "$seconds"
-run_case bulk_down1 down in_ns near timeout $(( seconds + 90 )) python3 -u "$work/echo.py" bulk 127.0.0.1 1080 down "$seconds"
+# The uplink client record is its own file: its boundaries (last local write, half-close,
+# 8-byte reply) are different events from the downlink ones, and sharing a path would
+# interleave two roles in one file. Empty unless RECORD_BULK_PHASE=1.
+run_case bulk_up up in_ns near env BULK_PHASE_TRACE="$phase_client_up" timeout $(( seconds + 90 )) python3 -u "$work/echo.py" bulk 127.0.0.1 1080 up "$seconds"
+# Opt-in only, and owned by this run: the receive timeline is written inside this run's
+# own segments directory, for this one case. A caller's ambient BULK_RX_PROGRESS is not
+# forwarded - it would silently attach every phase of the run to one file - only the
+# private RUN_BULK_RX_LOG below reaches the namespace, and it is cleared right after.
+RUN_BULK_RX_LOG=""
+if [[ ${RECORD_BULK_RX:-0} == 1 ]]; then
+    RUN_BULK_RX_LOG="$work/segments/bulk_down1.rx.log"
+fi
+# The client side of this one case, in its own file. `phase_client` is empty unless
+# RECORD_BULK_PHASE=1, and it is not passed to any other case.
+run_case bulk_down1 down in_ns near env BULK_PHASE_TRACE="$phase_client" timeout $(( seconds + 90 )) python3 -u "$work/echo.py" bulk 127.0.0.1 1080 down "$seconds"
+RUN_BULK_RX_LOG=""
 # pingbulk keeps bulk running until every probe finishes; allow RTT + 20 ms spacing * count, plus margin.
-run_case pingbulk down in_ns near timeout $(( 90 + (2 * owd + 20) * ping_count / 1000 )) python3 -u "$work/echo.py" pingbulk 127.0.0.1 1080 "$ping_count" "$seconds"
+run_case pingbulk down in_ns near env PROBE_RECEIPT_TRACE="$probe_receipt" timeout $(( 90 + (2 * owd + 20) * ping_count / 1000 )) python3 -u "$work/echo.py" pingbulk 127.0.0.1 1080 "$ping_count" "$seconds"
 run_case echo2 both in_ns near timeout 120 python3 -u "$work/echo.py" check 127.0.0.1 1080 8 1000000
 report mux; stop mux
 fi
@@ -591,7 +731,8 @@ fi
 
 # wanem.stats is printed after SIGTERM flush in finalize_stamp (via the EXIT trap).
 # Kernel TCP counters from both namespaces, while they still exist.
-if ip netns list | grep -q '^tbe_near'; then
+tbt_ns_check=$(ip netns list)
+if grep -q '^tbe_near' <<<"$tbt_ns_check"; then
     sudo ip netns exec tbe_near nstat -az > "$work/nstat-near.txt" 2>/dev/null || true
     sudo ip netns exec tbe_far  nstat -az > "$work/nstat-far.txt" 2>/dev/null || true
     sudo ip netns exec tbe_near ss -tiemn > "$work/ss-near.txt" 2>/dev/null || true

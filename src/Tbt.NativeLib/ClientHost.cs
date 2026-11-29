@@ -19,16 +19,31 @@ namespace Tbt.NativeLib;
 /// </summary>
 internal static class ClientHost
 {
-    public static int Start(HostOptions o)
+    public static int Start(HostOptions o, int epoch)
     {
         var entropy = new HostRuntime.HostEntropy();
         var clock = new CachedClock(new HostRuntime.HostClock(), null, null);
         PathLink? link0 = null;
         Tbt.Session.SessionParams p;
         int helloMaxPaths;
+
+        // A stop may have returned before this attempt built anything. Stop
+        // advanced _epoch, so ClearReservation(old epoch) is a safe no-op.
+        if (!HostRuntime.IsEpochActive(epoch))
+        {
+            HostRuntime.ClearReservation(epoch);
+            return TbtErr.Busy;
+        }
+
         try
         {
-            var accepted = HandshakePath(o, entropy, pathId: 0, incarnation: 0, existing: null, joinMaxPaths: 0);
+            var accepted = HandshakePath(o, entropy, epoch, pathId: 0, incarnation: 0, existing: null, joinMaxPaths: 0);
+            if (!HostRuntime.IsEpochActive(epoch))
+            {
+                accepted.Link?.Close();
+                HostRuntime.ClearReservation(epoch);
+                return TbtErr.Busy;
+            }
             if (accepted.Error != 0)
                 return accepted.Error;
             link0 = accepted.Link!;
@@ -66,15 +81,40 @@ internal static class ClientHost
                                         Microsoft.FSharp.Core.FSharpOption<int>.None,
                                         Microsoft.FSharp.Core.FSharpOption<int>.None);
         carrier.AddPath(link0);
+        var pending = new ConcurrentQueue<PathLink>();
+
+        // Called only when the epoch is gone. Release every resource this
+        // attempt owns; the host TUN fd is owned by the host and never touched.
+        void ReleaseAttempt()
+        {
+            try { if (session.CloseState == CloseState.Open) session.Close(0); } catch { }
+            try { carrier.Close(); } catch { }
+            while (pending.TryDequeue(out PathLink? queued) && queued is not null)
+            {
+                try { queued.Close(); } catch { }
+            }
+        }
 
         int want = Math.Max(1, o.PathCount);
         int maxPaths = Math.Max(1, helloMaxPaths);
-        var pending = new ConcurrentQueue<PathLink>();
         for (int id = 1; id < Math.Min(want, maxPaths); id++)
         {
+            if (!HostRuntime.IsEpochActive(epoch))
+            {
+                ReleaseAttempt();
+                HostRuntime.ClearReservation(epoch);
+                return TbtErr.Busy;
+            }
             try
             {
-                var j = HandshakePath(o, entropy, pathId: id, incarnation: 1, existing: p, joinMaxPaths: maxPaths);
+                var j = HandshakePath(o, entropy, epoch, pathId: id, incarnation: 1, existing: p, joinMaxPaths: maxPaths);
+                if (!HostRuntime.IsEpochActive(epoch))
+                {
+                    j.Link?.Close();
+                    ReleaseAttempt();
+                    HostRuntime.ClearReservation(epoch);
+                    return TbtErr.Busy;
+                }
                 if (j.Error == 0 && j.Link is not null)
                 {
                     j.Link.PathId = (ushort)id;
@@ -90,6 +130,15 @@ internal static class ClientHost
         }
         DrainPending(carrier, pending);
 
+        // Last chance before the TUN capture is created: do not attach the
+        // capture at all if a stop has already returned.
+        if (!HostRuntime.IsEpochActive(epoch))
+        {
+            ReleaseAttempt();
+            HostRuntime.ClearReservation(epoch);
+            return TbtErr.Busy;
+        }
+
         var capture = new CaptureStack(o.TunFd, bridge, clock);
         HostRuntime.SetNonblock(o.TunFd);
 
@@ -98,19 +147,21 @@ internal static class ClientHost
             IsBackground = true,
             Name = "tbt-client",
         };
-        if (!HostRuntime.ArmWorker(thread, o.TunFd))
-        {
-            capture.Dispose();
-            carrier.Close();
-            return TbtErr.Busy;
-        }
         try
         {
-            thread.Start();
+            if (!HostRuntime.RegisterAndStart(thread, o.TunFd, epoch))
+            {
+                // A stop overtook this start while it was handshaking. Release
+                // everything this attempt built; the slot belongs to the stop.
+                capture.Dispose();
+                carrier.Close();
+                return TbtErr.Busy;
+            }
         }
         catch (Exception)
         {
-            HostRuntime.DisarmWorker();
+            // RegisterAndStart rolled the slot back; only this attempt's own
+            // resources remain to release.
             capture.Dispose();
             carrier.Close();
             return TbtErr.Thread;
@@ -137,7 +188,16 @@ internal static class ClientHost
                     DrainPending(carrier, pending);
                     poller.WatchFd(fd);
                     carrier.Watch(poller);
-                    poller.Wait(carrier.WaitMs());
+                    // WaitMs() is milliseconds; Poller.Wait takes microseconds, and Client.fs has
+                    // always scaled it. This host did not: it slept 2 us where the token limiter
+                    // asked for 2 ms and 5 ms where it asked for 5 s, so every token-limited
+                    // round re-entered Service at the poll rate and burned a core on a 2-vCPU
+                    // host while the IO threads starved. Cap the long branch at one second,
+                    // which is the default cadence this loop publishes stats at anyway.
+                    int waitMs = carrier.WaitMs();
+                    int waitUs = waitMs <= 0 ? waitMs : waitMs * 1000;
+                    if (waitUs > 1_000_000) waitUs = 1_000_000;
+                    poller.Wait(waitUs);
                     clock.Tick();
                     capture.Receive();
                     capture.Service();
@@ -171,7 +231,7 @@ internal static class ClientHost
     }
 
     /// <summary>Connect a path socket, calling protect(fd) before connect.</summary>
-    private static PathAttempt HandshakePath(HostOptions o, IEntropy entropy, int pathId, uint incarnation,
+    private static PathAttempt HandshakePath(HostOptions o, IEntropy entropy, int epoch, int pathId, uint incarnation,
         Tbt.Session.SessionParams? existing, int joinMaxPaths = 0)
     {
         var socket = new Socket(o.Server.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
@@ -184,6 +244,14 @@ internal static class ClientHost
                 socket.Dispose();
                 return new PathAttempt { Error = TbtErr.Protect };
             }
+            // A stop may have returned while protect(fd) blocked. Do not
+            // connect or hand off this socket if the start is already stale.
+            if (!HostRuntime.IsEpochActive(epoch))
+            {
+                socket.Dispose();
+                HostRuntime.ClearReservation(epoch);
+                return new PathAttempt { Error = TbtErr.Busy };
+            }
             socket.ReceiveTimeout = o.TimeoutMs;
             socket.SendTimeout = o.TimeoutMs;
             var connect = socket.ConnectAsync(o.Server);
@@ -193,6 +261,12 @@ internal static class ClientHost
                 return new PathAttempt { Error = TbtErr.Handshake };
             }
             connect.GetAwaiter().GetResult();
+            if (!HostRuntime.IsEpochActive(epoch))
+            {
+                socket.Dispose();
+                HostRuntime.ClearReservation(epoch);
+                return new PathAttempt { Error = TbtErr.Busy };
+            }
 
             byte[] boot;
             if (existing is null)
@@ -201,9 +275,19 @@ internal static class ClientHost
                     o.Psk, Guid.NewGuid(), entropy,
                     (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     o.Mss, Math.Max(1, o.PathCount),
-                    null, null, null, null, null, null);
+                    // Align with the default window-codec server: negotiate WindowCode so
+                    // Session enables window codec from the agreed Caps after handshake.
+                    null, null, null, null, null,
+                    FSharpOption<Tbt.Crypto.Bootstrap.WindowOffer.Params>.Some(
+                        Tbt.Crypto.Bootstrap.WindowOffer.defaults));
                 boot = offer.Frame;
                 var got = Bootstrap(socket, o, boot);
+                if (!HostRuntime.IsEpochActive(epoch))
+                {
+                    if (got.Link is not null) got.Link.Close(); else socket.Dispose();
+                    HostRuntime.ClearReservation(epoch);
+                    return new PathAttempt { Error = TbtErr.Busy };
+                }
                 if (got.Error != 0)
                     return new PathAttempt { Error = got.Error };
                 var acc = offer.TryAccept(new ReadOnlySpan<byte>(got.Reply!));
@@ -226,6 +310,12 @@ internal static class ClientHost
                     FSharpOption<byte>.Some(p.Keys.Suite));
                 boot = join.Frame;
                 var got = Bootstrap(socket, o, boot);
+                if (!HostRuntime.IsEpochActive(epoch))
+                {
+                    if (got.Link is not null) got.Link.Close(); else socket.Dispose();
+                    HostRuntime.ClearReservation(epoch);
+                    return new PathAttempt { Error = TbtErr.Busy };
+                }
                 if (got.Error != 0)
                     return new PathAttempt { Error = got.Error };
                 if (join.TryAccept(new ReadOnlySpan<byte>(got.Reply!)).IsNone)

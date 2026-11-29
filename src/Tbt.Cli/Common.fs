@@ -23,6 +23,11 @@ type SystemEntropy() =
     interface IEntropy with
         member _.Fill(d) = RandomNumberGenerator.Fill d
 
+/// A stable, pseudonymous handle for correlating the two ends of a session.
+let sessionTag (sessionId: Guid) =
+    let bytes = Text.Encoding.ASCII.GetBytes("tbtun cli session stats v1:" + sessionId.ToString("N"))
+    Convert.ToHexString(SHA256.HashData(bytes).AsSpan(0, 16)).ToLowerInvariant()
+
 let unixMs () = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
 
 let log (text: string) =
@@ -83,8 +88,25 @@ type Options(args: string[]) =
 
 /// --codec legacy|window. Bit 11 and the window record are offered only for "window";
 /// an unknown name is the operator's mistake and must not silently run legacy.
+/// SO_MARK for the carrier sockets: `--mark 1` or `--mark 0x1`. Absent leaves
+/// `TBTUN_SO_MARK` in charge (SocketTuning reads it when the first path socket opens).
+/// The option wins by publishing the value into that variable, so there is one owner of
+/// the parse and the carrier code needs no extra plumbing.
+let markFromOptions (o: Options) =
+    match o.TextOr("mark", "").Trim().ToLowerInvariant() with
+    | "" -> ()
+    | text ->
+        let hex = text.StartsWith "0x"
+        let body = if hex then text.Substring 2 else text
+        let style =
+            if hex then Globalization.NumberStyles.HexNumber
+            else Globalization.NumberStyles.Integer
+        match Int32.TryParse(body, style, Globalization.CultureInfo.InvariantCulture) with
+        | true, v -> Environment.SetEnvironmentVariable("TBTUN_SO_MARK", string v)
+        | _ -> failUsage ("option --mark needs a mark (decimal or 0x hex), got: " + text)
+
 let windowCodec (o: Options) =
-    match o.TextOr("codec", "legacy").Trim().ToLowerInvariant() with
+    match o.TextOr("codec", "window").Trim().ToLowerInvariant() with
     | "legacy" -> false
     | "window" -> true
     | _ -> failUsage "option --codec must be legacy or window"

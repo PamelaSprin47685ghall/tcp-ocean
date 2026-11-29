@@ -195,6 +195,31 @@ let ``NoPathWatch exits 3 s after the last join attempt, or at the cap`` () =
     Assert.True(c.ShouldExit(30_000L * ms, true, 1))  // a dead session's JOINs never land
 
 [<Fact>]
+let ``NoPathWatch names the terminal reason and prefers the cap`` () =
+    let ms = 1_000_000L
+    // The first empty observation starts the clock, so anchor it at 0: a first call
+    // at 2999 ms would open the window there and prove nothing about the window.
+    let w = NoPathWatch(3000L * ms, 30_000L * ms)
+    Assert.Equal(NoPathExitReason.NoneYet, w.Evaluate(0L, true, 0))
+    Assert.Equal(NoPathExitReason.NoneYet, w.Evaluate(2999L * ms, true, 0))
+    Assert.Equal(NoPathExitReason.NoJoinsIdleExpired, w.Evaluate(3000L * ms, true, 0))
+    // A path clears the watch; the next outage starts its own clock.
+    let r = NoPathWatch(3000L * ms, 30_000L * ms)
+    Assert.Equal(NoPathExitReason.NoneYet, r.Evaluate(1000L * ms, true, 0))
+    Assert.Equal(NoPathExitReason.NoneYet, r.Evaluate(1500L * ms, false, 0))
+    Assert.Equal(NoPathExitReason.NoneYet, r.Evaluate(20_000L * ms, true, 2))
+    Assert.Equal(NoPathExitReason.NoJoinsIdleExpired, r.Evaluate(23_500L * ms, true, 0))
+    // In-flight JOINs never suppress the absolute cap.
+    let c = NoPathWatch(3000L * ms, 30_000L * ms)
+    for t in 0L .. 500L .. 29_500L do
+        Assert.Equal(NoPathExitReason.NoneYet, c.Evaluate(t * ms, true, 1))
+    Assert.Equal(NoPathExitReason.AbsoluteCapReached, c.Evaluate(30_000L * ms, true, 1))
+    // Both rules close on one call; the cap is what ended it.
+    let b = NoPathWatch(3000L * ms, 4000L * ms)
+    Assert.Equal(NoPathExitReason.NoneYet, b.Evaluate(0L, true, 0))
+    Assert.Equal(NoPathExitReason.AbsoluteCapReached, b.Evaluate(4000L * ms, true, 0))
+
+[<Fact>]
 let ``CcNudgePlan spreads nudges over the period and skips young sockets`` () =
     let s = 1_000_000_000L
     let keys = Array.init 60 (fun i -> box i)
@@ -314,18 +339,102 @@ let ``PathRefresher needs repeated evidence before replacing a continuously poli
     let s = 1_000_000_000L
     let r = PathRefresher(60L * s, 2, 0, s, 4, 10L * s)
     for id in 0us .. 4us do r.NoteJoined(id, 0L)
-    let live id rate notSent = struct (id, mkHealth 0uy rate 0.02 notSent)
-    let paths slow =
-        [| live 0us 2_000_000L 0
-           live 1us 2_100_000L 0
-           live 2us 1_900_000L 0
-           live 3us slow 8192
-           live 4us 1_800_000L 0 |]
-    // 600 KiB/s is below 1/3 of the 2 MiB/s median but above the old 1/4 collapse rule.
-    // One and two samples are grace; the third sustained sample replaces it.
-    Assert.Empty(r.DueDegraded(121L * s, paths 600_000L, true, false))
-    Assert.Empty(r.DueDegraded(122L * s, paths 600_000L, true, false))
-    Assert.Equal<uint16[]>([| 3us |], r.DueDegraded(123L * s, paths 600_000L, true, false))
+    // Each sample carries its own SampledNs. A cached observation reread on later
+    // ticks is ONE sample and must not complete the streak by itself. 600 KiB/s is
+    // below 1/3 of the 2 MiB/s median but above the old 1/4 collapse rule, so this
+    // exercises the slow-streak branch, not the immediate-collapse branch.
+    let live id rate notSent sampled =
+        struct (id, { mkHealth 0uy rate 0.02 notSent with SampledNs = sampled })
+    let paths slow sampled =
+        [| live 0us 2_000_000L 0 sampled
+           live 1us 2_100_000L 0 sampled
+           live 2us 1_900_000L 0 sampled
+           live 3us slow 8192 sampled
+           live 4us 1_800_000L 0 sampled |]
+    // A snapshot with no telemetry timestamp is not an observation at all.
+    Assert.Empty(r.DueDegraded(121L * s, paths 600_000L 0L, true, false))
+    // One observation, reread on later ticks, stays one observation.
+    let cached = paths 600_000L (1L * s)
+    Assert.Empty(r.DueDegraded(122L * s, cached, true, false))
+    Assert.Empty(r.DueDegraded(123L * s, cached, true, false))
+    // The second independent observation is still grace.
+    Assert.Empty(r.DueDegraded(124L * s, paths 600_000L (2L * s), true, false))
+    // The third independent observation replaces it.
+    Assert.Equal<uint16[]>([| 3us |], r.DueDegraded(125L * s, paths 600_000L (3L * s), true, false))
+
+[<Fact>]
+let ``a slow candidate remains eligible when another path takes the last refresh slot`` () =
+    let s = 1_000_000_000L
+    let r = PathRefresher(60L * s, 1, 0, s, 1, 10L * s)
+    for id in 0us .. 4us do r.NoteJoined(id, 0L)
+    let paths sampled severe =
+        [| for id in 0us .. 4us ->
+            let h =
+                if id = 3us then mkHealth 0uy 600_000L 0.02 8192
+                elif id = 4us && severe then mkHealth 4uy 2_000_000L 0.2 0
+                else mkHealth 0uy 2_000_000L 0.02 0
+            struct (id, { h with SampledNs = sampled }) |]
+    Assert.Empty(r.DueDegraded(121L * s, paths (1L * s) false, true, false))
+    Assert.Empty(r.DueDegraded(122L * s, paths (2L * s) false, true, false))
+    let third = paths (3L * s) true
+    Assert.Equal<uint16[]>([| 4us |], r.DueDegraded(123L * s, third, true, false))
+    r.OnReplaced(4us, 123L * s)
+    Assert.Equal<uint16[]>([| 3us |], r.DueDegraded(124L * s, third, true, false))
+
+[<Fact>]
+let ``a healthy sample seen while the only refresh slot is full prevents a later rotation`` () =
+    let s = 1_000_000_000L
+    // One refresh slot: while a replacement is in flight, room is zero on every tick.
+    let r = PathRefresher(60L * s, 1, 0, s, 1, 10L * s)
+    for id in 0us .. 4us do r.NoteJoined(id, 0L)
+    let live id rate notSent ca sampled =
+        struct (id, { mkHealth ca rate 0.02 notSent with SampledNs = sampled })
+    let paths slowRate severe4 sampled =
+        [| live 0us 2_000_000L 0 0uy sampled
+           live 1us 2_100_000L 0 0uy sampled
+           live 2us 1_900_000L 0 0uy sampled
+           live 3us slowRate 8192 0uy sampled
+           live 4us 2_000_000L 0 (if severe4 then 4uy else 0uy) sampled |]
+    // Two distinct slow samples for path 3: below the threshold, so it is grace.
+    Assert.Empty(r.DueDegraded(121L * s, paths 600_000L false (1L * s), true, false))
+    Assert.Empty(r.DueDegraded(122L * s, paths 600_000L false (2L * s), true, false))
+    // Path 4 is immediately severe and takes the only slot.
+    Assert.Equal<uint16[]>([| 4us |], r.DueDegraded(123L * s, paths 600_000L true (2L * s), true, false))
+    // Path 3 recovers while the slot is full. That sample is real evidence even though
+    // no replacement can start on this tick, so it must break the streak of 2.
+    Assert.Empty(r.DueDegraded(124L * s, paths 1_950_000L true (4L * s), true, false))
+    // Path 4 finishes; the slot is free and path 4 is healthy again.
+    r.OnReplaced(4us, 124L * s)
+    Assert.Empty(r.DueDegraded(125L * s, paths 600_000L false (5L * s), true, false))
+    Assert.Empty(r.DueDegraded(126L * s, paths 600_000L false (6L * s), true, false))
+    // Three genuinely new slow samples after the recovery still replace it.
+    Assert.Equal<uint16[]>([| 3us |], r.DueDegraded(127L * s, paths 600_000L false (7L * s), true, false))
+
+[<Fact>]
+let ``a fresh healthy delivery sample clears a policed streak and stale ones cannot resume it`` () =
+    let s = 1_000_000_000L
+    let r = PathRefresher(60L * s, 2, 0, s, 4, 10L * s)
+    for id in 0us .. 4us do r.NoteJoined(id, 0L)
+    let live id rate notSent sampled =
+        struct (id, { mkHealth 0uy rate 0.02 notSent with SampledNs = sampled })
+    let paths slow sampled =
+        [| live 0us 2_000_000L 0 sampled
+           live 1us 2_100_000L 0 sampled
+           live 2us 1_900_000L 0 sampled
+           live 3us slow 8192 sampled
+           live 4us 1_800_000L 0 sampled |]
+    Assert.Empty(r.DueDegraded(121L * s, paths 600_000L (1L * s), true, false))
+    Assert.Empty(r.DueDegraded(122L * s, paths 600_000L (2L * s), true, false))
+    // A refreshed snapshot shows the path healthy again: the sequence restarts.
+    Assert.Empty(r.DueDegraded(123L * s, paths 1_950_000L (3L * s), true, false))
+    // Evidence that is not newer than the healthy sample - the same timestamp replayed,
+    // or an older one arriving late - is not an observation and must not resume the streak.
+    Assert.Empty(r.DueDegraded(124L * s, paths 600_000L (3L * s), true, false))
+    Assert.Empty(r.DueDegraded(125L * s, paths 600_000L (2L * s), true, false))
+    // Three genuinely new slow observations replace it.
+    Assert.Empty(r.DueDegraded(126L * s, paths 600_000L (4L * s), true, false))
+    Assert.Empty(r.DueDegraded(127L * s, paths 600_000L (5L * s), true, false))
+    Assert.Equal<uint16[]>([| 3us |], r.DueDegraded(128L * s, paths 600_000L (6L * s), true, false))
 
 [<Fact>]
 let ``PathRefresher does not kill a transient slow sample`` () =

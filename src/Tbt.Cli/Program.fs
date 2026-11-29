@@ -12,6 +12,11 @@ let main argv =
     if argv.Length = 0 then
         System.Console.Error.WriteLine usage
         2
+    elif argv.[0] = "-h" || argv.[0] = "--help" then
+        // Top-level help is not a role and must not fall through to the unknown-role error.
+        // Role-specific help remains in Client.run/Server.run.
+        System.Console.Error.WriteLine usage
+        0
     else
         let o = Options(argv.[1..])
         match System.Environment.GetEnvironmentVariable "TBT_TRACE" with

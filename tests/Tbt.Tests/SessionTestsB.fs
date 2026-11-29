@@ -297,6 +297,116 @@ let ``interactive sources of one input round share a step, and a full reserve fa
     Assert.Equal(c.InteractiveSources, c.Tx.UrgentSources)
 
 [<Fact>]
+let ``backpressured heavy hitter is not whitewashed into interactive after 200ms stall and does not spam UrgentFull`` () =
+    // The HHF must not turn a stalled bulk flow interactive just because two 100 ms
+    // windows passed without a CommitSource. Whitewashing lets a retrying sender steal
+    // the urgent reserve and call NoteUrgentFull on every service round. Credit is off
+    // so the bulk flow stops on the cell queue; the clock is manual for a 250 ms stall
+    // with no Round, so nothing drains the backlog.
+    let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
+    let pair = Pair(config, 1, 0.0, 31)
+    let c = pair.Client
+    let mutable bulk = -1
+    Assert.True(c.TryOpenFlow(&bulk))
+    // Make bulk a heavy hitter and fill CanFill until a source is refused.
+    let payload = Array.init (1000 * 1328) byte
+    let mutable app = Span<byte>.Empty
+    let mutable at = 0
+    while at < payload.Length && c.TryBeginSourceFor(bulk, &app) do
+        let n = min app.Length (payload.Length - at)
+        payload.AsSpan(at, n).CopyTo app
+        at <- at + n
+        c.CommitSource(bulk, n, false)
+    c.Flush()
+    Assert.True(at > 16384)
+    Assert.False(c.CanFill)
+    Assert.False(c.IsInteractive bulk)
+    let uSteps0 = c.Tx.UrgentSteps
+    // 25 service rounds retry the stalled heavy hitter over 250 ms.
+    for _ in 1 .. 25 do
+        pair.Clock.Now <- pair.Clock.Now + 10_000_000L
+        Assert.False(c.TryBeginSourceFor(bulk, &app))
+    Assert.False(c.IsInteractive bulk)
+    Assert.Equal(0L, c.Tx.UrgentFull)
+    Assert.Equal(uSteps0, c.Tx.UrgentSteps)
+    // A genuinely interactive probe must still preempt the bulk backlog.
+    let mutable probe = -1
+    Assert.True(c.TryOpenFlow(&probe))
+    let probeMsg = Array.init 64 (fun i -> byte (0x5A + i))
+    let mutable probeApp = Span<byte>.Empty
+    Assert.True(c.IsInteractive probe)
+    Assert.True(c.TryBeginSourceFor(probe, &probeApp))
+    probeMsg.CopyTo probeApp
+    c.CommitSource(probe, 64, false)
+    c.Flush()
+    // The urgent step holds earlier interactive cells plus this probe (22 cells in the
+    // reproduced case); each Round moves at most 4 cells per path, so delivery needs
+    // several rounds even though the probe is ahead of the 500+ queued bulk cells.
+    let mutable rounds = 0
+    while rounds < 20 && not (pair.ServerPort.Data.ContainsKey probe) do
+        pair.Round() |> ignore
+        rounds <- rounds + 1
+    Assert.True(pair.ServerPort.Data.ContainsKey probe, sprintf "probe did not arrive within %d rounds" rounds)
+    Assert.True(rounds <= 20)
+    Assert.Equal<byte[]>(probeMsg, pair.ServerPort.Data.[probe].ToArray())
+    Assert.Equal(0L, c.Tx.UrgentFull)
+    Assert.True(c.Tx.Queued > 200)
+
+[<Fact>]
+let ``encoder capacity reserve keeps urgent admission when bulk fills the encoder first`` () =
+    // With a small window the encoder capacity, not the candidate queue, is the first
+    // limit bulk hits. The capReserve leaves steps for a real urgent step: an interactive
+    // source must still be admitted and reach the server ahead of the bulk backlog, and
+    // a bounded admitted downgrade must not inflate UrgentFull.
+    let config =
+        { SessionConfig.defaults with
+            WindowSteps = 16
+            Credit = { CreditPolicy.defaults with Enabled = false } }
+    let pair = Pair(config, 1, 0.0, 32)
+    let c = pair.Client
+    let mutable bulk = -1
+    Assert.True(c.TryOpenFlow(&bulk))
+    // Establish bulk as a known heavy hitter, then drain so its bytes age out.
+    let warm = Array.init (20 * 1024) byte
+    let mutable app = Span<byte>.Empty
+    let mutable at = 0
+    while at < warm.Length && c.TryBeginSourceFor(bulk, &app) do
+        let n = min app.Length (warm.Length - at)
+        warm.AsSpan(at, n).CopyTo app
+        at <- at + n
+        c.CommitSource(bulk, n, false)
+    c.Flush()
+    for _ in 1 .. 40 do pair.Round() |> ignore
+    Assert.False(c.IsInteractive bulk)
+    // Rebuild a bulk backlog until the encoder capacity reserve itself blocks bulk.
+    let filler = Array.init (1000 * 1328) byte
+    at <- 0
+    while at < filler.Length && c.TryBeginSourceFor(bulk, &app) do
+        let n = min app.Length (filler.Length - at)
+        filler.AsSpan(at, n).CopyTo app
+        at <- at + n
+        c.CommitSource(bulk, n, false)
+    c.Flush()
+    Assert.False(c.CanFill)
+    Assert.True(c.Tx.CanFillUrgent)
+    Assert.True(c.Tx.Queued > 100)
+    // A genuine interactive source now arrives on the full encoder.
+    let mutable chat = -1
+    Assert.True(c.TryOpenFlow(&chat))
+    let chatMsg = Array.init 32 (fun i -> byte (0x77 + i))
+    let mutable chatApp = Span<byte>.Empty
+    Assert.True(c.IsInteractive chat)
+    Assert.True(c.TryBeginSourceFor(chat, &chatApp))
+    chatMsg.CopyTo chatApp
+    c.CommitSource(chat, 32, false)
+    c.Flush()
+    pair.Round() |> ignore
+    Assert.True(pair.ServerPort.Data.ContainsKey chat)
+    Assert.Equal<byte[]>(chatMsg, pair.ServerPort.Data.[chat].ToArray())
+    Assert.Equal(0L, c.Tx.UrgentFull)
+    Assert.True(c.Tx.Queued > 100)
+
+[<Fact>]
 let ``a first data source decoded before the zero-length OPEN still opens the flow`` () =
     // The client sends OPEN as a zero-length source, then data from offset 0 without the
     // OPEN flag. An interactive step can overtake the OPEN's step.
@@ -350,4 +460,136 @@ let ``a stall of the peer's acknowledgements does not leave the repair round tri
     Assert.True(before > 0L, msg)
     Assert.True(after * 10L >= before * 8L, msg)
     Assert.True(s.Tx.SrttNs < 4.0 * srttBefore + 5e6, msg)
+
+/// The other half of the register: a held encoder reserve must be tellable from a full
+/// ordinary queue. Both close CanFill, but only one of them waits for an ack. Here the
+/// queue is far below its limit and the encoder is holding its reserve, so bit1 must be
+/// set and bit2 clear - the mirror image of the fact below.
+[<Fact>]
+let ``srcgate names a held encoder reserve while the ordinary queue has room`` () =
+    // Window mode: a step holds sixteen slots, so the sixteen sources below make every
+    // sealed step decodable and the peer's ack can then free the encoder reserve.
+    let pair =
+        Pair(
+            { SessionConfig.defaults with
+                WindowSteps = 16 },
+            1,
+            0.0,
+            911,
+            window = true)
+    let c = pair.Client
+    let bridge = Tbt.Carrier.FlowBridge ValueNone
+    bridge.Attach c
+    let carrier = Tbt.Carrier.SessionCarrier(c, bridge)
+    let gate () =
+        let line = carrier.Describe()
+        let marks = line.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        match marks |> Array.tryFind (fun w -> w.StartsWith "srcgate=") with
+        | Some t -> t.Substring 8
+        | None -> failwithf "Describe() prints no srcgate= field: %s" line
+    let mutable slot = -1
+    Assert.True(c.TryOpenFlow(&slot))
+    let addOne () =
+        let mutable app = Span<byte>.Empty
+        Assert.True(c.TryBeginSource(&app))
+        app.[0] <- 9uy
+        c.CommitSource(slot, 1, false)
+    // Sixteen-step window: the encoder reserve is min 16 (16 / 8) = 2, so the reserve shuts
+    // once fourteen steps are held. Fourteen steps of sixteen sources are 224 cells, well
+    // below the default 512-cell queue, so the queue clause stays open throughout.
+    for _ in 1..14 do
+        for _ in 1..16 do addOne ()
+        c.Flush ()
+    Assert.Equal(0UL, c.Tx.PeerAck)
+    let held = gate ()
+    let bits = Int32.Parse held
+    Assert.True(bits &&& 2 <> 0, sprintf "fourteen held steps must close the encoder reserve: srcgate=%s" held)
+    Assert.True(bits &&& 4 = 0, sprintf "224 cells are below the queue limit, so bit2 must stay clear: srcgate=%s" held)
+    Assert.True(c.Tx.Queued >= 224, sprintf "expected at least 224 queued cells, got %d" c.Tx.Queued)
+
+    // Release the held reserve through the real link, not by touching the ack counters. Each
+    // round moves at most four cells per path and one path exists here, so four rounds per
+    // queued cell is an upper bound on the rounds the queue can need; no timing guess enters.
+    let cellsAtStart = c.Tx.Queued
+    let mutable rounds = 0
+    let mutable releasedBits = Int32.Parse(held)
+    while releasedBits &&& 2 <> 0 && rounds < 4 * cellsAtStart do
+        pair.Round () |> ignore
+        rounds <- rounds + 1
+        releasedBits <- Int32.Parse(gate ())
+    Assert.True(rounds < 4 * cellsAtStart,
+                sprintf "the encoder reserve never cleared in %d rounds: srcgate=%d" rounds releasedBits)
+    Assert.True(c.Tx.PeerAck > 0UL, sprintf "no real peer ack in %d rounds" rounds)
+    let released = string releasedBits
+    Assert.True(releasedBits &&& 2 = 0,
+                sprintf "a real peer ack must free the encoder reserve: srcgate=%s after %d rounds" released rounds)
+    Assert.True(c.CanFill,
+                sprintf "the ordinary source gate must reopen once the ack arrives: srcgate=%s" released)
+
+/// Consumer contract for the one-instant ordinary source gate register. It names the
+/// field and the states it must tell apart, and fails saying so if the field is missing.
+///
+/// Why it is worth a separate field: `CanFill = filled > 0 || (grant && encoder reserve
+/// && ordinary queue room)`. A full ordinary queue and a held encoder step both close it,
+/// and the operator action differs (drain the paths vs. wait for an ack). `queued` also
+/// counts urgent cells and `qhigh` is a high-water mark, so the printed stats cannot tell
+/// them apart today.
+///
+/// Bits: bit0 grant, bit1 encoder reserve, bit2 ordinary queue. `-` when a step is
+/// half-filled, because that pass-through admits a source no matter what the three
+/// resources say, so any mask there would claim a refusal that cannot happen.
+[<Fact>]
+let ``srcgate names a full ordinary queue and clears after a send turn`` () =
+    // The queue limit must be reachable inside the encoder: four sealed steps of sixteen
+    // sources is sixty-four cells. The default 512 would need thirty-two steps, which the
+    // sixteen-step window cannot hold.
+    let pair =
+        Pair(
+            { SessionConfig.defaults with
+                WindowSteps = 16
+                TxQueueCells = 64 },
+            1,
+            0.0,
+            707)
+    let c = pair.Client
+    let bridge = Tbt.Carrier.FlowBridge ValueNone
+    bridge.Attach c
+    let carrier = Tbt.Carrier.SessionCarrier(c, bridge)
+    let gate () =
+        let line = carrier.Describe()
+        let marks = line.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        match marks |> Array.tryFind (fun w -> w.StartsWith "srcgate=") with
+        | Some t -> t.Substring 8
+        | None -> failwithf "Describe() prints no srcgate= field: %s" line
+    let mutable slot = -1
+    Assert.True(c.TryOpenFlow(&slot))
+    let addOne () =
+        let mutable app = Span<byte>.Empty
+        Assert.True(c.TryBeginSource(&app))
+        app.[0] <- 7uy
+        c.CommitSource(slot, 1, false)
+    // A half-filled step short-circuits every clause: no mask can be truthful here.
+    addOne ()
+    Assert.Equal("-", gate ())
+    // Sixteen sources per step, sealed, with no path turn between steps: the ordinary
+    // cell queue reaches its limit while no step stays open. Sealing is not acknowledging,
+    // so peer_ack and the held-step count stay where they were.
+    for _ in 1..4 do
+        for _ in 1..15 do addOne ()
+        c.Flush ()
+    Assert.Equal(0UL, c.Tx.PeerAck)
+    let full = gate ()
+    let fullBits = Int32.Parse full
+    Assert.True(fullBits &&& 4 <> 0, sprintf "a full ordinary queue must set bit2: srcgate=%s" full)
+    Assert.True(fullBits &&& 2 = 0, sprintf "the encoder still has reserve at this point: srcgate=%s" full)
+    // Paths drain the queue. A sealed step also queues its parity copies, so the queue is
+    // deeper than sixty-four cells and one round need not clear it; the bit must clear once
+    // the queue is below its limit.
+    let mutable turns = 0
+    while (Int32.Parse(gate ())) &&& 4 <> 0 && turns < 32 do
+        pair.Round () |> ignore
+        turns <- turns + 1
+    let after = gate ()
+    Assert.True(turns < 32, sprintf "the queue bit never cleared in %d send turns: srcgate=%s" turns after)
+    Assert.True((Int32.Parse after) &&& 4 = 0, sprintf "queue bit must clear after sending: srcgate=%s" after)
 
