@@ -45,7 +45,7 @@
 
 ## CommitFrame 唤醒（2026-11-18，异步默认后的第一个回归）
 
-现象：异步设为默认并部署两端后，本地到 HND0 的 244 条 TCP 连接建立，但服务端 `frames_in=0`，代理 `000`、20 秒超时。
+现象：异步设为默认并部署两端后，本地到 <node-hnd> 的 244 条 TCP 连接建立，但服务端 `frames_in=0`，代理 `000`、20 秒超时。
 
 根因：IO 线程从 `poller.Wait 1000` 改成 `poller.Wait -1` 后，只在 socket 可读或 eventfd 被写时醒来。`AsyncPathLink.CommitFrame` 只递增 `txHead`，不写任何 fd；而一个只有待发数据的 TCP socket 不会产生读事件，`PumpTx` 永远不执行，bootstrap 帧发不出去，握手死锁。
 
@@ -73,7 +73,7 @@ if idle then group.WakeThread(group.ThreadFor pathId)
 - `dotnet build Tbt.slnx -c Release -p:PublishAot=false` → 0 warning / 0 error，47 s。
 - `Tbt.Session.Tests` 239/239，8.2 s；`Tbt.Async.Tests` 8/8，218 ms。
 - AOT `eb2b9cc8…` 部署本地后启动日志出现 async 行。
-- 修复版 AOT `feea9b05…`：构建 0 error，本地待验证；HND0 需要重新传输。
+- 修复版 AOT `feea9b05…`：构建 0 error，本地待验证；<node-hnd> 需要重新传输。
 
 ## accept 读门控（第二个回归，已修）
 
@@ -118,13 +118,13 @@ poller.Wait(
 
 ## 异步服务端的待查问题（未闭环）
 
-两端同为 `d1fcac35…` 且都开异步时，HND0 `sessions=0`、`frames_in=0`、代理 `000`；
-而“本地异步客户端 + HND0 同步服务端”曾稳定 `204`。因此问题在**异步服务端路径**，
+两端同为 `d1fcac35…` 且都开异步时，<node-hnd> `sessions=0`、`frames_in=0`、代理 `000`；
+而“本地异步客户端 + <node-hnd> 同步服务端”曾稳定 `204`。因此问题在**异步服务端路径**，
 不在客户端。目前尚未定位到具体行。
 
 隔离方法（每次只改一个变量）：
 
-| 本地客户端 | HND0 服务端 | 预期 |
+| 本地客户端 | <node-hnd> 服务端 | 预期 |
 |---|---|---|
 | 同步（drop-in） | 同步（drop-in） | 已确认 204，生产回退组合 |
 | 异步 | 同步 | 曾确认 204（`d1fcac35` + 同步 drop-in） |
@@ -136,7 +136,7 @@ poller.Wait(
 
 ## 部署与回退
 
-- HND0 的 SSH 上行只有 5–9 KB/s。传 1.58 MB 的 xz 必须走隧道（`/tmp/connect.py` 作为
+- <node-hnd> 的 SSH 上行只有 5–9 KB/s。传 1.58 MB 的 xz 必须走隧道（`/tmp/connect.py` 作为
   `scp -o ProxyCommand=...`），或先删远端旧文件再分块 `cat >>`；**不要**在截断的压缩流上用
   `rsync --inplace`，块结构混合会拼出长度正确但内容损坏的文件。
 - `install` 前必须 `xz -dc | sha256sum` 与本地 AOT 一致；空文件事故的 sha 是 `e3b0c442…`。
@@ -148,7 +148,7 @@ poller.Wait(
 现象：`curl -x http://127.0.0.1:17893 http://www.gstatic.com/generate_204` 返回 204，
 但 30 秒下载只有 0–3 Mbit/s，`flowread` 的 `calls` 猛涨而 `bytes` 几乎不动。
 
-诊断（在 HND0 上）：
+诊断（在 <node-hnd> 上）：
 
 ```sh
 ss -tn | grep 18443
@@ -156,7 +156,7 @@ ss -tn | grep 18443
 # FIN-WAIT-1 0 14280658 127.0.0.1:55638 127.0.0.1:18443 ← tbtun Send-Q 发不出
 ```
 
-两侧积压说明本地代理的 vless 入站已经不读 tbtun 送来的数据。tbtun 自身
+两侧积压说明本地代理的 外部代理后端协议 入站已经不读 tbtun 送来的数据。tbtun 自身
 `tx_head = peer_ack`、`csvc_us` 极低，不是瓶颈。
 
 确认 18443 的主人：
@@ -166,23 +166,23 @@ ss -lntp | grep 18443     # 必须是本地代理-tbt4 的 pid，不是本地代
 systemctl is-active 本地代理-tbt4
 ```
 
-恢复（两端各一次，按“先 HND0、等 3 秒、再本地”的顺序，避免旧半开连接抢在新建之前）：
+恢复（两端各一次，按“先 <node-hnd>、等 3 秒、再本地”的顺序，避免旧半开连接抢在新建之前）：
 
 ```sh
-# HND0
+# <node-hnd>
 kill -TERM <本地代理-tbt4 pid>
 systemd-run --unit=本地代理-tbt4 --property=Restart=on-failure \
   /usr/local/bin/本地代理 -d /etc/本地代理-tbt4
 
 # 本地
-kill -TERM <hnd0tbt4 pid>
-systemd-run --unit=proxy-hnd0tbt4 --property=Restart=on-failure \
-  /opt/proxy/本地代理 -f /run/hnd0tbt4.yaml -d /run
+kill -TERM <<proxy-unit> pid>
+systemd-run --unit=proxy-<proxy-unit> --property=Restart=on-failure \
+  /opt/proxy/本地代理 -f /run/<proxy-unit>.yaml -d /run
 
 # 然后依次重启两端 tbtun
-systemctl restart tbtun-hnd0   # 先 HND0
+systemctl restart tbtun-node   # 先 <node-hnd>
 sleep 3
-systemctl restart tbtun-hnd0   # 再本地
+systemctl restart tbtun-node   # 再本地
 ```
 
 恢复判据：`ss -tn | grep 18443` 的 Recv-Q/Send-Q 接近 0；`sessions=1`、`paths=256`；
@@ -195,16 +195,16 @@ systemctl restart tbtun-hnd0   # 再本地
 
 ## 已知外部风险：本地代理会在约 30 分钟量级卡死
 
-2026-11-18 的两次实测都出现同一模式：本地代理连续运行约 33 分钟后，vless 入站不再读取
+2026-11-18 的两次实测都出现同一模式：本地代理连续运行约 33 分钟后，外部代理后端协议 入站不再读取
 tbtun 送来的数据，`ss -tn` 里 18443 一侧的 `Recv-Q` 涨到 MB 级、tbtun 侧 `Send-Q` 同步积压，
 此时控制面仍可能返回 204，但大流量为 0。两端 tbtun 自身 `tx_head = peer_ack`、
 `csvc_us` 极低，不是产品侧瓶颈。
 
 缓解：
 
-- 已给 hnd0tbt4 与 HND0 的 tbt4 都配了持久 systemd 单元（`Restart=always`、`RestartSec=3`），
+- 已给 <proxy-unit> 与 <node-hnd> 的 tbt4 都配了持久 systemd 单元（`Restart=always`、`RestartSec=3`），
   崩溃会自动拉起；但“进程活着却不读”不属于崩溃，`Restart=always` 不会触发。
 - 需要一个外部看门狗：每 1–2 分钟采样 `ss -tn | grep 18443` 的 `Recv-Q`，超过阈值（如 256 KiB）
-  就 `systemctl restart proxy-hnd0tbt4`（本地）或 `本地代理-tbt4`（HND0）。
-- 根本修复在本地代理侧：限制单连接缓冲、升级版本，或给 vless 入站加读超时。
+  就 `systemctl restart proxy-<proxy-unit>`（本地）或 `本地代理-tbt4`（<node-hnd>）。
+- 根本修复在本地代理侧：限制单连接缓冲、升级版本，或给 外部代理后端协议 入站加读超时。
   在这些完成前，**不要把“控制面 204”当成链路可用**。

@@ -68,5 +68,5 @@ for pass in 1 .. 2 do
 
 - P1-5 单流 5×15 s 标准差。
 - P1-6 3 流并发倍率。
-- P2-10 SSE2 A/B（HND0 无 dotnet；AOT 不受 `DOTNET_EnableHWIntrinsic` 影响）。
+- P2-10 SSE2 A/B（<node-hnd> 无 dotnet；AOT 不受 `DOTNET_EnableHWIntrinsic` 影响）。
 - P2-11 `Tbt.Tests` 编译计时。

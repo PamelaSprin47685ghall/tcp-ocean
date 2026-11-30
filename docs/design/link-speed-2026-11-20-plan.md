@@ -1,18 +1,18 @@
 # 链路提速：编排计划（2026-11-20，第三代修订）
 
 > 第二代把关键路径定为“本机客户端单变量 A-B-A”，前提是生产链路可测量。第三代实测推翻了
-> 这个前提：HND0 的 sshd 与 tbtun server 都在 TCP 握手后不读（22 与 39443 均是 0.31 s
+> 这个前提：<node-hnd> 的 sshd 与 tbtun server 都在 TCP 握手后不读（22 与 <port> 均是 0.31 s
 > 握手、3 s 零字节），`ping` 仍 2/3 到达、RTT 329 ms 稳定。生产客户端 `rx_ack=1`、
 > `tx_head = peer_ack`、`flow_credit` 只用 8433 B / 8 MiB，说明接收侧没有数据可解、
 > 发送侧没有数据可发。与此同时，`tbtun --version` 证明生产 `f2b63e00` 不含工作树的
 > `paceOn`/`--pace`、`roundCap 512`、`GatePass2Limit 32 KiB`。
 >
-> 因此第三代的关键路径不再以 HND0 为前提：先用本机回环复现 256 路下行，分离“主机
-> 卡死”与“产品缺陷”，再决定是否值得改代码；HND0 恢复作为可并行的独立分支，它的
+> 因此第三代的关键路径不再以 <node-hnd> 为前提：先用本机回环复现 256 路下行，分离“主机
+> 卡死”与“产品缺陷”，再决定是否值得改代码；<node-hnd> 恢复作为可并行的独立分支，它的
 > 失败不阻塞前一条。
 >
-> **第四代更正（2026-11-20）。** “HND0 卡死”前提已过期：`45.11.1.62:22` 在 2.4 s
-> 内返回 SSH banner，`:39443` 已建 256 路。候选 `661ad970` 已部署 HND0 并测得生产
+> **第四代更正（2026-11-20）。** “<node-hnd> 卡死”前提已过期：`<server>:22` 在 2.4 s
+> 内返回 SSH banner，`:<port>` 已建 256 路。候选 `661ad970` 已部署 <node-hnd> 并测得生产
 > 中位 11.8 Mbit/s（旧版 3.5，3.4×）。下文 P5 与“独立分支”按已恢复读。
 
 ## 0. 切片、输入、输出、停止条件
@@ -25,9 +25,9 @@
 | P3 pace 单变量（已完成，证伪） | 同构建 `--pace 0/1` | 22.3896 s 对 22.3877 s | 无收益 |
 | P4 前沿定量（已完成，证伪） | `stallNs` 20→2 ms、等待 1 ms | 11.305 s 对 11.310 s、11.308 s | 无收益 |
 | P4b 根因修复（已完成） | flow socket `SO_RCVBUF` | 11.31 s→2.573 s；4 路/256 路 4.8× | 无 netem 不退化、单测 387 全过 |
-| P5 HND0 恢复（已完成） | 跳板、备用端口、云 API | 22 端口 2.4 s 返回 banner；直接 scp 实测 11 KB/s | 已转 CASE-0；大文件改 gzip + `ssh cat` + sha 校验 |
+| P5 <node-hnd> 恢复（已完成） | 跳板、备用端口、云 API | 22 端口 2.4 s 返回 banner；直接 scp 实测 11 KB/s | 已转 CASE-0；大文件改 gzip + `ssh cat` + sha 校验 |
 | P6 工作树收口（已完成） | 21 项 diff | 补丁存 `/tmp/tbt-narrow-1795161697`；工作树退回 HEAD 后只留 rcvbuf 修复、启动日志、三个单测 | 候选单变量；敏感默认与 pace 不进入候选 |
-| P7 生产切换（已完成） | 候选 `661ad970` + HND0 `rmem_max=16777216` | 换二进制、5 轮测量、重传与前沿指标 | 3.4× 且无 0 轮；CASE-2 18.4% 未达 5%，保留并标条件性上线 |
+| P7 生产切换（已完成） | 候选 `661ad970` + <node-hnd> `rmem_max=16777216` | 换二进制、5 轮测量、重传与前沿指标 | 3.4× 且无 0 轮；CASE-2 18.4% 未达 5%，保留并标条件性上线 |
 | P8 文档与证据 | P1–P7 原始输出 | cases 的 H4/主机健康/本地度量 CASE、result、本文件 | 证据表逐行有原始目录 |
 
 关键路径：P0 → P1 → {P2, P3, P4}（同一测试床互斥，串行）→ P6 → P7 → P8。
@@ -60,8 +60,8 @@ verdict   ∈ {undecided, h1, h2, h3, h4}
 - **S-2** 一次只改一个变量：`roundCap`/`GatePass2Limit` 不与 `paceOn` 同批；两者都不与协议面改动同批。
 - **S-3** 测试床由 `run.sh` 自己 `flock /tmp/tbtun-netns.lock`；不套外层锁，不删他人 netns，不杀非本会话进程。
 - **S-4** 单次测量 ≤60 s，`curl --max-time` ≤15；不把多段长步骤拼进一条命令。
-- **S-5** 协议面不动：256 路、`:39443`、TCP-only、8 MiB 单流信用、`rho=0.25`、GF(16)。
-- **S-6** HND0 传二进制用 `gzip -9` + `ssh cat`（实测 11 KB/s，1.96 MB 约 7 分钟）；传后必须核 sha256 与解压后字节数，不等即拒绝 `install`。直接 scp 3.9 MB 在 5 分钟内只到 261 KB，不得再作为通道；不再使用远端 publish（远端源码树基线不一致）。
+- **S-5** 协议面不动：256 路、`:<port>`、TCP-only、8 MiB 单流信用、`rho=0.25`、GF(16)。
+- **S-6** <node-hnd> 传二进制用 `gzip -9` + `ssh cat`（实测 11 KB/s，1.96 MB 约 7 分钟）；传后必须核 sha256 与解压后字节数，不等即拒绝 `install`。直接 scp 3.9 MB 在 5 分钟内只到 261 KB，不得再作为通道；不再使用远端 publish（远端源码树基线不一致）。
 
 ## 3. 活性不变式
 
@@ -90,17 +90,17 @@ verdict   ∈ {undecided, h1, h2, h3, h4}
 # 附录：第二代计划（已被上文取代，仅作历史）
 
 > 第一代计划的关键路径是“服务端换二进制 + `--pace 1`”。本代已证伪该前提的可用性：
-> 3.9 MB 二进制三次传不到 HND0（scp 两次截断、256 KB 分块 180 s 只成功 2/15、
+> 3.9 MB 二进制三次传不到 <node-hnd>（scp 两次截断、256 KB 分块 180 s 只成功 2/15、
 > 远端 publish 300 s 未完成），远端源码树与本地不同 commit。因此本代把关键路径改为
 > **本机客户端单变量 A-B-A**：下行接收重组走 `RxHalf`，换本机二进制即可验证接收侧，
-> 部署与回滚各 <60 s，不需要向 HND0 传任何文件。服务端 `--pace` 只在 CASE-0 的
+> 部署与回滚各 <60 s，不需要向 <node-hnd> 传任何文件。服务端 `--pace` 只在 CASE-0 的
 > 小文件或同基线通道成立后才进入计划。
 
 ## 1. 切片与责任
 
 | 切片 | 输入 | 输出 | 停止条件 |
 |---|---|---|---|
-| T0 通道核验 | 两端 hash、单元状态、`ss` 连接数 | CASE-0 评分与可用通道结论 | 本机通道可用即通过；HND0 通道不可用则明确排除服务端变量 |
+| T0 通道核验 | 两端 hash、单元状态、`ss` 连接数 | CASE-0 评分与可用通道结论 | 本机通道可用即通过；<node-hnd> 通道不可用则明确排除服务端变量 |
 | T1 基线采样 | 同一 URL、现有 `f2b63e00` 二进制 | 5 轮 ≤15 s 的 curl + 每秒客户端 stats + 首尾服务端 stats | 原始目录写入 `/tmp/tbt-diag-*` |
 | T2 判定 | T1 数据 | H1/H2/H3 的证据与置信度 | 至少一条命题被判真，或全部证伪 |
 | T3 修复 | 判定结果 | 最小代码改动，或“不改”的结论 | 构建 0 错、单测全绿、回环四批 256 路 |
@@ -136,9 +136,9 @@ verdict  ∈ {undecided, h1, h2, h3, none}
 - **S-1 回滚先于部署**：每次 `install` 前必须存在同名 `.bak`，且其 sha256 已记录。
 - **S-2 单变量**：一次只换一端二进制；服务端 `--pace` 不与客户端改动同轮。
 - **S-3 测量隔离**：同一 URL、同一时段、交错 A-B；宿主暂停或日志缺口段作废。
-- **S-4 通道纪律**：HND0 只接受 ≤64 KiB 小文件（传后核 sha256）或同基线远端 publish；
+- **S-4 通道纪律**：<node-hnd> 只接受 ≤64 KiB 小文件（传后核 sha256）或同基线远端 publish；
   大文件 scp 与 256 KB 分块不再重试。
-- **S-5 协议面不动**：256 路、`:39443`、TCP-only、8 MiB 单流信用、`rho=0.25`、
+- **S-5 协议面不动**：256 路、`:<port>`、TCP-only、8 MiB 单流信用、`rho=0.25`、
   GF(16) 上行保持。
 - **S-6 随时可停**：任一守卫失败停在该阶段，保留原始输出，不推进。
 
@@ -205,7 +205,7 @@ judged → c3         ：send-q ≈ 0、tbtun Write 不阻塞，而本地代理�
 - **S-7.2** 判定为 C1 时，先只改本地代理参数并做同 URL 交错对照；tbtun 二进制不动。
 - **S-7.3** 判定为 C2 时，先在回环床复现；复现不了则不改生产代码，只记录未复现。
 - **S-7.4** 任何部署前已有 `.bak` 且 sha256 已记录；回滚 <60 s。
-- **S-7.5** 协议面不动：256 路、`:39443`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)。
+- **S-7.5** 协议面不动：256 路、`:<port>`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)。
 
 ## 活性不变式
 
@@ -216,14 +216,14 @@ judged → c3         ：send-q ≈ 0、tbtun Write 不阻塞，而本地代理�
 ## 关键路径与串行段
 
 S-7 是唯一的串行前置，其余全部依赖它：C1 分支改本地代理参数、C2 分支回环复现、
-C3 分支查 smux。串行根因是「判定必须先于修复」这一逻辑依赖，不是测试床；采样
+C3 分支查 外部代理后端复用层。串行根因是「判定必须先于修复」这一逻辑依赖，不是测试床；采样
 本身 15 s，判定读文件即可，不需要第二波。
 
 ---
 
 # 第七代：停摆优先的计划（2026-11-20 17:06）
 
-> 第六代结束时生产是「已回滚、无候选上线」：`/run/hnd0tbt4.yaml` = `fe5dab8b`、
+> 第六代结束时生产是「已回滚、无候选上线」：`/run/<proxy-unit>.yaml` = `fe5dab8b`、
 > 本机 `tbtun` = `f2b63e00`、服务端 `661ad970`、256 路 ESTAB。第七代不继承
 > 「13 Mbit/s 是稳态」的前提：同一服务端二进制在两个独立源上都出现 0 字节轮
 > （design §11.2）。本文件上文各代的关键路径与状态机只保留为历史。
@@ -255,8 +255,8 @@ SSH 不可用时不阻塞 T3，只用客户端侧判据，并在证据里标注�
 ```
 phase         ∈ {fixed, sampled, stalled, attributed, built, shipped, rolled-back}
 binary_local  = sha256(/usr/local/bin/tbtun)
-binary_remote = sha256(HND0 /usr/local/bin/tbtun)
-本地代理_cfg    = sha256(/run/hnd0tbt4.yaml)
+binary_remote = sha256(<node-hnd> /usr/local/bin/tbtun)
+本地代理_cfg    = sha256(/run/<proxy-unit>.yaml)
 stall         = (t_start, t_end, src, size, code,
                  rx_ack_before, rx_ack_after,
                  flowread_before, flowread_after,
@@ -282,9 +282,9 @@ verdict       ∈ {undecided, s1, s2, s3, inconclusive}
 - **S-12 单变量**：`GatePass2Limit`、`max-stream-receive-window`、`FlowBridge` 读预算、
   客户端 rcvbuf 不得同批上线。
 - **S-13 回滚先于部署**：`install` 前同名 `.bak` 与 sha256；
-  HND0 侧 `tbtun.bak-g4` 与 `/run/hnd0tbt4.yaml.bak-g6` 保留。
+  <node-hnd> 侧 `tbtun.bak-g4` 与 `/run/<proxy-unit>.yaml.bak-g6` 保留。
 - **S-14 测量隔离**：同一源同一时段交错；不并发下载；宿主暂停或日志缺口段作废。
-- **S-15 协议面不动**：256 路、`:39443`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)。
+- **S-15 协议面不动**：256 路、`:<port>`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)。
 
 ## 4. 活性不变式
 
@@ -318,10 +318,10 @@ T1（10 × 12 s ≈ 120 s）与 T4（回环 3+3 轮）是仅有的两段长时�
 
 ---
 
-# 第八代：smux stream 投递停摆的单变量对照（2026-11-20 17:25）
+# 第八代：外部代理后端复用层 stream 投递停摆的单变量对照（2026-11-20 17:25）
 
 第七代把停摆定位到本地代理内部；第八代用 goroutine dump 钉到
-`smux.(*stream).waitRead`，并给出唯一未试过的配置候选 `min-streams: 0`（design §12）。
+`<proxy>.(*stream).waitRead`，并给出唯一未试过的配置候选 `min-streams: 0`（design §12）。
 
 ## 0. 判据顺序
 
@@ -355,9 +355,9 @@ verdict    ∈ {undecided, h7, not-h7}
 
 - **S-20** 隔离实例用独立 `-d` 目录与端口，不碰 17893/18443；`本地代理 -t` 失败不启动。
 - **S-21** 生产改动前 `.bak-g8` + sha256；回滚 <60 s。
-- **S-22** 单变量：一次只改 `min-streams`；不与 tbtun 二进制、其他 smux 字段同批。
+- **S-22** 单变量：一次只改 `min-streams`；不与 tbtun 二进制、其他 外部代理后端复用层 字段同批。
 - **S-23** 不并发下载；同一 URL 同一时段交错；每轮 ≤10 s、单命令 ≤60 s。
-- **S-24** 协议面不动：256 路、`:39443`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)。
+- **S-24** 协议面不动：256 路、`:<port>`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)。
 
 ## 4. 活性不变式
 
@@ -383,7 +383,7 @@ P2 的 10 轮 × 10 s 是唯一长串行段，串行根因是单隧道不能并�
 
 ## 7. 第九代开工建议（第八代结束时，2026-11-20 17:35）
 
-第八代已证伪 `min-streams=0` 与 `initial`+`max` 窗口 4 MiB，并拿到 HND0
+第八代已证伪 `min-streams=0` 与 `initial`+`max` 窗口 4 MiB，并拿到 <node-hnd>
 `cell_loss 16.3%`、`srtt 1412/minrtt 726`、`tx_head=peer_ack`、`send_control=tun`。
 修复面回到 tbtun 承载。按序：
 
@@ -395,9 +395,9 @@ P2 的 10 轮 × 10 s 是唯一长串行段，串行根因是单隧道不能并�
    `send_control=tun` 对 `group`，判据 `cell_loss` 与 `boosters/sealed` 下降且 bulk 不降。
 3. **若 pace 无效，查 FEC 自适应**：`rho=0.495` 与 `cell_loss 16.3%` 的循环；rho
    上限、修复包与数据包的调度优先级。属敏感默认，需机制说明 + 单测 + 矩阵。
-4. **生产 A/B 只在好时段做**：先跑 3 轮 HND0 直连，中位 <50 Mbit/s 或隧道 3 轮全
+4. **生产 A/B 只在好时段做**：先跑 3 轮 <node-hnd> 直连，中位 <50 Mbit/s 或隧道 3 轮全
    0 字节则不做 A/B，只记录。
-5. **生产切换**：备份 `tbtun.bak-g4` 与 `/run/hnd0tbt4.yaml.bak-g6`；换 HND0 二进制
+5. **生产切换**：备份 `tbtun.bak-g4` 与 `/run/<proxy-unit>.yaml.bak-g6`；换 <node-hnd> 二进制
    后加 `--pace 1`；复测 CASE-12 10 轮 + CASE-1 + CASE-3；无效则 `install` 备份并
    `systemctl restart`，<60 s。
 
@@ -442,7 +442,7 @@ verdict      ∈ {undecided, pass, fail}
 | T4 Client 装配 | T3 + `Client.fs` | housekeeping 四步、事件队列、wake、关闭 drain | 同步与 async 两条路径都编译 |
 | T5 回环 restart | T4 + netem 床 | 3 次服务端 restart 的 `paths_t` | 3/3 在 30 s 内 ≥250、60 s 内 256 |
 | T6 候选二进制 | T4 | AOT 客户端，sha256、大小 | hash 记录 |
-| T7 部署 | T6 + 备份 | `/usr/local/bin/tbtun` 新 hash，`tbtun-hnd0` active | 30 s 内 256 路 |
+| T7 部署 | T6 + 备份 | `/usr/local/bin/tbtun` 新 hash，`tbtun-node` active | 30 s 内 256 路 |
 | T8 CASE-13 生产 | T7 | 3 次 restart + 1 次 `ss -K` + 旧版对照 | 新客户端 3/3；旧版至少 1 次冻结 |
 | T9 CASE-12/1 | T8 | 10 轮停摆率、5 轮中位 | 每轮 ≤15 s |
 | T10 回滚 | T9 fail | `install` 备份 + restart | <60 s，256 路 |
@@ -459,7 +459,7 @@ T0（保持员，只读）与 T1–T5 并行：记录两端 hash、连接数、�
 - **S-32** 同一 id 的 incarnation 严格单调，失败也递增，不复用、不回退。
 - **S-33** 每轮启动 ≤ `concurrency`（默认 32，上限 64）；退避 base 100 ms、cap 2 s、
   attempt ≤ 8，防止 restart 风暴。
-- **S-34** 协议面不动：256 路、`:39443`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)；
+- **S-34** 协议面不动：256 路、`:<port>`、TCP-only、8 MiB 信用、`rho=0.25`、GF(16)；
   不改本地代理；`--pace` 在 CASE-13 通过前不部署。
 - **S-35** 不与敏感默认同批：`roundCap`、`GatePass2Limit`、FEC 默认在本代全部不动。
 - **S-36** 单次测量进程 ≤15 s、单条命令 ≤60 s；原始输出独立目录，失败样本保留。
@@ -614,7 +614,7 @@ T1–T9 全部执行。T4 全量单测 401 全过、构建 0 warning / 0 error�
 - 故障：客户端对残留会话忙循环，`beginfail` 1.22 亿、RSS 22 GB、不可中断；
   `ss -K` 清承载后退出。该缺陷被列为下一代第一优先级，先于任何需要重启
   服务端的 A/B。
-- 生产最终：HND0 `3f05c4a0` + 本机 `1547a466`，256 路、active、
+- 生产最终：<node-hnd> `3f05c4a0` + 本机 `1547a466`，256 路、active、
   `generate_204` 204/0.69 s。
 
 ## 第十六代：半开路径判据的修复与生产验证（2026-11-20 14:30）
@@ -657,7 +657,7 @@ verdict ∈ { undecided, timeout_fixed, timeout_ineffective, blocked }
 - **测量员**（我，串行切换）：只在代码冻结后启动；输入是已落盘的二进制哈希与
   原始目录；输出是每轮 `{size,speed,code,time}` 与两端 stats 快照。不改代码。
 
-没有并行写者。回环床与生产测量不并发（两者都碰 39443 与 17893）。
+没有并行写者。回环床与生产测量不并发（两者都碰 <port> 与 17893）。
 
 ### 4. 安全不变式
 
@@ -686,7 +686,7 @@ verdict ∈ { undecided, timeout_fixed, timeout_ineffective, blocked }
 →T8（AOT 约 90 s + 部署 40 s）→T9（3 × restart，每次 ≈60 s）→T10（可选，10 ×12 s
 ×2 组 ≈ 5 min）→T12。
 
-可并行的窗口只有一个：T8 的 AOT 发布与本机备份可以同时准备；HND0 侧本轮不改，
+可并行的窗口只有一个：T8 的 AOT 发布与本机备份可以同时准备；<node-hnd> 侧本轮不改，
 因此没有远端传输依赖（与第十五代的 V1 不同）。
 
 关键路径上唯一的“可能推翻设计”的节点是 T4。若 T4 显示 `ETIMEDOUT` 不来，立刻
@@ -696,9 +696,9 @@ verdict ∈ { undecided, timeout_fixed, timeout_ineffective, blocked }
 
 | 切片 | 状态 | 结果 |
 |---|---|---|
-| T1 只读快照 | 完成 | 本机 `734318db`、HND0 `3f05c4a0`、256 路；SSH 5.7 s 可用 |
+| T1 只读快照 | 完成 | 本机 `734318db`、<node-hnd> `3f05c4a0`、256 路；SSH 5.7 s 可用 |
 | T2 tbtun-only 对照 | 完成 | 32 路中位 1.13 MB/s、256 路 0.91 MB/s；57.4 步/s × 17.6 KB |
-| T3 判定 | 完成 | `<2 MB/s`，tbtun 单流下行缺陷成立；mihomo 不是唯一墙 |
+| T3 判定 | 完成 | `<2 MB/s`，tbtun 单流下行缺陷成立；外部代理后端 不是唯一墙 |
 | T4 回环复现 | 完成（床无效） | 同床 target 直连 4.559 s = 3.68 MB/s，床不能判 tbtun |
 | T5-R1 前沿放行 | 未做 | 本代未触及 `RxHalf` |
 | T5-R2 有进展即唤醒 | 未做 | 本代未触及 `WaitUs` |

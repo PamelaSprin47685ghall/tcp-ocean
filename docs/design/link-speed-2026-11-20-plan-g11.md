@@ -8,8 +8,8 @@
 | 项 | 值 | 来源 |
 |---|---|---|
 | 生产客户端 | `/usr/local/bin/tbtun` 第十代候选（3,992,920 B） | 交接报告 |
-| 生产服务端 | HND0 `/usr/local/bin/tbtun`（`3f05c4a0`，pace off） | 交接报告 |
-| 回滚备份 | 本机 `tbtun.bak-g10`、HND0 `tbtun.bak-g9` | 交接报告 |
+| 生产服务端 | <node-hnd> `/usr/local/bin/tbtun`（`3f05c4a0`，pace off） | 交接报告 |
+| 回滚备份 | 本机 `tbtun.bak-g10`、<node-hnd> `tbtun.bak-g9` | 交接报告 |
 | FEC 默认 | `FecAdaptive=false`、`RhoGain=3.0`、`RhoMax=0.50`、`RhoFloor=0.02` | `Session.fs:68` |
 | rho 步长 | 升 0.02/次、降 0.005/次 | `TxHalf.fs:91-92` |
 | 实测病征 | `rho` 0.03→0.494、`cell_loss` 0.0002→0.1704、`beginfail` 0→43722，随会话年龄 | 第九代 stats |
@@ -33,14 +33,14 @@ verdict ∈ {undecided, rho-ratchet, path-health, write-side, external}
 | T6 | 按 `verdict` 改一处：rho 控制器（对称步长 + 滞回）或路径发送权重账本 | T4/T5 | 源码 diff、单行回滚点 | 构建 0 warning |
 | T7 | 确定性单测：控制器步长/滞回、权重账本；全量 396+ 单测 | T6 | 测试通过 | 全绿 |
 | T8 | 回环矩阵：4 路、16 路 × 0% / 5% 丢包，改进前后同 commit 构建对照 | T6 | 两侧吞吐与交互 | 中位不降 |
-| T9 | AOT 发布并记 sha256；经 17893 隧道上传 HND0（`python3` 接收器，POST，sha256 校验） | T8 | 两端候选 | hash 相符 |
-| T10 | 生产 CASE-13：HND0 连续 3 次 restart，2 s 粒度记录首次 ≥250 / =256；单路 `ss -K` 后 60 s | T9 | 时间序列 | 3/3 达 250 或失败即回滚 |
+| T9 | AOT 发布并记 sha256；经 17893 隧道上传 <node-hnd>（`python3` 接收器，POST，sha256 校验） | T8 | 两端候选 | hash 相符 |
+| T10 | 生产 CASE-13：<node-hnd> 连续 3 次 restart，2 s 粒度记录首次 ≥250 / =256；单路 `ss -K` 后 60 s | T9 | 时间序列 | 3/3 达 250 或失败即回滚 |
 | T11 | 生产 CASE-12 + CASE-1：新构建与备份各 10 轮 × ≤12 s；停摆率与中位分列 | T10 | 原始目录 | 判定落盘 |
 | T12 | 文档：修 CASE-13 证据行、新增会话衰减 CASE、result 记机制与残余 | T1–T11 | 三份文档 | 无静默空白 |
 
 ## 3. 安全不变式
 
-- S-40：T2–T8 只在无特权 `unshare -rn` 床内；不启停生产单元，不改 `/run/hnd0tbt4.yaml`。
+- S-40：T2–T8 只在无特权 `unshare -rn` 床内；不启停生产单元，不改 `/run/<proxy-unit>.yaml`。
 - S-41：单次下载 ≤60 s；单条命令 ≤60 s；长跑由独立轮次串成，不拼接。
 - S-42：任何源码改动前先记 `git diff` 快照到 `/tmp`；回滚为 `git checkout -- <file>` 或单行反向补丁。
 - S-43：协议面不动——GF(16)、信用窗口、路径数、`rho` 语义（自适应关闭时 0.25）、`RhoMax 0.50` 保持。

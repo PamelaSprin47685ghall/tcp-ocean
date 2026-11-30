@@ -20,7 +20,7 @@
 | `proxy-watchdog@.service` | 模板 oneshot，`%i` 是本地代理单元名 |
 | `proxy-watchdog@.timer` | 模板 timer，开机 90 秒后首次，此后每 60 秒 |
 
-## 本地（client 侧的 proxy-hnd0tbt4）
+## 本地（client 侧）
 
 ```sh
 sudo install -d /usr/local/libexec
@@ -28,35 +28,37 @@ sudo install -m755 deploy/proxy-watchdog.sh /usr/local/libexec/proxy-watchdog.sh
 sudo install -m644 deploy/proxy-watchdog@.service /etc/systemd/system/
 sudo install -m644 deploy/proxy-watchdog@.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now proxy-watchdog@proxy-hnd0tbt4.timer
+sudo systemctl enable --now proxy-watchdog@<proxy-unit>.timer
 systemctl list-timers 'proxy-watchdog*' --no-pager
 ```
 
-## HND0（server 侧的本地代理-tbt4）
+## 服务端（server 侧）
+
+先设好目标主机，例如 `SERVER=root@<host>`，再执行：
 
 ```sh
-ssh root@45.11.1.62 'install -d /usr/local/libexec'
-ssh root@45.11.1.62 'cat > /usr/local/libexec/proxy-watchdog.sh && chmod 755 /usr/local/libexec/proxy-watchdog.sh' < deploy/proxy-watchdog.sh
-ssh root@45.11.1.62 'cat > /etc/systemd/system/proxy-watchdog@.service' < deploy/proxy-watchdog@.service
-ssh root@45.11.1.62 'cat > /etc/systemd/system/proxy-watchdog@.timer' < deploy/proxy-watchdog@.timer
-ssh root@45.11.1.62 'systemctl daemon-reload && systemctl enable --now proxy-watchdog@本地代理-tbt4.timer'
-ssh root@45.11.1.62 "systemctl list-timers 'proxy-watchdog*' --no-pager"
+ssh $SERVER 'install -d /usr/local/libexec'
+ssh $SERVER 'cat > /usr/local/libexec/proxy-watchdog.sh && chmod 755 /usr/local/libexec/proxy-watchdog.sh' < deploy/proxy-watchdog.sh
+ssh $SERVER 'cat > /etc/systemd/system/proxy-watchdog@.service' < deploy/proxy-watchdog@.service
+ssh $SERVER 'cat > /etc/systemd/system/proxy-watchdog@.timer' < deploy/proxy-watchdog@.timer
+ssh $SERVER 'systemctl daemon-reload && systemctl enable --now proxy-watchdog@<proxy-unit>.timer'
+ssh $SERVER "systemctl list-timers 'proxy-watchdog*' --no-pager"
 ```
 
 ## 手动验证
 
 ```sh
 # 立即跑一次检查（有积压时会重启本地代理）
-sudo systemctl start proxy-watchdog@proxy-hnd0tbt4.service
-ssh root@45.11.1.62 'systemctl start proxy-watchdog@本地代理-tbt4.service'
+sudo systemctl start proxy-watchdog@<proxy-unit>.service
+ssh $SERVER 'systemctl start proxy-watchdog@<proxy-unit>.service'
 
 # 重启后积压应清空
 ss -tn | grep 18443
-ssh root@45.11.1.62 'ss -tn | grep 18443'
+ssh $SERVER 'ss -tn | grep 18443'
 
 # 看门狗日志
 journalctl -t proxy-watchdog --no-pager | tail
-ssh root@45.11.1.62 'journalctl -t proxy-watchdog --no-pager | tail'
+ssh $SERVER 'journalctl -t proxy-watchdog --no-pager | tail'
 ```
 
 ## 阈值调整

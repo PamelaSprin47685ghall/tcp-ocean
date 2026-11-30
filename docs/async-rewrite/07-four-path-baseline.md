@@ -67,5 +67,5 @@ flows=0 opened=85 closed=85 local_fail=1 stale=897
 
 - 256 路握手（bg_28 在跑）。
 - P1-5 / P1-6 矩阵。
-- P2-10 SSE2 A/B：HND0 无 dotnet，且 AOT 二进制不受 `DOTNET_EnableHWIntrinsic` 影响。
+- P2-10 SSE2 A/B：<node-hnd> 无 dotnet，且 AOT 二进制不受 `DOTNET_EnableHWIntrinsic` 影响。
 - P2-11 `Tbt.Tests` 编译计时。

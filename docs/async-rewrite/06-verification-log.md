@@ -75,7 +75,7 @@ if observed <> Int64.MaxValue && srttNs < float observed then srttNs <- float ob
 
 - 256 路握手。
 - 单流连续 5 次 15 秒吞吐稳定性、3 流并行总吞吐、30 分钟长跑的 `csvc_us` 尾部。
-- HND0 的 SSE2 开关 A/B（`DOTNET_EnableHWIntrinsic=0`）。
+- <node-hnd> 的 SSE2 开关 A/B（`DOTNET_EnableHWIntrinsic=0`）。
 - `Tbt.Tests` 在无并发构建下的单独编译耗时；已知 900s 超时一次、816s 与 496s 各完成一次。
 
 ## 接收环 accept 缺陷（2026-11-18，已修）

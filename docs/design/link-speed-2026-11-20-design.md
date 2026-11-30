@@ -26,16 +26,16 @@
 
 **一个独立信号：`srtt_ms=1322`、`minrtt_ms=1207`，而物理 RTT 329 ms。**
 `minrtt` 是会话内历史最小值，不会因后续卡死而回涨；会话建立 10 分钟后它仍是 1207 ms，
-说明协议层 RTT 采样从第一秒起就被排队或重传污染。这与 HND0 是否卡死无关，
+说明协议层 RTT 采样从第一秒起就被排队或重传污染。这与 <node-hnd> 是否卡死无关，
 应在恢复后用 CASE-3 单独验证，不能当作故障窗口的产物忽略。
 
 ## 1. 症状与根因
 
 生产下行在旧版回滚后实测中位 8–10 Mbit/s（同一 fast.com OCA，经隧道 15 s 轮），
-早期记录的“约 2 Mbit/s”是重启前的低谷，不应作为基线；HND0 直连同一 OCA 实测
+早期记录的“约 2 Mbit/s”是重启前的低谷，不应作为基线；<node-hnd> 直连同一 OCA 实测
 26,214,400 B / 0.955 s ≈ 27.4 MB/s ≈ 219 Mbit/s。前代记的 45–126 若取自 curl
 `speed_download`，单位是 B/s 而不是 Mbit/s。同一窗口里，
-HND0 侧 256 条承载 TCP 的重传率 19–23%，协议 SRTT 从空闲的约 320 ms 涨到约 950 ms，
+<node-hnd> 侧 256 条承载 TCP 的重传率 19–23%，协议 SRTT 从空闲的约 320 ms 涨到约 950 ms，
 解码前沿每秒只推进数步，流内已解出的数据被缺口拦住数秒；181 次缺口填补中 161 次靠
 方程（FEC）恢复，说明丢包本身在制造缺口，而不是修复机制缺席。
 
@@ -97,7 +97,7 @@ H2 的修复因此只能是“在该 parity 确实补 rank 时提前”，候选
 |---|---|---|
 | P1 前沿受限 | `rx_ack` 步/s 接近 50，且 `步/s × 每步字节 < 交付字节率`；`held > 0` | H2 成立，优先修接收 |
 | P2 发送受限 | `tx_head - peer_ack` 接近窗口上限、`queued = 0`、步/s 与字节率一致 | H1/H3 至少其一 |
-| P3 外层受限 | 直连/隧道同 URL 比值 > 5×、两端 `queued = 0`、`flow_credit` 充足 | H3 成立，先查 smux 与供数 |
+| P3 外层受限 | 直连/隧道同 URL 比值 > 5×、两端 `queued = 0`、`flow_credit` 充足 | H3 成立，先查 外部代理后端复用层 与供数 |
 
 观测字段：客户端 `rx_ack`、`rx_base`、`recovered`、`held`、`flow_credit`；服务端
 `tx_head`、`peer_ack`、`queued`、`srtt_ms`、`cell_loss`。CASE-9 直接消费这张表。
@@ -186,7 +186,7 @@ let local (socket: Socket) =
 **有效值与部署前提（第四代更正）。** Linux 的 `SO_RCVBUF` 先把设定值 clamp 到
 `net.core.rmem_max`，再**乘 2** 赋给 `sk_rcvbuf`；`getsockopt` 返回的是设定值。
 因此设定 4,000,000 B 时内核实际缓冲是 8,000,000 B——本机“被截断在 4 MB”是错误表述。
-生产 HND0 实测 `rmem_max = 16777216`、`tcp_rmem = 4096 131072 16777216`，4 MB 请求
+生产 <node-hnd> 实测 `rmem_max = 16777216`、`tcp_rmem = 4096 131072 16777216`，4 MB 请求
 不会被截断，8 MB 有效缓冲覆盖 329 ms × 200 Mbit/s 的 BDP（8.2 MB）。代码已改为
 `min(FlowRecvBuf, rmem_max())`（`SocketTuning.flowRecvBufFor`），服务端 session up
 日志打印 `flow_rcvbuf_req=<请求> flow_rcvbuf_eff=<2×请求> rmem_max=<上限>`；任一主机
@@ -202,13 +202,13 @@ CASE-9 口径的实测证伪（`stallNs` 20→2 ms 无变化）；§1.2、§1.3 
 缓冲 = `2 × min(FlowRecvBuf, rmem_max)` = 8 MB；8 MiB 单流信用仍由 `FlowRoom` 把关，
 读循环在信用耗尽时停止读，所以 rcvbuf 不会放大应用侧在途。并发上界因此是
 `8 MB × 活跃流数`。实测生产 server RSS 70 MB，因为本地代理 `max-connections: 1` 把
-多条 curl 复用成一条 VLESS/smux 长连接，tbtun 只看到 1 条 flow。若并发流数上升，
+多条 curl 复用成一条 外部代理后端协议/外部代理后端复用层 长连接，tbtun 只看到 1 条 flow。若并发流数上升，
 按此顺序收边界：把 `FlowRecvBuf` 收到 1.25 BDP、按流数缩容、或只在接收侧设 rcvbuf
 （`local` 只用于 flow socket，不用于 256 条承载路径）。这条上界由 CASE-11 验证。
 
 ## 2. 目标与非目标
 
-> **第十代主线（2026-11-20 12:23）**：§2–§8 的 `pace` 主线与 §10 的 smux 窗口
+> **第十代主线（2026-11-20 12:23）**：§2–§8 的 `pace` 主线与 §10 的 外部代理后端复用层 窗口
 > 都已被实测证伪；§1.4 的 flow socket 接收缓冲修复已在 HEAD（53dc67e）。当前唯一
 > 同时解释「生产 0 字节轮、restart 后 `paths=1` 冻结、同一二进制 pace 0 能恢复」的
 > 缺陷是**客户端路径池不补建**。本代设计与可编码契约见 §14；修复面只有客户端，
@@ -228,7 +228,7 @@ RTT 下达到基线 2 倍以上（实测 3.4×），同时不让 SRTT 自致倍�
 > §2–§4 中以 `pace` 为主线的表述已作废，只保留为历史。
 
 非目标：
-- 不改 256 路、`:39443`、TCP-only、TFO/BBR、本地代理 `max-connections/min-streams`。
+- 不改 256 路、`:<port>`、TCP-only、TFO/BBR、本地代理 `max-connections/min-streams`。
 - 不改 `rho=0.25`、GF(16)、8 MiB 单流信用、32 MiB 池、32 槽/路。
 - 不改上行 `RateGroup` 的增益、采样与修复储备规则。`SessionCarrier.fs:64-67` 在
   `pace` 开启时设 `group.ProtectRecovery <- true`，这与既有上行 pace 是同一行为，
@@ -403,7 +403,7 @@ socket」这一段。这是可证伪的：若这 5 s 真在 Reserve，`Reserve.C
 |---|---|---|
 | C1 本地代理消费慢 | tbtun 把数据写 18443 的 socket，本地代理不读或读得慢，`Send` 短写、`RxDelivered` 停 | 18443 的 `send-q` 长期 > 256 KB；`bytes_acked` 增量 < 隧道 egress 需求；客户端 `flow_credit` 低位与 `Reserve.Count` 高位同时出现 |
 | C2 RxHalf 交付排队 | 解码前沿推进慢，数据到不了 Reserve，信用也不回收 | `rx_ack` 步/s × 每步字节 > 实际交付字节率；`Reserve.Count` 低位而 `rx_base` 落后 `rx_ack` |
-| C3 smux 单连接限速 | 本地代理的 VLESS/smux 单连接自身封顶，18443 读写都很快 | 18443 `send-q` ≈ 0、tbtun 的 Write 不阻塞，但本地代理出站吞吐低于目标；需本地代理侧指标或换 `max-connections` 对照 |
+| C3 外部代理后端复用层 单连接限速 | 本地代理的 外部代理后端协议/外部代理后端复用层 单连接自身封顶，18443 读写都很快 | 18443 `send-q` ≈ 0、tbtun 的 Write 不阻塞，但本地代理出站吞吐低于目标；需本地代理侧指标或换 `max-connections` 对照 |
 
 判定顺序：先取 C1 所需的 `send-q` 与 `bytes_acked`。若 C1 不成立，再看 C2 的
 `Reserve.Count` 与 `rx_ack` 步/s。只有前两者都被排除才需要 C3 的本地代理侧证据。
@@ -418,13 +418,13 @@ socket」这一段。这是可证伪的：若这 5 s 真在 Reserve，`Reserve.C
 
 本测量不改任何生产状态，也不部署二进制；它是全部后续修复的前置。
 
-## 10. 第六代：限制在 smux 流接收窗口，修复是配置级（2026-11-20 16:48）
+## 10. 第六代：限制在 外部代理后端复用层 流接收窗口，修复是配置级（2026-11-20 16:48）
 
 ### 10.1 作用点
 
-下行数据的 smux stream 接收方是**本机本地代理的出站会话**。smux 的流控由接收方
-通告窗口，发送方（HND0 本地代理）按通告值发送；本机配置的 `max-stream-receive-window`
-就是本机通告的单流窗口。它不是 HND0 侧参数，也不受 `max-connections` 影响。
+下行数据的 外部代理后端复用层 stream 接收方是**本机本地代理的出站会话**。外部代理后端复用层 的流控由接收方
+通告窗口，发送方（<node-hnd> 本地代理）按通告值发送；本机配置的 `max-stream-receive-window`
+就是本机通告的单流窗口。它不是 <node-hnd> 侧参数，也不受 `max-connections` 影响。
 
 ### 10.2 证据与量纲
 
@@ -432,32 +432,32 @@ socket」这一段。这是可证伪的：若这 5 s 真在 Reserve，`Reserve.C
 |---|---|---|
 | 隧道吞吐 | 13.05 Mbit/s | 1.63 MB/s |
 | 生产 RTT | 314 ms | |
-| 在途量 | 1.63 MB/s × 0.314 s ≈ **512 KB** | 与 smux 单流窗口同量级 |
+| 在途量 | 1.63 MB/s × 0.314 s ≈ **512 KB** | 与 外部代理后端复用层 单流窗口同量级 |
 | 服务端 `flowread` | 5019 次 Read / 52.56 MB / 4869 次 WouldBlock（**97%**） | target socket 被读空，缺数据 |
 | 服务端 `queued` / `flow_credit` 余 | 0 / 8.39 MB | 发送端不缺窗口，缺上游供数 |
 | 18443 `send-q` | 18 次快照全 0 | 排除“本地代理消费慢” |
 
 ### 10.3 变更与契约
 
-- `proxies[].smux.max-stream-receive-window: 4194304`（4 MiB）。
+- `proxies[].<proxy>.max-stream-receive-window: 4194304`（4 MiB）。
 - 本地代理 v1.19.33 接受该字段：把配置写到 `/tmp/tbt-本地代理-test.yaml` 后
   `/opt/proxy/本地代理 -t -f` 输出 `test is successful`。
-- 不关 smux、不改 `max-connections: 1` / `min-streams: 1`，不违反 CASE 集的
+- 不关 外部代理后端复用层、不改 `max-connections: 1` / `min-streams: 1`，不违反 CASE 集的
   “不可改约束”。
 - tbtun 二进制、协议、信用、编码、路径数全部不动；tbtun 对本地代理只是透明 TCP 承载。
 
 ### 10.4 失败隔离与回滚
 
 1. 写回前 `本地代理 -t` 预检；任一字段错误即停止，不重启。
-2. 备份 `/run/hnd0tbt4.yaml` 到 `/run/hnd0tbt4.yaml.bak-g6`，记录 sha256。
-3. `systemctl restart proxy-hnd0tbt4`（Restart=always，中断 < 2 s）。
-4. 30 s 内必须满足：服务 `active`、`ss -tan '( dport = :39443 )'` ≥ 250 路、
+2. 备份 `/run/<proxy-unit>.yaml` 到 `/run/<proxy-unit>.yaml.bak-g6`，记录 sha256。
+3. `systemctl restart proxy-<proxy-unit>`（Restart=always，中断 < 2 s）。
+4. 30 s 内必须满足：服务 `active`、`ss -tan '( dport = :<port> )'` ≥ 250 路、
    经 17893 一次 HTTPS 请求成功；任一不满足即 `install` 备份 + restart，60 s 内回到旧值。
 5. 配置是唯一变更，回滚不需要重新部署任何二进制。
 
 ### 10.5 内存上界
 
-每流窗口 4 MiB 是**通告值**，实际驻留受本地代理的 smux 总接收缓冲（默认值）钳制。
+每流窗口 4 MiB 是**通告值**，实际驻留受本地代理的 外部代理后端复用层 总接收缓冲（默认值）钳制。
 并发 N 条 stream 的最坏驻留 ≤ `N × 4 MiB`，但总缓冲先到上限；因此并发场景必须看
 `RSS` 而不只看单流。CASE-11 的单流增量 ≤16 MB 仍是上界判据。
 
@@ -480,7 +480,7 @@ socket」这一段。这是可证伪的：若这 5 s 真在 Reserve，`Reserve.C
 
 | 位置 | 原写法 | 事实 |
 |---|---|---|
-| `s7.md` 第七节第 1 条 | 「本地代理不暴露 smux 流缓冲、窗口不可调」 | 与文末第六代更正矛盾：v1.19.33 接受 `max-stream-receive-window`，`本地代理 -t` 通过。以更正为准 |
+| `s7.md` 第七节第 1 条 | 「本地代理不暴露 外部代理后端复用层 流缓冲、窗口不可调」 | 与文末第六代更正矛盾：v1.19.33 接受 `max-stream-receive-window`，`本地代理 -t` 通过。以更正为准 |
 | `s7.md` §5、`§10.2` | 用 `flowread=2958/52561777/2808` 推出「每次 Read 17.8 KiB、95% WouldBlock、读到空」 | 这是**会话累计**，不是该轮瞬时。可用于跨轮对比，不能用来描述单轮行为；瞬时必须取轮前后增量 |
 | `result.md` 第六代 | 「4 MiB 窗口无收益」 | 该 A/B 的基准本身在崩塌（新配置 2/5 轮 0 字节、旧配置 2/3 轮 0 字节）。只能记「未观察到收益」，不能记「证明无效」 |
 
@@ -503,19 +503,19 @@ socket」这一段。这是可证伪的：若这 5 s 真在 Reserve，`Reserve.C
 
 1. **CASE-12 停摆率**（新增）：10 轮中 0 字节轮 ≤1；停摆后下一次请求 ttfb ≤3 s。
    0 字节轮即使 `code=200` 也计入。停摆轮必须单列，不能从 CASE-1 的中位数里静默剔除。
-2. **CASE-1 中位**：只在停摆率达标后才有意义；门槛按当轮 HND0 直连的 1/5 取相对值。
+2. **CASE-1 中位**：只在停摆率达标后才有意义；门槛按当轮 <node-hnd> 直连的 1/5 取相对值。
 3. **CASE-2/3 承载健康**：与停摆机制无关时不作为阻断项。
 
 ### 11.4 三条候选与唯一判据
 
 三条都必须在**同一个停摆窗口**内取增量，不得跨轮拼接。字段来源：
-客户端 `journalctl -u tbtun-hnd0` 的 stats 行；服务端同式（SSH 可用时）；
-`ss -tinm` 的 18443 与 39443 连接。
+客户端 `journalctl -u tbtun-node` 的 stats 行；服务端同式（SSH 可用时）；
+`ss -tinm` 的 18443 与 <port> 连接。
 
 | 候选 | 机制 | 成立判据 | 反证判据 |
 |---|---|---|---|
 | S1 接收前沿停 | 解码前沿不推进，数据到不了 Reserve，信用也不回收 | 停摆窗口内 `rx_ack` 增量 = 0，`rx_base − rx_ack` 不变，而服务端 `tx_head − peer_ack > 0` 或 `queued > 0` | 服务端 `tx_head = peer_ack` 且 `flowread` 增量 = 0 ⇒ 不是 S1，转 S2/S3 |
-| S2 单流窗口 | 本地代理的 VLESS/smux 单流接收窗口把在途钉在 `窗口 / RTT` | 停摆窗口内服务端 `flowread` 增量 ≈ 0（target 无数据可读），同时 HND0 裸连同 URL 正常；客户端 18443 `send-q ≈ 0` | `flowread` 增量正常而客户端 `rx_ack` 不动 ⇒ 回到 S1 |
+| S2 单流窗口 | 本地代理的 外部代理后端协议/外部代理后端复用层 单流接收窗口把在途钉在 `窗口 / RTT` | 停摆窗口内服务端 `flowread` 增量 ≈ 0（target 无数据可读），同时 <node-hnd> 裸连同 URL 正常；客户端 18443 `send-q ≈ 0` | `flowread` 增量正常而客户端 `rx_ack` 不动 ⇒ 回到 S1 |
 | S3 读节奏 | 服务端每轮只读一次，`WouldBlock` 后等定时器，成功读的字节数远小于一轮预算 | 成功 Read 的字节数 < 256 帧的一半，且轮次频率 ≈ `1 / NextTimerUs` | 成功 Read 接近整轮供给 ⇒ 不是 S3 |
 
 设计上**不预设** S1/S2/S3 哪条成立。S2 的配置级修复（4 MiB 窗口）已在基准崩塌期
@@ -554,12 +554,12 @@ socket」这一段。这是可证伪的：若这 5 s 真在 Reserve，`Reserve.C
 
 1. 停摆窗口极短（秒级），stats 采样 1 s 可能只抓到边界。必须在停摆轮内至少取到
    一次停摆前与停摆后的完整一行，并记录墙钟时间戳。
-2. HND0 SSH 间歇不可用（本轮与第六代各有超时），服务端增量可能抓不到；抓不到时
+2. <node-hnd> SSH 间歇不可用（本轮与第六代各有超时），服务端增量可能抓不到；抓不到时
    只做客户端侧判定，并在证据表标注「服务端窗口缺失」，不得用累计值补。
 3. 本机客户端 `f2b63e00` 与服务端 `661ad970` 不同代；任何客户端侧修复都要先解决
    部署通道（CASE-0），不得把二进制差异混进停摆归因。
 
-## 12. 第八代：停摆定位于 smux stream 投递（2026-11-20 17:20–17:25）
+## 12. 第八代：停摆定位于 外部代理后端复用层 stream 投递（2026-11-20 17:20–17:25）
 
 本节是当前唯一主线，接续 §11。它把 S4 从「候选」变成有栈证据的定位，并给出
 第七代未试的配置候选。
@@ -568,25 +568,25 @@ socket」这一段。这是可证伪的：若这 5 s 真在 Reserve，`Reserve.C
 
 | 测量 | 结果 |
 |---|---|
-| HND0 直连 proof.ovh 100 MB | 200，104,857,600 B / 6.589 s ≈ 127 Mbit/s |
+| <node-hnd> 直连 proof.ovh 100 MB | 200，104,857,600 B / 6.589 s ≈ 127 Mbit/s |
 | 经 17893 三轮（每轮 ≤20 s） | 0 B（code=000）/ 2,047,910 B / 10,829,806 B |
 | 0 字节轮 | 18443 `bytes_sent` 208,841,171→215,340,063（+6.5 MB/15 s）；17893 的 `bytes_sent` 恒 39 B（仅 CONNECT 响应） |
 | 停摆轮前后 | `opened=22 closed=21 local_fail=12 stale=27356` 完全不变 |
 | tbtun 侧 | `RxDelivered` +10 MB/21 s、`rx_ack` +664 步/21 s、18443 `skmem r0`、`bytes_sent=bytes_acked`、`app_limited`、`rcv_wnd` 470 KB |
 
-### 12.2 goroutine 现场（`/run/hnd0tbt4.log:515-780`）
+### 12.2 goroutine 现场（`/run/<proxy-unit>.log:515-780`）
 
 停摆窗口内对 pid 2235045 发 SIGQUIT（systemd `Restart=always` 3 s 自愈）。栈：
 
 - goroutine 73：`本地代理/common/net.Relay.func2 → sing/common/bufio.Copy →
-  sing-mux.clientConn.Read → wrapStream.Read → smux.(*stream).Read →
-  smux.(*stream).waitRead`（select，等数据）。
-- goroutine 39：`smux.(*Session).recvLoop → io.ReadFull`（读底层 frame）。
-- goroutine 40：`smux.(*Session).sendLoop`（select）。
+  sing-mux.clientConn.Read → wrapStream.Read → <proxy>.(*stream).Read →
+  <proxy>.(*stream).waitRead`（select，等数据）。
+- goroutine 39：`<proxy>.(*Session).recvLoop → io.ReadFull`（读底层 frame）。
+- goroutine 40：`<proxy>.(*Session).sendLoop`（select）。
 - goroutine 184：Relay 另一方向阻塞在 curl accept 连接的 `RawRead`（IO wait）。
 
-实现是 `github.com/metacubex/smux@v0.0.0-20260105030934-d0c8756d3141` 与
-`sing-mux@v0.3.12`，**不是 xtaci/smux**。SIGQUIT 时 curl 以
+实现是 `github.com/metacubex/外部代理后端复用层@v0.0.0-20260105030934-d0c8756d3141` 与
+`sing-mux@v0.3.12`，**不是 xtaci/外部代理后端复用层**。SIGQUIT 时 curl 以
 `SSL_read: unexpected eof` 结束，证明断的是这条卡住的 stream。
 
 ### 12.3 机制
@@ -600,19 +600,19 @@ stream 而池 stream 没有下游读者。这解释了「tbtun 交付健康、�
 
 | 序 | 候选 | 判据 | 回滚 |
 |---|---|---|---|
-| R1 | `smux.min-streams: 1 → 0` | 隔离实例停摆率显著低于同构 `min-streams=1` 对照 | 改回 1，restart |
-| R2 | `smux.enabled: false` + 短请求建立优化 | 第六代大文件提升、短请求 3/3 超时，原因未查 | 改回 true |
+| R1 | `<proxy>.min-streams: 1 → 0` | 隔离实例停摆率显著低于同构 `min-streams=1` 对照 | 改回 1，restart |
+| R2 | `<proxy>.enabled: false` + 短请求建立优化 | 第六代大文件提升、短请求 3/3 超时，原因未查 | 改回 true |
 | R3 | R1/R2 均无效：记录并保持生产 | 不部署 | — |
 
-契约：只改本地代理配置 `/run/hnd0tbt4.yaml`；tbtun 二进制、256 路、TCP-only、
+契约：只改本地代理配置 `/run/<proxy-unit>.yaml`；tbtun 二进制、256 路、TCP-only、
 8 MiB 信用、`rho=0.25`、GF(16) 全部不动。生产改动前备份
-`/run/hnd0tbt4.yaml.bak-g8` 并记 sha256；回滚
-`cp .bak-g8 /run/hnd0tbt4.yaml && systemctl restart proxy-hnd0tbt4`，<60 s。
+`/run/<proxy-unit>.yaml.bak-g8` 并记 sha256；回滚
+`cp .bak-g8 /run/<proxy-unit>.yaml && systemctl restart proxy-<proxy-unit>`，<60 s。
 
 ### 12.5 CASE 映射
 
 - CASE-12 停摆率 ≤1/10：主判据。
-- CASE-1 中位 ≥ 当轮 HND0 直连 1/5：停摆达标后才有意义。
+- CASE-1 中位 ≥ 当轮 <node-hnd> 直连 1/5：停摆达标后才有意义。
 - CASE-3 `srtt ≤1.6×minrtt`、CASE-4 256 路：不退化。
 - 短请求 `generate_204` ttfb ≤3 s：R2 的硬门槛。
 
@@ -623,10 +623,10 @@ stream 而池 stream 没有下游读者。这解释了「tbtun 交付健康、�
 - `initial-stream-receive-window` + `max-stream-receive-window` 各 4 MiB：17911 对 17912，
   3 轮 0/131K/459K 对 0/377K/0，坏时段不可判定，未观察到收益
   （`/tmp/tbt-g8-winr-1795166926`）。
-- HND0 服务端 09:27:25：`tx_head=peer_ack=51504`、`queued=0`、`grant_limit=52208`、
+- <node-hnd> 服务端 09:27:25：`tx_head=peer_ack=51504`、`queued=0`、`grant_limit=52208`、
   `srtt 1412/minrtt 726`、`cell_loss 0.1632`、`send_control=tun`。
 - 结论修正：12.3 的「frame 未唤醒该 stream」应读作「frame 被 16.3% cell loss 与
-  726 ms RTT 延迟」，不是 smux 的投递 bug；修复面回到 tbtun 承载（组级 pace / FEC
+  726 ms RTT 延迟」，不是 外部代理后端复用层 的投递 bug；修复面回到 tbtun 承载（组级 pace / FEC
   自适应），两者都属需重新实现或敏感默认，本代未部署。
 
 ### 12.7 服务端组级 pace 的实现与床判定（本代）
@@ -682,7 +682,7 @@ parity；吞吐差在噪声内。床无法复现生产 16.3%，因此不能据�
 当前路径数」的比较，也不重新 `joinOne`。`SessionCarrier` 的存活条件是
 `paths.Count > 0 || pathOps 非空`，因此只要有一条半开的 `Alive` path，会话就继续。
 
-生产复现（12:14–12:20）：服务端 restart 后 HND0 `estab=0`、未建立会话；本机
+生产复现（12:14–12:20）：服务端 restart 后 <node-hnd> `estab=0`、未建立会话；本机
 `paths=1`、`rx_ack` 与 `frames_in` 冻结、大量 CLOSE-WAIT，`systemctl restart/kill`
 超时，只有 `SIGKILL` 后自动重启才恢复 256 路。同一二进制在 pace 0 的 restart 中
 恢复成功，说明这是概率性缺陷而非 pace 的服务端行为。
@@ -707,7 +707,7 @@ pending.Count` 与目标路径数；不足时后台补建缺失 id。三条必�
 ### 14.1 主线与修复面
 
 已证伪的三条不再投入：下行组级 pace（§12.7，开/关差 0.01%；生产 `--pace 1` 反而触发
-本缺陷）、smux 单流窗口（§10，4 MiB 无收益）、本地代理转发层（用户明确禁止作为实验对象）。
+本缺陷）、外部代理后端复用层 单流窗口（§10，4 MiB 无收益）、本地代理转发层（用户明确禁止作为实验对象）。
 `SocketTuning.local` 的 `SO_RCVBUF` 已在 HEAD。剩下的缺陷是可用性而非算法：路径池从
 256 掉到 1，会话仍 `Alive`（`paths.Count > 0`），聚合承载能力按路径数比例消失，
 而 `rx_ack`/`frames_in` 因为剩余那条路径不承载任何内容而冻结。
@@ -891,7 +891,7 @@ path0Held = carrier.PathOpsPending > 0 || carrier.Paths 中存在 PathId = 0
   客户端保持在 255 路并只记录日志；此时 `Exit 75` 仍是最终兜底：把 `paths=0`
   的全灭判据扩展为「0 缺失且连续 3 次补建失败」时退出重启，由 systemd 重建会话。
   本代先实现补建，兜底留作 15.5 的观测项，不与补建同批。
-- 回滚是 `install` 上一版客户端二进制 + `systemctl restart tbtun-hnd0`，
+- 回滚是 `install` 上一版客户端二进制 + `systemctl restart tbtun-node`，
   `<60 s`；协议、编码、信用、路径数、`rho`、GF(16) 全部不动。
 
 ### 15.5 CASE 映射与门禁
@@ -903,13 +903,13 @@ path0Held = carrier.PathOpsPending > 0 || carrier.Paths 中存在 PathId = 0
 | CASE-13 restart 3 次 | 会话重建仍走 `Exit 75` | 30 s 内 ≥250、60 s 内 256 |
 | CASE-4 256 路 | 补建面扩大但目标数不变 | 回环四批仍 256、字节一致 |
 
-门禁：CASE-13(b) 未通过不得宣称「路径池自愈」；生产只换本机客户端，HND0 不动。
+门禁：CASE-13(b) 未通过不得宣称「路径池自愈」；生产只换本机客户端，<node-hnd> 不动。
 
 ### 15.6 吞吐面的诚实结论（不在本代修复面）
 
 第十二代的三分账（`RxDelivered` 121.4 MB 对 curl 47.7 MB）与第七代 SIGQUIT
-（`smux.(*stream).Read → waitRead`、18443 `Send-Q=0`、`bytes_acked` 增长）指向
-本地代理的 smux 投递层。用户已限定本地代理只作上传通道、禁止作为实验对象，
+（`<proxy>.(*stream).Read → waitRead`、18443 `Send-Q=0`、`bytes_acked` 增长）指向
+本地代理的 外部代理后端复用层 投递层。用户已限定本地代理只作上传通道、禁止作为实验对象，
 因此本代不新增该层用例、不改其配置；tbtun 侧不再为吞吐做无证据的改动。
 本代对下行的唯一承诺是路径数不退化，停摆与中位按 CASE-12/1 如实记录。
 
@@ -941,7 +941,7 @@ deny 数一起读，否则 `queued=0` 会掩盖内核与用户态的排队。
 
 ### 16.2 发送侧供给机制
 
-下行数据的发送方是 HND0 服务端：`FlowBridge.Read` 从 target 读到源，编码后
+下行数据的发送方是 <node-hnd> 服务端：`FlowBridge.Read` 从 target 读到源，编码后
 交给 256 条承载 TCP。每条承载 socket 由 `SocketTuning.path` 配置，其中
 `TCP_NOTSENT_LOWAT = 16384` 让应用最多领先内核 16 KiB；`AsyncPathLink` 的
 16 个槽再给出一层 32 KiB 的应用内上限。
@@ -1100,9 +1100,9 @@ app-limited 区间，`bw` 估计停在 16–138 kbps，`pacing_rate` 随之下�
 
 ### 18.1 结论
 
-生产下行慢不是 mihomo 独有。用 HND0 备用端口起第二 `tbtun` 实例（39444 → 本机
+生产下行慢不是 外部代理后端 独有。用 <node-hnd> 备用端口起第二 `tbtun` 实例（39444 → 本机
 18082 的固定 100 MB 文件），本机起第二客户端（18444/18445），完全不经过本机
-mihomo：32 路中位 1.13 MB/s、256 路中位 0.91 MB/s。同一时刻生产经 mihomo 是
+外部代理后端：32 路中位 1.13 MB/s、256 路中位 0.91 MB/s。同一时刻生产经 外部代理后端 是
 6–13 Mbit/s，与该数同量级。**tbtun 自身的单流下行在 314 ms RTT 上约 1 MB/s，
 这是用户可见上限的第一层。**
 
@@ -1116,7 +1116,7 @@ mihomo：32 路中位 1.13 MB/s、256 路中位 0.91 MB/s。同一时刻生产�
 |---|---|---|
 | `unshare -rn` + `netem delay 160ms rate 250mbit` + `python3 -m http.server` | 16 MiB 直连 4.559 s = **3.68 MB/s** | **不能**：tbtun 的 2.8–3.0 MB/s 只比供数低 25% |
 
-要判定 tbtun，源必须比隧道快一个数量级：HND0 本机 100 MB 直连 <1 s，可用于
+要判定 tbtun，源必须比隧道快一个数量级：<node-hnd> 本机 100 MB 直连 <1 s，可用于
 tbtun-only 对照；回环床需换 nginx/零拷贝源或去掉 netem 对 target 的影响。
 
 ### 18.3 被证伪/未证的假设
@@ -1133,7 +1133,7 @@ tbtun-only 对照；回环床需换 nginx/零拷贝源或去掉 netem 对 target
 
 1. 修 async 小池启动：用 `--paths 2` 的确定性回环复现，加单测；这是取得任何
    生产 A/B 对照的前置。
-2. 用 HND0 第二实例 + 干净客户端做 `window/8` vs `window/2` 的 A/B；判据仍是
+2. 用 <node-hnd> 第二实例 + 干净客户端做 `window/8` vs `window/2` 的 A/B；判据仍是
    好轮中位 ≥1.5×、停摆不增、`srtt ≤1.6×minrtt`。
 3. 若信用窗口不成立，下一处查服务端 `readPass` 每轮对 256 个 slot 的调度与
    `AsyncPathLink` 的 16 槽写入节拍；不得再用 3.68 MB/s 的床下结论。

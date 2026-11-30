@@ -11,8 +11,8 @@ echo
 
 # Ensure both services are running
 echo "1. Checking services..."
-systemctl is-active tbtun-hnd0.service || { echo "Client not running"; exit 1; }
-ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -i ~/.ssh/id_rsa root@hnd0.kw92.cyou 'systemctl is-active tbtun-hnd0.service' || { echo "Server not running"; exit 1; }
+systemctl is-active ${TBT_UNIT:-tbtun-proxy.service} || { echo "Client not running"; exit 1; }
+ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 -i ~/.ssh/id_rsa ${TBT_SSH_HOST:?set TBT_SSH_HOST, e.g. root@<host>} 'systemctl is-active ${TBT_UNIT:-tbtun-proxy.service}' || { echo "Server not running"; exit 1; }
 echo "✓ Services active"
 echo
 
@@ -29,7 +29,7 @@ for mode in sync async; do
     fi
     
     # Restart with new mode
-    systemctl restart tbtun-hnd0.service
+    systemctl restart ${TBT_UNIT:-tbtun-proxy.service}
     sleep 45  # Wait for 256 paths
     
     # Run 3 tests
