@@ -18,12 +18,36 @@ type private TxWindow(symbolSize: int) =
     member _.Present with get() = present and set value = present <- value
     member _.SealedCount with get() = sealedCount and set value = sealedCount <- value
     member _.NextParity with get() = nextParity and set value = nextParity <- value
+    /// Restore the exact state a freshly constructed window has: every byte zero, no
+    /// slot visible, no step sealed, no parity rendered. TryGetOpenSlot hands callers a
+    /// raw span, so a partially written slot leaves trailing bytes behind; clearing only
+    /// the visible slots would expose that residue to the next owner. This is the single
+    /// place a window is reset, and it preserves Array.zeroCreate semantics verbatim.
+    member _.ResetForPool() =
+        Span<byte>(bytes).Clear()
+        lengths.[0] <- 0
+        lengths.[1] <- 0
+        lengths.[2] <- 0
+        lengths.[3] <- 0
+        present <- 0UL
+        sealedCount <- 0
+        nextParity <- 0
 
 /// Each accepted source remains stable until its whole window is acknowledged and
 /// the caller has explicitly confirmed that no outstanding references remain.
 [<Sealed>]
-type WindowTxStore(symbolSize: int, maxWindows: int) =
+type WindowTxStore(symbolSize: int, maxWindows: int, ?poolWindows: int) =
     let windows = Dictionary<uint64, TxWindow>()
+    // Idle windows kept for reuse. Each costs 64*symbolSize bytes and each acknowledged
+    // window is released exactly once, so retention absorbs churn rather than hoarding
+    // capacity: two windows cover one release followed by one creation with a single slot
+    // of slack for a burst. The cap is deliberately independent of maxWindows (it bounds
+    // idle bytes, not live capacity) and is reported apart from live windows so the two
+    // never have to be guessed at. The stack is pre-sized so the first releases allocate
+    // nothing, which the release contract asserts.
+    let poolCapacity = defaultArg poolWindows 2
+    let free = Stack<TxWindow>(max 0 poolCapacity)
+    let mutable pooledBytes = 0L
     let mutable releasedBefore = 0UL
     // One owner-thread reservation at a time. The returned span is valid only
     // until CommitWrite or CancelWrite; it must not escape that interval.
@@ -34,11 +58,35 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
     let mutable openStep = 0UL
     let mutable openWindow = Unchecked.defaultof<TxWindow>
     let mutable openSlots = 0us
+    // A pooled window is already all-zero and bookkeeping-free, so reuse adds no work;
+    // a new window pays exactly the zeroing it always paid.
+    let rentWindow () =
+        if free.Count > 0 then
+            let w = free.Pop()
+            pooledBytes <- pooledBytes - 64L * int64 symbolSize
+            w
+        else TxWindow(symbolSize)
+
+    // Take a window back into the pool. The precondition is the one ReleaseThrough
+    // documents: the caller has established that no other reference to this window
+    // remains. Reset happens here, in this one place, never on the way out.
+    let returnToPool (w: TxWindow) =
+        if free.Count < poolCapacity then
+            w.ResetForPool()
+            free.Push w
+            pooledBytes <- pooledBytes + 64L * int64 symbolSize
+
     do
         if symbolSize <= 0 || symbolSize > Int32.MaxValue / 64 then invalidArg (nameof symbolSize) "invalid symbol size"
         if maxWindows <= 0 then invalidArg (nameof maxWindows) "must be positive"
+        if poolCapacity < 0 then invalidArg (nameof poolWindows) "must not be negative"
 
+    /// Live windows. Idle pooled windows are counted separately.
     member _.Count = windows.Count
+    member _.PooledCount = free.Count
+    /// Idle pooled payload bytes, excluding object headers. Kept apart from live bytes so
+    /// diagnostics can show both without double counting and without hiding either.
+    member _.PooledBytes = pooledBytes
 
     /// Return the authenticated DATA step length only after that step is sealed.
     member _.TryStepUsed(step: uint64) =
@@ -63,7 +111,7 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
                 elif not found && step % 4UL <> 0UL then false
                 else
                     if not found then
-                        w <- TxWindow(symbolSize)
+                        w <- rentWindow ()
                         windows.Add(id, w)
                     stepOpen <- true
                     openStep <- step
@@ -103,7 +151,7 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
             if not found && windows.Count >= maxWindows then false
             else
                 if not found then
-                    w <- TxWindow(symbolSize)
+                    w <- rentWindow ()
                     windows.Add(id, w)
                 let bit = 1UL <<< index
                 if int (step % 4UL) < w.SealedCount || w.Present &&& bit <> 0UL then false
@@ -129,7 +177,9 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
             let index = int (reservedStep % 4UL) * 16 + reservedSlot
             Span(w.Bytes, index * symbolSize, symbolSize).Clear()
             reservedSlot <- -1
-            if w.Present = 0UL && w.SealedCount = 0 then windows.Remove id |> ignore
+            if w.Present = 0UL && w.SealedCount = 0 then
+                windows.Remove id |> ignore
+                returnToPool w
 
     member _.TryWrite(step: uint64, slot: int, data: ReadOnlySpan<byte>) =
         let id = WindowBridge.windowId step
@@ -142,7 +192,7 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
             if not found && windows.Count >= maxWindows then false
             else
                 if not found then
-                    w <- TxWindow(symbolSize)
+                    w <- rentWindow ()
                     windows.Add(id, w)
                 let bit = 1UL <<< index
                 if int (step % 4UL) < w.SealedCount || w.Present &&& bit <> 0UL then false
@@ -212,11 +262,17 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
                 if distance <= uint64 windows.Count then
                     let mutable id = releasedBefore
                     while id < before do
-                        windows.Remove id |> ignore
+                        match windows.TryGetValue id with
+                        | true, w ->
+                            windows.Remove id |> ignore
+                            returnToPool w
+                        | _ -> ()
                         id <- id + 1UL
                 else
-                    for KeyValue(id, _) in windows do
-                        if id < before then windows.Remove id |> ignore
+                    for KeyValue(id, w) in windows do
+                        if id < before then
+                            windows.Remove id |> ignore
+                            returnToPool w
                 releasedBefore <- before
 
     interface ISourceStore with

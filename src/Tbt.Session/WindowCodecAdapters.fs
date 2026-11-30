@@ -46,9 +46,11 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
     let mutable opened = false
     let mutable filled = 0us
     member _.SymbolSize = symbolSize
-    /// Payload held by live source windows and parity buffers; excludes object headers.
+    /// Payload held by live source windows, idle pooled windows and parity buffers; excludes
+    /// object headers. Pooled windows stay resident and are therefore counted, never hidden.
     member _.ResidentPayloadBytes =
         int64 store.Count * 64L * int64 symbolSize
+        + store.PooledBytes
         + int64 parityPending.Count * int64 symbolSize
         + int64 spare.Length
     member _.Capacity = capacitySteps

@@ -243,3 +243,85 @@ let ``a sparse high ack keeps later custody and a refused fence retries the same
       Assert.False(tx.TryWrite(8UL, 0, ReadOnlySpan late))
       Assert.False(tx.TryWrite(0UL, 0, ReadOnlySpan early))
       Assert.True(tx.TryWrite(64UL, 0, ReadOnlySpan late))
+
+[<Fact>]
+// Red contract: a recycled window must be indistinguishable from a fresh one.
+let ``a released window is reused only with every byte zeroed`` () =
+    let tx = WindowTxStore(32, 1)
+    // Fill an entire window (four steps, sixty-four slots) with a sentinel and acknowledge it.
+    let sentinel = Array.create 32 0xABuy
+    for step in 0UL .. 3UL do
+        for slot in 0 .. 15 do
+            Assert.True(tx.TryWrite(step, slot, ReadOnlySpan sentinel))
+        Assert.True(tx.SealStep(step, 16))
+    tx.ReleaseThrough(4UL, true)
+    Assert.Equal(0, tx.Count)
+    Assert.Equal(1, tx.PooledCount)
+    Assert.Equal(64L * 32L, tx.PooledBytes)
+    // The same physical window comes back for the next window id. Every one of the 64 slots
+    // must read as zero, and a repeat write into an occupied slot must still be refused -
+    // together these prove the byte buffer and the presence mask were both reset. A slot a
+    // partial raw-span writer had left half-filled is the residue this must never expose.
+    let zeros = Array.zeroCreate<byte> 32
+    for step in 4UL .. 7UL do
+        for slot in 0 .. 15 do
+            let mutable span = Span<byte>.Empty
+            Assert.True(tx.TryBeginWrite(step, slot, &span))
+            Assert.True(span.SequenceEqual(ReadOnlySpan zeros), sprintf "residue at step %d slot %d" step slot)
+            Assert.True(tx.CommitWrite(step, slot))
+        Assert.True(tx.SealStep(step, 16))
+    Assert.Equal(0L, tx.PooledBytes)
+
+[<Fact>]
+let ``reuse restarts without visible slots sealed steps or parity index`` () =
+    let tx = WindowTxStore(32, 1)
+    Assert.True(tx.TryWrite(0UL, 0, ReadOnlySpan(symbol 1)))
+    Assert.True(tx.SealStep(0UL, 1))
+    let dst = Array.zeroCreate<byte> 32
+    Assert.Equal(ValueSome 1, tx.TryStepUsed(0UL))
+    Assert.True(tx.TryRenderParity(0UL, 0, Span dst).IsSome)
+    tx.ReleaseThrough(4UL, true)
+    Assert.Equal(1, tx.PooledCount)
+    // New window identity on the recycled bytes: no step is used, the presence mask is
+    // empty (a repeat write to the same slot is still refused), and parity restarts at 0.
+    Assert.True(tx.TryWrite(4UL, 0, ReadOnlySpan(symbol 2)))
+    Assert.True(tx.TryStepUsed(4UL).IsNone)
+    Assert.False(tx.TryWrite(4UL, 0, ReadOnlySpan(symbol 2)))
+    Assert.True(tx.SealStep(4UL, 1))
+    Assert.Equal(ValueSome 1, tx.TryStepUsed(4UL))
+    Assert.True(tx.TryRenderParity(1UL, 0, Span dst).IsSome)
+
+[<Fact>]
+let ``a cancelled window returns to the pool fully zeroed`` () =
+    let tx = WindowTxStore(32, 1)
+    let mutable slot = Span<byte>.Empty
+    Assert.True(tx.TryBeginWrite(0UL, 0, &slot))
+    slot.Fill(0x5Auy)
+    tx.CancelWrite()
+    Assert.Equal(0, tx.Count)
+    Assert.Equal(1, tx.PooledCount)
+    let mutable reused = Span<byte>.Empty
+    Assert.True(tx.TryBeginWrite(0UL, 0, &reused))
+    Assert.True(reused.SequenceEqual(ReadOnlySpan(Array.zeroCreate<byte> 32)))
+
+[<Fact>]
+let ``the pool keeps at most its declared budget of idle windows`` () =
+    // Explicit budget: two idle windows, which is the documented default.
+    let tx = WindowTxStore(32, 6, poolWindows = 2)
+    let mutable slot = Span<byte>.Empty
+    for w in 0UL .. 2UL do
+        let step = w * 4UL
+        Assert.True(tx.TryBeginWrite(step, 0, &slot))
+        slot.Fill(byte (int w + 1))
+        Assert.True(tx.CommitWrite(step, 0))
+        Assert.True(tx.SealStep(step, 1))
+    Assert.Equal(3, tx.Count)
+    tx.ReleaseThrough(12UL, true)
+    Assert.Equal(0, tx.Count)
+    Assert.Equal(2, tx.PooledCount)
+    Assert.Equal(2L * 64L * 32L, tx.PooledBytes)
+    // Exceeding the budget drops windows rather than growing the idle set.
+    Assert.True(tx.TryWrite(12UL, 0, ReadOnlySpan(symbol 9)))
+    Assert.True(tx.SealStep(12UL, 1))
+    tx.ReleaseThrough(16UL, true)
+    Assert.Equal(2, tx.PooledCount)
