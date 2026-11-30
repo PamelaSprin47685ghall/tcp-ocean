@@ -30,9 +30,11 @@ type RhoControlSnapshot =
       PreciseLanes: int64
       OtherLanes: int64
       UnknownLanes: int64
-      /// Sustained-queueing discriminator: 0.0 = no queueing evidence, 1.0 = full queueing.
-      /// Computed from consecutive rounds of elevated rttRatio; bursty repair-driven
-      /// inflation does not trigger it. Used to dampen the erasure-driven rho floor.
+      /// Window-mode diagnostics. 0.0 in window mode by design (W2): its old
+      /// feed — sustained rttRatio — mixed the worst previous-hole close delay
+      /// into srtt through cumulative acks, so it could not separate queueing
+      /// from the repair tail. The value for diagnostic shape only; it no longer
+      /// drives rho decisions. Non-window mode may still fill it in.
       QueueingIndicator: float }
 
 /// Contract of the sending half; implementations retain ownership of their state.

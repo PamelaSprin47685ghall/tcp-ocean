@@ -82,9 +82,20 @@ module SocketTuning =
     [<Literal>]
     let GatePass2Limit = 262144
 
-    /// Per-path receive window (spec ch. 9: TCP_WINDOW_CLAMP 600 000 B, 3 x BDP of the planning
-    /// path). It also bounds what the peer may have in flight on one path, so a queue at the
-    /// bottleneck cannot grow past it.
+    /// Default per-path receive window for the TUN carrier and every caller that does not
+    /// override it: the spec ch. 9 planning value, 600 000 B = 3 x BDP on a 4 Mbit/400 ms
+    /// reference path, plus one repair round and 20 % headroom (spec 9.2; DECISIONS "窗口").
+    /// TunPath advertises it (window scale 7 gives min 65535 (600000 >>> 7)), and the value
+    /// bounds the peer's in-flight bytes per path so a bottleneck queue cannot grow past it.
+    ///
+    /// This is NOT the only carrier's default. The kernel-TCP carrier in production runs
+    /// `--window-clamp 16777216` (16 MiB, the production-shape value the v1 matrix validated;
+    /// see docs/DECISIONS M1 and /tmp/matrix-results/MATRIX_V1_SUMMARY.txt). That carrier has
+    /// no TUN advertised-window semantics: there the clamp only caps in-flight bytes. Raising
+    /// this literal would move the TUN advertised window off its spec/DECISIONS value, change
+    /// the scale-7 arithmetic above, and break comparability with every 600 000 B baseline in
+    /// docs/cases. A decoupling that needs a different kernel-carrier default must add a
+    /// distinct constant and route Client.fs / Server.fs to it by carrier, not change this one.
     [<Literal>]
     let WindowClamp = 600000
     /// Default txqueuelen on the server TUN (SIOCSIFTXQLEN). Sized so a 64-path

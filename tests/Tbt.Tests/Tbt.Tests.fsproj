@@ -5,10 +5,10 @@
     <Nullable>disable</Nullable>
     <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
     <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
-    <!-- Test code does not need the F# optimiser. Session and handshake
-         tests live in Tbt.Tests.Session; see
-         docs/cases/test-build-latency-2026-11-18.md. -->
-    <Optimize>false</Optimize>
+    <!-- Release inherits <Optimize>true</Optimize> from Directory.Build.props.
+         Do not set Optimize=false to speed the build: the experiment in
+         docs/cases/test-build-latency-2026-11-18.md refuted it (fsc took 377 s
+         either way). The real fix was <Nullable>disable</Nullable> above. -->
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Vectors.fs" />
