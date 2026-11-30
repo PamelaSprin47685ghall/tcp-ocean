@@ -151,10 +151,16 @@ let ``CLI endpoints keep literal families and reject bad ports`` () =
     Assert.Contains("bad endpoint port", usageMessage (fun () -> endpoint "127.0.0.1:70000" |> ignore))
 
 [<Fact>]
-let ``min-active-paths defaults to the bundle cap and rejects zero`` () =
+let ``min-active-paths defaults to the bundle width capped at 16 and rejects zero`` () =
     Assert.Equal(48, defaultMinActivePaths (Some 48) 64)
-    Assert.Equal(64, defaultMinActivePaths None 256)
+    Assert.Equal(64, defaultMinActivePaths (Some 64) 64)
+    // At or below the cap the full bundle stays active: small deployments are unchanged.
+    Assert.Equal(16, defaultMinActivePaths None 16)
     Assert.Equal(8, defaultMinActivePaths None 8)
+    Assert.Equal(1, defaultMinActivePaths None 0)
+    // Above the cap the floor stays 16, leaving spare tuples for widening.
+    Assert.Equal(16, defaultMinActivePaths None 20)
+    Assert.Equal(16, defaultMinActivePaths None 256)
     Assert.Contains("positive integer", usageMessage (fun () -> defaultMinActivePaths (Some 0) 64 |> ignore))
 
 [<Fact>]

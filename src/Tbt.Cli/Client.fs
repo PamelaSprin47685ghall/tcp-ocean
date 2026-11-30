@@ -603,6 +603,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,64)] [--window 1024] [--join-concurrency 32] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0]"
+        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,16)] [--window 1024] [--join-concurrency 32] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0]"
         0
     else runCore o

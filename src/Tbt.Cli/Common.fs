@@ -149,12 +149,23 @@ let fecTuning () : struct (bool * float) =
     struct (fecAdaptive, rho0)
 
 /// The floor that keeps enough independent tuples open: explicit when given,
-/// otherwise the bundle width, capped at 64.
+/// otherwise the bundle width, capped at 16.
+///
+/// The cap is the working-set floor, not the bundle width: a floor equal to the
+/// bundle leaves no spare tuple, so the expansion gate (`scanLimit < n`) can never
+/// hold and widening is dead code. At or below 16 paths the default stays the full
+/// bundle, so small deployments behave exactly as before.
+///
+/// Cost above 16 paths: the first scan limit is 16, so a 64-path bundle reaches its
+/// full width only through the expansion gate. That is the intended elastic working
+/// set, but it must be measured at 64 paths before a >16-path rollout.
+let minActivePathsDefaultCap = 16
+
 let defaultMinActivePaths (explicitValue: int option) (bundleWidth: int) =
     match explicitValue with
     | Some n when n < 1 -> failUsage "--min-active-paths needs a positive integer"
     | Some n -> n
-    | None -> min (max 1 bundleWidth) 64
+    | None -> min (max 1 bundleWidth) minActivePathsDefaultCap
 
 /// CLI offer flags. Default (no --suites / --x25519): suite 0x02 only, no X25519.
 /// --suites is a comma-separated list (aegis, chacha8, chacha20). --x25519 is a
