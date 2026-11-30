@@ -322,3 +322,43 @@ spread 可能包含 drain 和调度延迟，不能视为纯路径传播时延差
 ## K6 `minActivePaths` 默认上限 16 与生产无关
 
 生产 `--paths 4/8`，`min(4|8, 16) = 4|8`，与旧的 `min(bundle, 64)` 逐字节相同；该上限只在 `--paths > 16` 的实验室场景改变扩路门可达性，属护栏而非生产行为变更。
+
+## K7 kernel 载体 NACK 时标匹配擦除记帐时标（reoTol = deadlineNs）
+
+机制：kernel TCP 载体上一个“洞”是延迟事件而非擦除——迟到的 cell 终将由 TCP 重传交付，gap 层从未把迟到 cell 从窗口移除。因此凡未被及时账本（timely ledger）记为擦除的 cell，都不应被 NACK。旧乱序宽限 `clamp(5 ms + 2×spread, 5, 25)` 比任何真实链路的 RTT 低一个数量级，每次重传停顿都被记为洞并驱动 `wndHoles ≥ 4 → holeFloor = min 0.25 (0.03 × wndHoles)`，把 rho 钉死在 0.25–0.28，约 28% 的带宽永久花在覆盖“损失”的 parity 上，而那其实是延迟。
+
+编辑点（控制律内改动，不动线格式）：`WindowRxGapTracker` 的 setter clamp 改为 `[5 ms, 1.2 s]`；`RxHalf` 新增 `reorderTolNs () = deadlineNs ()`（类型内 local，DRY 单点），两处喂入改调它；`deadlineNs` 本身（`clamp(45 ms + 4×spread, 90 ms, 1.2 s)`）不动。因子裁决为 ×1（reoTol 等于擦除记帐时标本身），不是设计初稿的 ×0.5——一致性读法要求未被记擦除者不可被 NACK。
+
+预注册 falsifier：床 A/B 后若 bulk 回归且 tx stall 持续（`tx_head` 冻结且队列非空），说明 slack 吸收失败，升级到 K3 slack-aware rho cap 设计，而不是回退本裁决。低 RTT 床边际性警告：RTT 40 ms 床上 fast retx 约 60–80 ms 对比 reoTol 地板 90 ms，ON/OFF 差异小不证明机制错误；收益主要在高 RTT/大 spread 的生产场景。持久洞（路径死亡、深度停顿）仍会 NACK——修复兜底语义完整保留，这正是 kernel 载体上修复机制唯一真正有价值的场景。
+
+预测（预注册）：5% 丢包下 rho 0.28 → ≤ 0.12，`wndHoles` 与修复帧锐减，`spurious` 不变（约 0）；0% 护栏不变；RTT400 格单独收益预期 < +10%（串行化主导，非本裁决目标）。
+
+## U1 UDP 公网载体架构裁决（设计冻结，实施按阶段门）
+
+定位：kernel TCP 是可靠载体，TBT 的窗口 FEC+擦除修复架构是为不可靠载体设计的——在 kernel TCP 上擦除语义名实不符（K1/K7）。UDP 载体上丢包=真擦除，parity/NACK 第一次名实相符；无传输层重传使跨路到达离散度从 1–2 RTT 收缩到亚毫秒级，reoTol 收窄、修复提前，是 RTT400 串行化崩塌（实测 up 4.6 Mbit）的最大潜在收益点。终局对照是 hysteria2 UDP 节点，故 UDP/TUN 研究不是可选方向。本裁决与 K7 互补不互斥：K7 是 kernel 载体的止血（今天可部署），UDP 是天花板提升。
+
+设计裁决要点：D1 一帧一 datagram（最大帧 1415 B），保界/丢包粒度/擦除粒度三者对齐，永不需 IP 分片；D2 服务端单 wildcard UDP socket + recvmmsg 批量收 + 用户态路由表 `(src ip, src port) → (session, pathId)`，fd 数 O(1)，客户端每路径独立 connected UDP socket；D3 不重造 QUIC——无传输层 ACK/重传/拥塞控制（内层 TCP 已有端到端可靠性，外层可靠性是双重重传反作用），crypto 零改动（AEAD 晚绑定 direction/path/counter、nonce 唯一、重放防护全部保留），未认证首包零会话状态分配（防放大防耗尽）；D4 必须自带 pacing（UDP 无内核背压），速率估据=session 层交付反馈，per-path 健康改由 cell 到达顺序/缺口模式估计（无 TCP_INFO 是唯一倒退观测面，一期接受 session 级粗略）；D5 IPv6 路径 symbol 上限 1152（udpPayload 1232 = 1280−40−8，frame ≤ 1232，symbol = frame−71，合法集 step64 向下取整）；IPv4 1500 无约束（1492 预算，symbol 上限 1344），二期 DPLPMTUD；D6 载体选择=两端显式 flag，不做自动协商，不匹配则 JOIN 超时快速失败，不复用 v2.2 版本号表达新语义，kernel TCP 保持默认直至床证据与生产测量双过门。
+
+分阶段路线图（每阶段独立床验证，go/no-go 预注册）：phase0 前置裁决零代码——matrix-v1 kernel 载体生产形状数据落地后按 G1 门裁决：5% 保持率 ≥ 0.75 则 UDP 降档为架构储备，< 0.5 升档主战线；phase1 最小环路 `UdpPath`/`UdpDemux` 实现 IPath 契约（`Tbt.Session`/`Tbt.Wire`/`Tbt.Contracts` 零改动——载体无感是架构健康的直接证据），netns 0% 正确性 + 吞吐不劣于 kernel 臂 80%；phase2 语义红利验证：5%/burst/乱序注入下对照 kernel 臂，决策门=UDP 臂 5% 保持率超 kernel 臂 20%；phase3 pacing + recvmmsg/UDP_SEGMENT 批量 syscall + 弱端 CPU 核算；phase4 生产灰度单 PoP 可回切。主要风险诚实记录：运营商 UDP QoS/限速未知（go/no-go 级，逐 PoP 测量，禁止先验假定）；UDP 丢包全额打到 FEC，rho 必须真实覆盖丢包率——性能假设从“parity 浪费”反转为“parity 终于干活”，床验证必须重测而非外推。
+
+## M1 matrix-v1 生产形状矩阵终裁（11 格，二进制 sha dbe827fb，SEED=7）
+
+生产形状门：`carrier=kernel ∧ uplink_pace=0 ∧ window_clamp=16 MiB`，逐格 stamp 校验；有效性代理 = 段 rc ∧ host-gate quiet ∧ `host_pause_events=0` ∧ `echo ok==flows`（本 harness 版本无 per-segment validity 字段，validity 自动化假设作废）。
+
+关键锚点（up/down Mbit，30 s 窗）：20 ms 0% p4 169.9/157.7；20 ms 0% p8 144.9/156.1；20 ms 5% p4 109.6/106.7；20 ms 5% p8 121.1/118.6；400 ms 0% p4 154.6/154.1；400 ms 0% p8 148.5/152.9；400 ms 5% p4 15.9/18.2（ping-under-bulk ok=18/200 ontime 0.090 FAILED）；400 ms 5% p8 15.8/25.0；asym20/200 0% p4 12.0(上行整形)/171.3；asym 5% p4 11.0/101.8；asym 5% p8 10.9/113.1。完整表见 `/tmp/matrix-results/MATRIX_V1_SUMMARY.txt`；本二进制即 K1 A/B 的 OFF 臂，无需重建。
+
+F1 旧数字作废：39.2/112 Mbit 与“RTT400 崩到 up 4.6”都是 pace=1+clamp=600k 污染几何的产物；window_clamp 16 MiB 恢复几何后 400 ms/0% = 154.6 Mbit，无崩溃。clamp-600k 语料不得再作生产数据引用。
+
+F2 擦除过报是主机制（最强、可行动）：真实丢包 5% 时 peerErasure 过报倍率 20 ms 对称 0.85–0.92×（准确），400 ms 2.97–4.26×，asym（上行整形）3.25–4.28×。驱动器 = reoTol clamp 5–25 ms，任何排队（整形器）或内核 TCP 重传（1–2 RTT）都超它 → 迟到被记为擦除 → rho 过报 3–4× → parity 烧掉 15–55% 带宽。“holeFloor 在 5% 钉 rho 0.28”在 20 ms 为假（holes=0、rho=0.043≈真实丢包）；hole 分支只在 400 ms+5% 的 server 侧触发（holes=11.53、floor 0.25–0.55）。数据支持 K7，且其可作用区间正是高 RTT 与/或整形上行——即生产。k1ab A/B 必须含 ping-under-bulk ontime/p99 与尾部完成时间，不可只看 bulk。
+
+F3 丢包放大生产致命：5% vs 0% 保持率 20 ms p4 up 0.645/down 0.677；400 ms p4 0.103/0.118；asym p4 0.917/0.594。对裸 TCP N-flow 比 0.585/0.226/0.585；TBT 比裸 TCP 退化差 2.5–9×，且随 RTT 放大（生产 726 ms 以 400 ms 行为下界）。0%/单流对照下 TBT 达单流 TCP 的 3.5×（多路径击败单流 BDP 上界）——架构在无丢包且单流比较时是对的。
+
+F4 8 路不付费：8/4 比 up 0.853（20 ms/0%）起，其余 0.96–0.99，无一格达预注册 1.3；G2 FAIL。额外路径只增加跨路离散（lateClock 7255 vs 2380）并多耗 15% 上行。生产 hnd0 用 `--paths 8`；降到 4 是低 RTT 零风险收益、别处中性，待生产 A/B。
+
+F5 弱端饱和：server CPU 20 ms 17–36%，400 ms 62–65%，400 ms+5%+8 路 148.4 s / 163 s wall = 91%。同样 150 Mbit 在 400 ms 花 2× CPU（在途随 BDP 缩放，每次重传成解码工作）；生产 RTT 下 AGENTS 的 2 vCPU/1 GiB 弱端预算承压。
+
+F6 B3 交互死亡：ping-under-bulk ok=18/200、unrun=181、ontime 0.090、p99 1617.7 ms，而 bulk 仅 15.9/18.2 Mbit。非容量（wire 1000 Mbit、flow credit 用 1.00/2.76 MB=36%、cs_queued=0）。TBT srtt 1104 ms vs 链路 400 ms（2.8×），server rho 0.168–0.550。session 内调度/排队确切点未被本矩阵定位；候选 = 窗口完成停顿与修复周期延迟，不得声称计数器未显示的机制。
+
+预注册门裁决：G1 FAIL（保持率 0.645/0.677@20 ms、0.103/0.118@400 ms）→ 擦除重设计确认为头号杠杆，瞄准高 RTT；G2 FAIL（无 ≥1.3 的 8/4 比）；G3 CONFIRMED（B3 0.103 vs A3 0.645，RTT 放大误判）；G4 0% 锚点重立（20 ms p4 169.9/157.7、400 ms p4 154.6/154.1、asym p4 up 12.0/down 171.3，回归门 −10% 且 pingbulk ontime 不退化）；G5 除 B3(0.090) 外处处 ontime 1.000，负载下 p99 407–1632 ms 为常设时延地板。
+
+注意：hnd0 生产运营报告的 PoP 路径 RTT/丢包分布为假设，非本床实测；C1 run.sh status=2（各段 rc=0）、B3 rc=1（pingbulk）。单种子 SEED=7，每个数字受种子约束。
