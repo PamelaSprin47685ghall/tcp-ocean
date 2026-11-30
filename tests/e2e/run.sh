@@ -8,7 +8,7 @@
 #   run.sh [owd_ms] [rate_mbit] [loss] [paths] [seconds]
 # Optional env: WINDOW (default 1024), WINDOW_CLAMP (default 16777216; --window-clamp on both sides; production value),
 #   MAX_PATHS (default 64; server --max-paths), TBT_BIN=dir (reuse prebuilt aot/ and jit/ under dir),
-#   SEED (default 7), CARRIER=tun|kernel, ALLOW_DIRTY=1, SKIP_ECHO=1, SKIP_IPERF=1
+#   SEED (default 7), CARRIER=tun|kernel|udp, ALLOW_DIRTY=1, SKIP_ECHO=1, SKIP_IPERF=1
 #   (together: still start one session, report the handshake, and stop; no echo/iperf cases),
 #   SKIP_REF=1 (skip plain-TCP iperf/ping baselines), PING_COUNT (default 200),
 #   HANDSHAKE_S (default 10; raise for large path counts at long RTT),
@@ -115,19 +115,47 @@ if not math.isfinite(value) or not 0 <= value <= 1:
 PY
 }
 validate_loss "$loss"
-# CARRIER=kernel: server paths on kernel TCP; CARRIER=tun: user-space TCP on tbt0 (default).
+# CARRIER selects the transport under test and nothing else:
+#   tun    user-space TCP on tbt0 (default; the historical baseline bed);
+#   kernel kernel TCP sockets (the production carrier);
+#   udp    public UDP datagram carrier (phase 1, experimental): both ends take
+#          --carrier udp and the server holds one wildcard datagram socket at
+#          10.200.2.2:8443 (the same address:port as the kernel listener is free
+#          because the two carriers never run at once).
+# An unknown CARRIER is refused here, before any work dir or namespace exists: silently
+# falling back to the kernel bed would produce a valid-looking cell that measured a
+# different carrier than its stamp claims.
 # Production shape = the shape every future cell MUST use by default: CARRIER=kernel
 # (the 7 deployed client units and every historical valid baseline use it), WINDOW_CLAMP
 # 16777216, UPLINK_PACE 0. A run that deviates prints production_shape=no in its stamp
 # (see the production_shape line below), so an unattributable cell is visible at once.
+# udp is never production shape.
+#
+# udp acceptance gate (a udp cell is a deployment candidate only when BOTH hold):
+#   1. loss=0: every echo byte is checked correct (echo1/echo2 verify the whole payload);
+#   2. bulk_down1 goodput is at least 80 % of the same cell on CARRIER=kernel.
+# A udp cell that cannot clear both is a testbed result, not a speed result.
 carrier=${CARRIER:-tun}
-if [[ $carrier == tun ]]; then
-    server_at=10.200.3.2:8443
-    server_args=(--tun tbt0 --tun-listen "$server_at")
-else
-    server_at=10.200.2.2:8443
-    server_args=(--listen "$server_at")
-fi
+client_carrier_args=()
+case "$carrier" in
+    tun)
+        server_at=10.200.3.2:8443
+        server_args=(--tun tbt0 --tun-listen "$server_at")
+        ;;
+    kernel)
+        server_at=10.200.2.2:8443
+        server_args=(--listen "$server_at")
+        ;;
+    udp)
+        server_at=10.200.2.2:8443
+        server_args=(--listen "$server_at" --carrier udp)
+        client_carrier_args=(--carrier udp)
+        ;;
+    *)
+        echo "refuse: CARRIER must be tun, kernel, or udp; got: $carrier" >&2
+        exit 2
+        ;;
+esac
 
 # Hold the global lock before preflight or any namespace work, and until EXIT cleanup ends.
 # If the caller already holds it (and inherited that fact via TBTUN_NETNS_LOCK_HELD), do not
@@ -533,11 +561,18 @@ tunnel() {
         2>"$work/server-$name.log" &
     sleep 0.5
     local client_args=(--server "$server_at" --listen 127.0.0.1:1080 --psk-file "$work/psk" --stats-s 1
-        --paths "$paths" --window "$window" --window-clamp "$window_clamp")
+        --paths "$paths" --window "$window" --window-clamp "$window_clamp" "${client_carrier_args[@]}")
     if [[ $uplink_pace != 0 ]]; then client_args+=(--uplink-pace 1); fi
     if [[ $tuple_mbit != 0 ]]; then client_args+=(--tuple-mbit "$tuple_mbit"); fi
     if [[ $new_repair != 0 ]]; then client_args+=(--new-repair 1); fi
     if [[ -n ${JOIN_CONCURRENCY:-} ]]; then client_args+=(--join-concurrency "$JOIN_CONCURRENCY"); fi
+    if [[ $carrier == udp ]]; then
+        # A UDP bootstrap is one datagram with no TCP SYN retransmit ladder, so its
+        # timeout must match the emulated path instead of the binary's default: RTT is
+        # twice the bed's one-way delay, and the retry budget scales with the bed's own
+        # segment loss. Placed before TBT_CLIENT_EXTRA so an explicit override wins.
+        client_args+=(--rtt-ms "$((2 * owd))" --loss "$loss")
+    fi
     if [[ -n ${TBT_CLIENT_EXTRA:-} ]]; then
         # shellcheck disable=SC2206
         client_args+=($TBT_CLIENT_EXTRA)
@@ -592,6 +627,29 @@ tunnel() {
     stamp "negotiated($name): paths=$neg_paths window=$window window_clamp=$window_clamp (requested paths=$paths window=$window window_clamp=$window_clamp; server_max_paths=$max_paths)"
     if [[ "$neg_paths" != "$paths" ]]; then
         echo "FAILED: negotiated paths=$neg_paths != requested $paths (server --max-paths default 64; set MAX_PATHS if you asked for more than the server allows)"
+        dump_logs "$name"
+        status=1
+        return 1
+    fi
+    # Carrier receipt: the stamp names the carrier this cell measured, so the two logs
+    # must prove it. Without this, a flag the binary ignored (or a build without the udp
+    # carrier) yields a valid-looking kernel cell stamped CARRIER=udp, or the reverse.
+    # Both lines are written at carrier setup, before any session traffic.
+    if [[ $carrier == udp ]]; then
+        if ! grep -q 'carrier udp: mss_client=' "$work/client-$name.log"; then
+            echo "FAILED($name): the client did not report the udp carrier; --carrier udp was ignored"
+            dump_logs "$name"
+            status=1
+            return 1
+        fi
+        if ! grep -q '(UDP carrier)' "$work/server-$name.log"; then
+            echo "FAILED($name): the server did not report the UDP carrier; --carrier udp was ignored"
+            dump_logs "$name"
+            status=1
+            return 1
+        fi
+    elif grep -q 'carrier udp: mss_client=' "$work/client-$name.log"; then
+        echo "FAILED($name): the client reported the udp carrier on a CARRIER=$carrier run"
         dump_logs "$name"
         status=1
         return 1
