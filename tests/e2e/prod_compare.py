@@ -119,13 +119,13 @@ class Selector:
             self.api.set_selector(self.group, local_before)
 
 
-def _curl_command(transfer, upload_path):
+def _curl_command(transfer):
     cmd = ["curl", "-sS", "-o", "/dev/null",
            "--proxy", "http://" + transfer["proxy"],
            "--max-time", str(transfer["timeout"]),
            "-w", CURL_FIELDS]
     if transfer["method"] == "post":
-        cmd += ["--data-binary", "@" + upload_path, transfer["url"]]
+        cmd += ["--data-binary", "@" + transfer["upload_path"], transfer["url"]]
     else:
         cmd += [transfer["url"]]
     return cmd
@@ -138,12 +138,11 @@ def run_request(selector, target, transfer, block, order, phase,
         "request_id": secrets.token_hex(16),
         "side": transfer.get("side"), "target": target,
         "block": block, "order": order, "phase": phase,
-        "direction": transfer["method"], "validity": "unknown", "reasons": [],
+        "direction": "up" if transfer["method"] == "post" else "down", "validity": "unknown", "reasons": [],
         "rate_mbit": None, "bytes": None, "elapsed_ns": None,
         "selector_before": None, "selector_after": None,
         "route_proven": False, "chains": [],
     }
-    upload_path = None
     try:
         row["selector_before"] = selector.current()
         selector.select(target)
@@ -151,12 +150,7 @@ def run_request(selector, target, transfer, block, order, phase,
             row["validity"] = "invalid"
             row["reasons"].append("selector_set_failed")
             return row
-        if transfer["method"] == "post" and transfer["upload"]:
-            handle = tempfile.NamedTemporaryFile(delete=False)
-            upload_path = handle.name
-            with handle:
-                handle.write(transfer["upload"])
-        proc = spawn(_curl_command(transfer, upload_path))
+        proc = spawn(_curl_command(transfer))
         start = now()
         deadline = start + int(transfer["timeout"] * 1_000_000_000)
         chains = []
@@ -198,6 +192,12 @@ def run_request(selector, target, transfer, block, order, phase,
             elif not row["route_proven"]:
                 row["validity"] = "invalid"
                 row["reasons"].append("route_unproven")
+                if (transfer["method"] == "post"
+                        and row["elapsed_ns"] is not None
+                        and row["elapsed_ns"] < int(transfer["poll_interval"] * 1_000_000_000)):
+                    # A post shorter than one poll interval structurally cannot be
+                    # sampled while the transfer is alive; name that, not a leak.
+                    row["reasons"].append("too_short_to_prove")
             elif row["bytes"] <= 0:
                 row["validity"] = "invalid"
                 row["reasons"].append("empty_body")
@@ -218,11 +218,6 @@ def run_request(selector, target, transfer, block, order, phase,
         row["validity"] = "invalid"
         row["reasons"].append(type(exc).__name__)
     finally:
-        if upload_path is not None:
-            try:
-                Path(upload_path).unlink()
-            except OSError:
-                pass
         if row["selector_after"] is None:
             try:
                 row["selector_after"] = selector.current()
@@ -293,6 +288,12 @@ def run(selector, nodes, transfer, blocks, emit,
         spawn=_spawn, sleep=_sleep, now=_now_ns):
     """Warm up both sides, escalate only on proven rule shadowing, then measure."""
     rows = []
+    upload_path = None
+    if transfer["method"] == "post":
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            upload_path = handle.name
+            handle.truncate(transfer["upload_size"])  # sparse, zero resident payload
+        transfer = {**transfer, "upload_path": upload_path}
 
     def one(side, phase, block, order):
         current = dict(transfer)
@@ -303,18 +304,25 @@ def run(selector, nodes, transfer, blocks, emit,
         emit(row)
         return row
 
-    shadowed = False
-    for side in ("A", "B"):
-        row = one(side, "warmup", None, None)
-        if "route_unproven" in row["reasons"]:
-            shadowed = True
-    if shadowed:
-        selector.enable_global(nodes["A"])
+    try:
+        shadowed = False
         for side in ("A", "B"):
-            one(side, "warmup", None, None)
-    for block in range(blocks):
-        for order, side in enumerate(schedule(block)):
-            one(side, "measure", block, order)
+            row = one(side, "warmup", None, None)
+            if "route_unproven" in row["reasons"]:
+                shadowed = True
+        if shadowed:
+            selector.enable_global(nodes["A"])
+            for side in ("A", "B"):
+                one(side, "warmup", None, None)
+        for block in range(blocks):
+            for order, side in enumerate(schedule(block)):
+                one(side, "measure", block, order)
+    finally:
+        if upload_path is not None:
+            try:
+                Path(upload_path).unlink()
+            except OSError:
+                pass
     return rows
 
 
@@ -331,8 +339,12 @@ def main(argv=None):
     parser.add_argument("--node-b", required=True)
     parser.add_argument("--url", required=True)
     parser.add_argument("--method", choices=("get", "post"), default="get")
-    parser.add_argument("--upload-size", type=int, default=0)
-    parser.add_argument("--expect-bytes", type=int, default=0)
+    parser.add_argument("--upload-size", type=int, default=0,
+                        help="post payload size; size it for >=2s at the expected rate "
+                             "so the route proof can sample it while it is alive")
+    parser.add_argument("--expect-bytes", type=int, default=0,
+                        help="byte count that must match row bytes; for post, zero means "
+                             "the upload size (a partial upload is invalid, not smaller)")
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=MAX_TIME_S)
     parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_S)
@@ -347,6 +359,8 @@ def main(argv=None):
         args.blocks = 4
     if args.method == "post" and args.upload_size <= 0:
         parser.error("post needs a positive upload size")
+    if args.method == "post" and args.expect_bytes == 0:
+        args.expect_bytes = args.upload_size
     try:
         args.proxy = ctl.check_ext_ctl(args.proxy)
     except Exception as exc:  # noqa: BLE001 - a mistyped proxy would measure something else
@@ -360,7 +374,7 @@ def main(argv=None):
         "timeout": args.timeout,
         "poll_interval": args.poll_interval,
         "expect_bytes": args.expect_bytes,
-        "upload": bytes(args.upload_size) if args.method == "post" else b"",
+        "upload_size": args.upload_size,
     }
     selector = Selector(api, args.group, args.world_group)
 

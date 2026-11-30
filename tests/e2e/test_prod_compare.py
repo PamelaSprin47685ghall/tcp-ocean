@@ -86,7 +86,7 @@ TRANSFER = {
     "timeout": 60.0,
     "poll_interval": 0.0,
     "expect_bytes": 0,
-    "upload": b"",
+    "upload_size": 0,
 }
 
 
@@ -159,6 +159,81 @@ class RunRequestTest(unittest.TestCase):
         self.assertEqual(row["validity"], "invalid")
         self.assertIn("selector_set_failed", row["reasons"])
         self.assertIsNone(row["rate_mbit"])
+
+
+class PostRequestTest(unittest.TestCase):
+    def _post(self, api, proc, expect_bytes=0):
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        current = dict(TRANSFER)
+        current["side"] = "A"
+        current["method"] = "post"
+        current["upload_size"] = 1048576
+        current["expect_bytes"] = expect_bytes
+        current["poll_interval"] = 0.2  # > the fake clock's elapsed, so short posts name it
+        current["upload_path"] = __file__  # run_request only passes it to curl's @path
+        return prod_compare.run_request(selector, "A", current, 0, 0, "measure",
+                                         spawn=spawn_of(proc), sleep=lambda _s: None,
+                                         now=clock())
+
+    def test_uploaded_bytes_count_toward_rate(self):
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
+        row = self._post(api, FakeProc(output="200 0 1048576 0.5"))
+        self.assertEqual(row["validity"], "valid", row["reasons"])
+        self.assertEqual(row["direction"], "up")
+        self.assertEqual(row["bytes"], 1048576)
+        self.assertAlmostEqual(row["rate_mbit"], 1048576 * 8 / 0.5 / 1e6)
+
+    def test_partial_upload_is_size_mismatch_not_smaller_rate(self):
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
+        row = self._post(api, FakeProc(output="200 0 524288 0.5"), expect_bytes=1048576)
+        self.assertEqual(row["validity"], "invalid")
+        self.assertIn("size_mismatch", row["reasons"])
+        self.assertIsNone(row["rate_mbit"])
+
+    def test_download_rows_report_down(self):
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        current = dict(TRANSFER)
+        current["side"] = "A"
+        row = prod_compare.run_request(selector, "A", current, 0, 0, "measure",
+                                       spawn=spawn_of(FakeProc),
+                                       sleep=lambda _s: None, now=clock())
+        self.assertEqual(row["validity"], "valid", row["reasons"])
+        self.assertEqual(row["direction"], "down")
+
+    def test_short_post_names_too_short_to_prove(self):
+        api = FakeApi(chains=[])  # nothing appears while the post is alive
+        row = self._post(api, FakeProc(output="200 0 1048576 0.5", pending=0))
+        self.assertEqual(row["validity"], "invalid")
+        self.assertIn("route_unproven", row["reasons"])
+        self.assertIn("too_short_to_prove", row["reasons"])
+
+
+class RunSharedPayloadTest(unittest.TestCase):
+    def test_sparse_payload_created_once_and_shared_across_requests(self):
+        import os
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"], ["B", "MANUAL", "WORLD"]])
+        paths = []
+        sizes = []
+
+        def spawn(cmd):
+            path = next(arg[1:] for arg in cmd if arg.startswith("@"))
+            paths.append(path)
+            sizes.append(os.path.getsize(path))
+            return FakeProc(output="200 0 1048576 0.5")
+
+        current = dict(TRANSFER)
+        current["method"] = "post"
+        current["upload_size"] = 1048576
+        current["expect_bytes"] = 1048576
+        rows = []
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        prod_compare.run(selector, {"A": "A", "B": "B"}, current, 1, rows.append,
+                         spawn=spawn, sleep=lambda _s: None, now=clock())
+        self.assertTrue(all(r["validity"] == "valid" for r in rows), [r["reasons"] for r in rows])
+        self.assertEqual(len(set(paths)), 1)            # one file for the whole run
+        self.assertEqual(sizes, [1048576] * len(paths))  # sparse size correct at request time
+        self.assertFalse(os.path.exists(paths[0]))      # unlinked in run() finally
 
 
 class SummarizeTest(unittest.TestCase):
