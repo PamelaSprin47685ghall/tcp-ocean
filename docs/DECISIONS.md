@@ -362,3 +362,47 @@ F6 B3 交互死亡：ping-under-bulk ok=18/200、unrun=181、ontime 0.090、p99 
 预注册门裁决：G1 FAIL（保持率 0.645/0.677@20 ms、0.103/0.118@400 ms）→ 擦除重设计确认为头号杠杆，瞄准高 RTT；G2 FAIL（无 ≥1.3 的 8/4 比）；G3 CONFIRMED（B3 0.103 vs A3 0.645，RTT 放大误判）；G4 0% 锚点重立（20 ms p4 169.9/157.7、400 ms p4 154.6/154.1、asym p4 up 12.0/down 171.3，回归门 −10% 且 pingbulk ontime 不退化）；G5 除 B3(0.090) 外处处 ontime 1.000，负载下 p99 407–1632 ms 为常设时延地板。
 
 注意：hnd0 生产运营报告的 PoP 路径 RTT/丢包分布为假设，非本床实测；C1 run.sh status=2（各段 rc=0）、B3 rc=1（pingbulk）。单种子 SEED=7，每个数字受种子约束。
+
+## W1 window 模式缺少前沿洞的 bitmap 快速修复（机制缺口）
+
+状态：未实施。本条目定位机制并给出实施规格与预注册 falsifier；代码未改。
+
+机制：生产用 `--codec window`，故 `windowMode = defaultArg useWindowCodec false` 为真（`TxHalf.fs:63`）。window 模式下前沿洞的快速关闭只走 NACK 计时器：接收端 reoTol 等待 + NACK 上行 + BOOSTER 下行，单轮 ≥800 ms–1.5 s；修复格自身晚到则重来一轮，尾分布达数秒。窗口前进速率因此等于最坏洞关闭延迟，而非链路速率。B3（400 ms RTT、5% 丢包、4 路）实测全窗 1024 步周转 8–10 s，理论 RTT 上限 128 Mbit 被压到 18 Mbit，`ping-under-bulk` ontime 0.090。M1 的 F6 只把 session 内站点列为“候选”；本条目把它定位到发送端 bitmap 快路径的缺失。
+
+负结果（不可行形状）：不能只删除 `ArmProvenHole` 的 `not windowMode` 守卫（`TxHalf.fs:1051`）。window codec 的 `ICodecEncoder.TryRenderBooster` 返回 false，BOOSTER 一旦入 legacy `repairs` 会形成队头死锁：`TryRenderNext` 取 `repairs.Peek` 渲染失败且不出队，其后所有修复被堵死。该守卫防的是错误形状本身，不是遗留耦合。`repairs` 队列与 BOOSTER 形状只属于 legacy 行存储编解码。
+
+正确形状（待实施）：在 windowMode 分支内新增 window 原生、bitmap 触发的前沿修复，不改 legacy 路径，不改线格式（bitmap 已在线上传输）。
+
+1. `OnPeerDecodedBitmap` 已统计 `count`（已解码步数）与 `highest`。条件 `count ≥ 3 ∧ highest ≥ ackLo + 4` 证明 frontier 的副本不是单纯乱序。
+2. 触发时 arm frontier 单步：`t = max(peerAck, ackLo)`；守卫 `t ≥ peerAck ∧ t < encoder.Head ∧ encoder.StepUsed t > 0 ∧ ¬peerDecoded[si]`；`waited = now − (firstSend[si] | sealNs[si]) ≥ minRtt + ReoWndNs`；`cooled = lastRepairNs[si] = 0 ∨ now − lastRepairNs[si] ≥ max(100 ms, minRtt)`。`lastRepairNs` 由 `TryRenderNext` 成功渲染 window 修复时写入，arm 本身不写戳，冷却天然闭环。
+3. 动作：`mask = uint16 ((1u <<< k) − 1u) &&& ~~~peerKnownSlots[si]`（k = `encoder.StepUsed t`），`windowRepairs.TryRequest(t, mask)`。不写 legacy `repairs`，不发 BOOSTER。
+4. 只 arm frontier。非 frontier 洞不阻塞任何进度，arm 它们是纯带宽浪费。且全步 16 槽重传相对典型 1–2 槽缺失放大 8–16×，5% 丢包下 P(步有洞)≈56%，扫描式 arming 会让修复流量爆炸。
+5. legacy 路径逐字节不变：`ArmProvenHole` 的 `not windowMode` 守卫保留，新逻辑为独立成员。
+
+前提（实施前复核）：bitmap 随每个 WIN_ACK 发出（约 10 ms 节拍，见 `OnPeerDecodedBitmap` 邻接注释）。实施者应以 `RxHalf` 的 WIN_ACK 发射点复核一次。若 bitmap 低频，本条目价值大幅缩水，须先修节拍再实现。
+
+与 K7 的交互（无负交互，正协同）：K7 延长接收端 reoTol（NACK 生成延迟 → 90 ms–1.2 s）。W1 的 `waited` 用发送端自有 `minRtt + ReoWndNs`，与 K7 零耦合。bitmap 路径完全绕过 K7 加长的链条，故 K7 上生产后 W1 价值上升。
+
+验收与 falsifier：单测覆盖 (a) waited 前不 arm、waited 后 arm；(b) 冷却内不重复 arm；(c) 已解码/已释放步跳过；(d) 回归：windowMode 下 legacy `repairs` 恒空（防死锁形状）；(e) mask 被精确 NACK 的 lanes 经 `RemoveKnown` 收缩。床 B3 格：`ping-under-bulk` ontime 必须改善且 bulk 不退。预注册 falsifier：若 B3 型吞吐不升且 ontime 不改善，说明瓶颈不在发送端 arm 侧，转 W1b（接收端立即发 bitmap + lanes、乱序判断移发送端 RACK 窗），而不是加大 arm 频率。
+
+## W2 window 模式下 srtt 被累计确认污染，不可作排队判据（设计，待实施）
+
+状态：未实施。本条目是设计方向与验收规格，不是已裁决有效。
+
+概念错误：windowMode 下 ack 是累计确认（`peerAck` 单调前进，`encoder.Release` 按 ack）。Karn 采样只排除“该 step 自身被修复”，但 `sample = now − firstSendNs[cleanStep]` 度量的是首发到累计 ack 越过它的距离；累计 ack 越过它意味着它之前的洞都已闭合。样本因此含前序最坏洞关闭尾延迟。`srtt` 是平滑平均（被所有样本拉高），`minRtt` 取最小值（只要有一个无前序洞的样本就干净），故 `rttRatio = srtt / minRtt` 放大污染。B3：srtt 1104 ms 对链路 400 ms = 2.75×，与实测 rttRatio 2.8× 吻合。B1（0% 丢包、同 RTT）ping p99 403 ms 全准时，说明机制是 loss × RTT 交叉，不是 RTT 本身。
+
+后果：`sustainedQueueRounds` 以 `rttRatio > 1.5` 起算，`queueingIndicator > 0.5`（即比值 > 2.25）时对 `erasureFloor` 减半并对 climbing 冻结。修复驱动的 srtt 膨胀被误判为排队，恰在最需要 parity 时削弱它。实现与注释漂移：注释称阈值提到 2.0×，代码仍是 1.5 / 2.25，实施时须同步纠偏。
+
+收益边界（诚实）：B3/B4 的 `floorEff` 由 `holeFloor = min 0.25 (0.03 × wndHoles)` 主导（holes 11.53），`erasureFloor = min 0.30 (2 × peerErasure)` ≈ 0.083 从不主导。故 W2 对 B3 的真实影响是解除 freeze、让 rho 从 floor 向 limit 爬，吞吐收益小于 W1。W2 是正确性清理（去掉一个概念错误的输入），不是主要吞吐杠杆，不得当作 B3 交互死亡的修复。
+
+实施方向（待实施）：windowMode 下禁用 `queueingIndicator` 驱动——`erasureFloor` 不减半、climb 不冻结、decay 不加速。拥塞交内核 BBR，rho 只负责擦除覆盖。真实过度发送由 `selfHarm` 的 8 轮反馈对（rho↑ 且 loss↑）独立防护，不依赖 srtt。保留 `RhoControlSnapshot.QueueingIndicator` 但 windowMode 下恒 0.0，并在诊断申明“windowMode: 未测量”，不伪装成 0 排队。
+
+与 K7 交互：K7 延长 reoTol → 洞关闭更慢 → srtt 污染更重 → W2 必要性上升（协同非重复）。W1 使洞关闭更快 → 污染减轻（双保险）。
+
+验收：单测 (t1) 注入 srtt 膨胀但 wndHoles / peerErasure 稳定 → rho 不被冻结、floorEff 由 holeFloor 主导；(t2) 真 selfHarm 场景独立触发回滚，证明安全不依赖 srtt；(t3) 短 RTT 5%（rttRatio ≈ 1.1、holes = 0）与旧行为逐字节一致。床：B3/B4 bulk ±3% 不退且 pingbulk ontime 不退；C 组（asym / 整形，真排队风险面）down ±5% 退化则回退到只解 freeze / decay 的分步方案。
+
+## R2 NewRepair 冻结与 window 修复路径正交（口径一致性）
+
+`NewRepair` 默认关闭（`--new-repair 0`）的冻结依据是仓库准则：替代状态机须有机制说明、单测及有效矩阵支持才切换。它冻结的对象是修复调度器选择——main 的 span `OnNack` + 1.05 × minRTT 等待 + Karn（flag 关）对 opt-in 的 per-step / evidence / tail-timer 调度器（flag 开）。
+
+正交性：window 模式由 `useWindowCodec`（`--codec window`）决定，与 `newRepair` 是不同开关。window 修复走 `windowRepairs` / `WindowRepairDispatch`，不读 `newRepair`；legacy `repairs` / BOOSTER 形状走 `newRepair` 的调度器。W1 在 windowMode 分支内新增 bitmap 触发路径，不复制、不修改 `newRepair` 的调度语义，故不违反该冻结。反之，把 W1 实现成“打开 newRepair”是错误读法：`evidenceRepair` 仅在 `newRepair` 开启且 server 侧生效，且其 BOOSTER 形状在 window codec 下不可渲染。
