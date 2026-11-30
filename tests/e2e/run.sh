@@ -6,7 +6,7 @@
 # The server runs as the NativeAOT binary, the client on the JIT runtime.
 # Reports server peak RSS (VmHWM), server CPU seconds, goodput and echo latency.
 #   run.sh [owd_ms] [rate_mbit] [loss] [paths] [seconds]
-# Optional env: WINDOW (default 1024), WINDOW_CLAMP (default 600000; --window-clamp on both sides),
+# Optional env: WINDOW (default 1024), WINDOW_CLAMP (default 16777216; --window-clamp on both sides; production value),
 #   MAX_PATHS (default 64; server --max-paths), TBT_BIN=dir (reuse prebuilt aot/ and jit/ under dir),
 #   SEED (default 7), CARRIER=tun|kernel, ALLOW_DIRTY=1, SKIP_ECHO=1, SKIP_IPERF=1
 #   (together: still start one session, report the handshake, and stop; no echo/iperf cases),
@@ -64,7 +64,7 @@ else
     owd=${1:-20} rate=${2:-200} loss=${3:-0} paths=${4:-4} seconds=${5:-10}
 fi
 window=${WINDOW:-1024}
-window_clamp=${WINDOW_CLAMP:-600000}
+window_clamp=${WINDOW_CLAMP:-16777216}
 max_paths=${MAX_PATHS:-64}
 # iperf3 caps parallel streams at 128. Path count and iperf stream count are
 # independent, so a 256-path session still exercises the tunnel with 128 streams.
@@ -116,6 +116,10 @@ PY
 }
 validate_loss "$loss"
 # CARRIER=kernel: server paths on kernel TCP; CARRIER=tun: user-space TCP on tbt0 (default).
+# Production shape = the shape every future cell MUST use by default: CARRIER=kernel
+# (the 7 deployed client units and every historical valid baseline use it), WINDOW_CLAMP
+# 16777216, UPLINK_PACE 0. A run that deviates prints production_shape=no in its stamp
+# (see the production_shape line below), so an unattributable cell is visible at once.
 carrier=${CARRIER:-tun}
 if [[ $carrier == tun ]]; then
     server_at=10.200.3.2:8443
@@ -225,13 +229,20 @@ run_started_iso=$(date --iso-8601=seconds)
 # Host dmesg snapshot at the start of the window (best-effort; never fatal).
 { LC_ALL=C dmesg -T 2>/dev/null || sudo env LC_ALL=C dmesg -T 2>/dev/null || true; } > "$work/dmesg-start.txt" || true
 stamp "stamp: script_commit=$commit owd_ms=$owd rate_mbit=$rate loss=$loss paths=$paths window=$window window_clamp=$window_clamp seed=$seed server_max_paths=$max_paths seconds=$seconds carrier=$carrier profile=${profile:-none}"
+# Poka-yoke: one line states whether this run matches the production shape, so a cell
+# that cannot be attributed to production is visible in its own stamp, not inferred later.
+production_shape=yes
+[[ $carrier == kernel ]] || production_shape="no (carrier=$carrier; production needs CARRIER=kernel)"
+[[ $window_clamp == 16777216 ]] || production_shape="no (window_clamp=$window_clamp; production needs WINDOW_CLAMP=16777216)"
+[[ $uplink_pace == 0 ]] || production_shape="no (uplink_pace=$uplink_pace; production needs UPLINK_PACE=0)"
+stamp "production_shape: $production_shape"
 stamp "run_window_start: unix=$run_started_s iso=$run_started_iso tz=$(date +%Z) host_pause_discard=$host_pause_discard (discard only on pre-declared host fork/balloon; never on event-loop stall alone)"
 if (( paths > max_paths )); then
     echo "warning: requested paths=$paths exceeds server --max-paths=$max_paths (default 64); handshake will negotiate at most $max_paths, and the run will fail the negotiated==requested check. Set MAX_PATHS."
 fi
 user=$(id -un)
 dotnet_root=${DOTNET_ROOT:-$(dirname "$(readlink -f "$(command -v dotnet)")")}
-in_ns() { local ns=$1; shift; sudo ip netns exec "tbe_$ns" sudo -u "$user" env DOTNET_ROOT="$dotnet_root" TBT_TRACE="${TBT_TRACE:-}" PING_TRACE="${PING_TRACE:-}" ECHO_PROBE_LOG="${ECHO_PROBE_LOG:-}" PROBE_RECEIPT_TRACE="" TBTUN_ASYNC_MODE="${TBTUN_ASYNC_MODE:-}" TBTUN_FEC_ADAPTIVE="${TBTUN_FEC_ADAPTIVE:-}" TBTUN_RHO="${TBTUN_RHO:-}" BULK_RX_PROGRESS="${RUN_BULK_RX_LOG:-}" BULK_PHASE_TRACE="" DOTNET_EnableHWIntrinsic="${DOTNET_EnableHWIntrinsic:-}" "$@"; }
+in_ns() { local ns=$1; shift; sudo ip netns exec "tbe_$ns" sudo -u "$user" env DOTNET_ROOT="$dotnet_root" TBT_TRACE="${TBT_TRACE:-}" PING_TRACE="${PING_TRACE:-}" ECHO_PROBE_LOG="${ECHO_PROBE_LOG:-}" PROBE_RECEIPT_TRACE="" TBTUN_ASYNC_MODE="${TBTUN_ASYNC_MODE:-}" TBTUN_FEC_ADAPTIVE="${TBTUN_FEC_ADAPTIVE:-}" TBTUN_RHO="${TBTUN_RHO:-}" TBTUN_TCP_CONGESTION="${TBTUN_TCP_CONGESTION:-}" BULK_RX_PROGRESS="${RUN_BULK_RX_LOG:-}" BULK_PHASE_TRACE="" DOTNET_EnableHWIntrinsic="${DOTNET_EnableHWIntrinsic:-}" "$@"; }
 
 # Resolve processes only within this run's validated namespaces.
 path_namespace() {

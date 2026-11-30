@@ -132,6 +132,64 @@ module SocketTuning =
         elif c.HasTcpInfoNotSent then TcpInfoNotSentProbe()
         else NoNotSentProbe()
 
+    /// Resolve the carrier congestion-control request from `TBTUN_TCP_CONGESTION`.
+    /// Unset or empty asks for BBR, the product requirement: on a live 14-19 %
+    /// retransmit path cubic collapsed to 2-4 MSS while the peer already ran BBR.
+    /// The e2e harness forwards this variable unconditionally, so empty must mean the
+    /// product default and not the kernel default; the A/B control arm names `system`
+    /// (or `default`) explicitly, which skips the setsockopt and leaves the kernel's
+    /// own choice. Any other value passes through so a bed can name `cubic` or `reno`.
+    let congestionChoice (raw: string | null) =
+        match raw with
+        | null
+        | "" -> "bbr"
+        | value ->
+            match value.Trim() with
+            | "" -> "bbr"
+            | v when v.Equals("system", StringComparison.OrdinalIgnoreCase)
+                  || v.Equals("default", StringComparison.OrdinalIgnoreCase) -> ""
+            | v -> v
+
+    /// The requested algorithm for this process (see `congestionChoice`).
+    let requestedCongestion () =
+        congestionChoice (Environment.GetEnvironmentVariable "TBTUN_TCP_CONGESTION")
+
+    /// The algorithm a socket reports through getsockopt TCP_CONGESTION, or None
+    /// when the platform or the socket cannot tell.
+    let tryEffectiveCongestion (socket: Socket) : string option =
+        if not (OperatingSystem.IsLinux()) then None
+        else
+            try
+                let buffer = Array.zeroCreate<byte> 16
+                let n = socket.GetRawSocketOption(6, 13, Span buffer)
+                if n > 0 then Some (Encoding.ASCII.GetString(buffer, 0, n).TrimEnd('\000'))
+                else None
+            with
+            | :? SocketException -> None
+            | :? ObjectDisposedException -> None
+
+    let private congestionLogged = ref false
+
+    /// Ask a carrier socket for the algorithm `TBTUN_TCP_CONGESTION` names. Best
+    /// effort by contract: a kernel without the module rejects the request and the
+    /// socket keeps its current algorithm, so nothing here throws. The first carrier
+    /// socket of the process logs the requested and the effective algorithm once
+    /// (requested bbr, effective cubic means the module is missing) instead of one
+    /// line per path; that line is the A/B validity check.
+    let applyCongestion (socket: Socket) =
+        let cc = requestedCongestion ()
+        if cc <> "" && OperatingSystem.IsLinux() then
+            try
+                socket.SetRawSocketOption(6, 13, ReadOnlySpan<byte>(Encoding.ASCII.GetBytes cc))
+            with :? SocketException -> ()
+        if not congestionLogged.Value then
+            congestionLogged.Value <- true
+            match tryEffectiveCongestion socket with
+            | Some effective ->
+                let want = if cc = "" then "system" else cc
+                Console.Error.WriteLine("tbtun: tcp_congestion requested=" + want + " effective=" + effective)
+            | None -> ()
+
     /// Re-run the congestion module's init on a live socket (Linux): switch to
     /// `via` and back to `cc`. BBR restarts in STARTUP; cwnd and the connection stay.
     let reinitCongestion (socket: Socket, cc: string, via: string) =
@@ -144,6 +202,14 @@ module SocketTuning =
             with
             | :? SocketException -> false
             | :? ObjectDisposedException -> false
+
+    /// Re-init the algorithm `TBTUN_TCP_CONGESTION` names. A no-op when the setting
+    /// asks for the system default: there is nothing to switch to, and toggling via an
+    /// empty name would only fail. Used by the server's congestion nudge so an A/B arm
+    /// that selects cubic is not silently re-inited back to bbr.
+    let reinitProductCongestion (socket: Socket, via: string) =
+        let cc = requestedCongestion ()
+        if cc = "" then false else reinitCongestion(socket, cc, via)
 
     /// Result of requesting TCP_WINDOW_CLAMP. Applied means setsockopt succeeded;
     /// it does not report the effective or advertised receive window.
@@ -233,9 +299,9 @@ module SocketTuning =
         // fell 7.38 -> 4.77 -> 2.85 Mbit/s while the client's own minrtt stayed
         // at 320-329 ms and cell_loss was zero. BBR is the product requirement;
         // ask the kernel for it and stay silent when the module is absent.
-        if OperatingSystem.IsLinux() then
-            try socket.SetRawSocketOption(6, 13, ReadOnlySpan<byte>(Encoding.ASCII.GetBytes "bbr"))
-            with :? SocketException -> ()
+        // The algorithm comes from `TBTUN_TCP_CONGESTION` (default bbr; `system` keeps
+        // the kernel's own choice), so an A/B bed can name cubic without a rebuild.
+        applyCongestion socket
         let c = Platform.current.Value
         if c.HasTcpNotsentLowat then
             try socket.SetRawSocketOption(6, c.TcpNotsentLowatOption, ReadOnlySpan(BitConverter.GetBytes notsentLowat))

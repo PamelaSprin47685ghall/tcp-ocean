@@ -826,7 +826,7 @@ let private runCore (o: Options) =
                         let s = e.Carrier.SnapshotSocketHealth()
                         for k in 0 .. s.Length - 1 do snaps.Add s.[k]
                     for sk in ccNudge.DueDegraded(now * 1_000_000L, snaps.ToArray(), true) do
-                        SocketTuning.reinitCongestion(sk, "bbr", ccNudgeVia) |> ignore
+                        SocketTuning.reinitProductCongestion(sk, ccNudgeVia) |> ignore
             else
                 let socks = ResizeArray<System.Net.Sockets.Socket>()
                 for e in sessions do
@@ -837,7 +837,7 @@ let private runCore (o: Options) =
                     | ValueSome i when i.DeliveryRate >= 0L -> i.DeliveryRate
                     | _ -> Int64.MaxValue
                 for sk in ccNudge.Due(now * 1_000_000L, socks.ToArray(), score) do
-                    SocketTuning.reinitCongestion(sk, "bbr", ccNudgeVia) |> ignore
+                    SocketTuning.reinitProductCongestion(sk, ccNudgeVia) |> ignore
         match tun with
         | null -> ()
         | t ->

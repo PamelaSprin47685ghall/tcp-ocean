@@ -260,6 +260,15 @@ let ``reinitCongestion keeps the socket on its congestion module`` () =
         Assert.False(SocketTuning.reinitCongestion(c, cc, "reno"))
 
 [<Fact>]
+let ``congestionChoice asks for bbr by default and lets system mean the kernel default`` () =
+    Assert.Equal("bbr", SocketTuning.congestionChoice null)
+    Assert.Equal("bbr", SocketTuning.congestionChoice "")
+    Assert.Equal("bbr", SocketTuning.congestionChoice "  ")
+    Assert.Equal("", SocketTuning.congestionChoice "system")
+    Assert.Equal("", SocketTuning.congestionChoice " DEFAULT ")
+    Assert.Equal("cubic", SocketTuning.congestionChoice " cubic ")
+
+[<Fact>]
 let ``PathRefresher jitter spreads a new session's first refresh over maxAge*(1 +- j)`` () =
     let s = 1_000_000_000L
     let mk j =
