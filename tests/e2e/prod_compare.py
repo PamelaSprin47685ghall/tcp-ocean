@@ -104,13 +104,19 @@ class Selector:
         self.api.put("/proxies/GLOBAL", {"name": node})
         self.global_mode = True
 
-    def restore(self, world_before):
-        """Undo every mutation made by this run. Must run on every exit path."""
+    def restore(self, world_before, local_before=None):
+        """Undo every mutation made by this run. Must run on every exit path.
+
+        Order matters: the world group is restored first so no traffic is still
+        steered into the local group while its node choice is being rewritten.
+        """
         if self.global_mode:
             self.api.patch("/configs", {"mode": "rule"})
             self.global_mode = False
         if world_before is not None:
             self.api.set_selector(self.world_group, world_before)
+        if local_before is not None:
+            self.api.set_selector(self.group, local_before)
 
 
 def _curl_command(transfer, upload_path):
@@ -361,10 +367,18 @@ def main(argv=None):
     def emit(value):
         print(json.dumps(value, sort_keys=True), flush=True)
 
+    def read_selector(group):
+        return api.get_proxy(group).get("now")
+
     try:
-        world_before = api.get_proxy(args.world_group).get("now")
+        world_before = read_selector(args.world_group)
     except Exception as exc:  # noqa: BLE001 - nothing is mutated yet, so fail cleanly
         emit({"event": "preflight_failed", "stage": "read_world_selector", "error": str(exc)})
+        return ctl.EXIT_API_ERROR
+    try:
+        local_before = read_selector(args.group)
+    except Exception as exc:  # noqa: BLE001 - a run that cannot undo its own node choice must not start
+        emit({"event": "preflight_failed", "stage": "read_local_selector", "error": str(exc)})
         return ctl.EXIT_API_ERROR
 
     def interrupted(_signum, _frame):
@@ -380,7 +394,7 @@ def main(argv=None):
         for signum, handler in previous.items():
             signal.signal(signum, handler)
         try:
-            selector.restore(world_before)
+            selector.restore(world_before, local_before)
         except Exception as exc:  # noqa: BLE001 - restoration failure must be loud, not fatal
             emit({"event": "restore_failed", "error": str(exc)})
     emit({"event": "summary",

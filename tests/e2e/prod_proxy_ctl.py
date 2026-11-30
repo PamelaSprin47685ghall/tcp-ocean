@@ -8,8 +8,10 @@ Boundaries this module enforces:
   resolver cannot redirect the call.  ``allow_remote=True`` is an explicit
   escape hatch and gives up that guarantee: the host string reaches the
   resolver as written.
-* Every mutation needs ``--apply``.  Without it the request that would be sent
-  is printed and nothing is opened.
+* Every mutation needs ``--apply``, and it is a TOP-LEVEL option: it must come
+  before the subcommand (``--apply set-selector WORLD MANUAL``, never
+  ``set-selector WORLD MANUAL --apply``, which argparse rejects with exit 2).
+  Without it the request that would be sent is printed and nothing is opened.
 * The secret is read from a file, sent as a bearer token, and never printed.
 * Proxy environment variables are ignored.  A stray ``http_proxy`` would
   otherwise route a loopback API call through a third party and hand it the

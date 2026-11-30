@@ -223,6 +223,30 @@ class SelectorTest(unittest.TestCase):
         selector.restore(None)
         self.assertEqual(api.calls, [])
 
+    def test_restore_undoes_local_node_selection(self):
+        """The leak that two live runs hit: select() rewrites MANUAL and nothing put it back."""
+        api = FakeApi(now_map={"WORLD": "AUTO", "MANUAL": "HND0TCP6", "GLOBAL": "A"})
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        selector.enter_rule_scope()        # WORLD -> MANUAL
+        selector.select("CDG0TBT4")        # MANUAL -> CDG0TBT4
+        self.assertEqual(api.now_map["MANUAL"], "CDG0TBT4")
+        api.calls.clear()
+        selector.restore("AUTO", "HND0TCP6")
+        self.assertEqual(api.now_map["WORLD"], "AUTO")
+        self.assertEqual(api.now_map["MANUAL"], "HND0TCP6")
+        restored = [call[1] for call in api.calls if call[0] == "set_selector"]
+        self.assertEqual(restored, ["WORLD", "MANUAL"])  # traffic stops before the node is rewritten
+
+    def test_restore_leaves_local_untouched_when_unknown(self):
+        api = FakeApi(now_map={"WORLD": "AUTO", "MANUAL": "HND0TCP6", "GLOBAL": "A"})
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        selector.select("CDG0TBT4")
+        api.calls.clear()
+        selector.restore("AUTO")           # local value unknown => do not guess a node
+        self.assertEqual(api.now_map["MANUAL"], "CDG0TBT4")
+        restored = [call[1] for call in api.calls if call[0] == "set_selector"]
+        self.assertEqual(restored, ["WORLD"])
+
 
 class RunTest(unittest.TestCase):
     def test_rule_shadowing_escalates_to_global(self):
