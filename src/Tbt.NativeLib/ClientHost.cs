@@ -81,7 +81,9 @@ internal static class ClientHost
         var carrier = new SessionCarrier(session, bridge, null, null, null, null,
                                         Microsoft.FSharp.Core.FSharpOption<int>.None,
                                         Microsoft.FSharp.Core.FSharpOption<int>.None,
-                                        Microsoft.FSharp.Core.FSharpOption<int>.None);
+                                        Microsoft.FSharp.Core.FSharpOption<int>.None,
+                                        // --rate-group-bdp-exp stays off on the native host.
+                                        Microsoft.FSharp.Core.FSharpOption<bool>.None);
         carrier.AddPath(link0);
         var pending = new ConcurrentQueue<PathLink>();
 

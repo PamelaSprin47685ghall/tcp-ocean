@@ -16,6 +16,35 @@ module SessionCarrierInternals =
         elif renderedData then previous + 1
         else previous
 
+    /// Freshness window of a per-path BDP sample, in ns. refreshHealthAndRank refreshes
+    /// `batch` paths per 50 ms tick and rotates its cursor, so one full sweep of `n` paths
+    /// takes `ticks` ticks. The window is twice that period: a shorter one would
+    /// systematically discard paths that merely wait their turn in the rotation, and a
+    /// hardcoded constant would break as soon as the batch formula changed. No paths,
+    /// no window.
+    let freshnessWindowNs (paths: int) : int64 =
+        if paths <= 0 then 0L
+        else
+            let batch = if paths <= 128 then paths else max 64 (paths / 3)
+            let ticks = (paths + batch - 1) / batch
+            int64 ticks * 2L * 50_000_000L
+
+    /// Sum the capacity BDP (bytes) of the paths whose health sample is fresh enough to use:
+    /// deliveryRate (B/s) times minRtt (us) over 1e6 for samples with a positive rate and
+    /// min RTT whose age (now - SampledNs) lies in [0, window]. A negative age (clock stepped
+    /// back) and an age beyond the window (clock jumped forward or the path stopped being
+    /// sampled) are both excluded; a 0 here leaves the group cap on its plain product. Reads
+    /// a published snapshot, so it allocates nothing.
+    let freshBdpSumFromSnap (nowNs: int64) (windowNs: int64) (snap: struct (uint16 * PathHealth)[]) : int64 =
+        let mutable sum = 0.0
+        for i in 0 .. snap.Length - 1 do
+            let struct (_, h) = snap.[i]
+            if h.Valid && h.RateValid && h.DeliveryRate > 0L && h.MinRttUs > 0u then
+                let age = nowNs - h.SampledNs
+                if age >= 0L && age <= windowNs then
+                    sum <- sum + float h.DeliveryRate * float h.MinRttUs / 1e6
+        int64 sum
+
 // A finite overload set avoids a nullable constraint-solver slowdown in Describe.
 // Each overload delegates to the matching StringBuilder overload without changing formatting.
 [<AutoOpen>]
@@ -38,7 +67,8 @@ module private DescribeBuilderExtensions =
 /// those cells even if a hole still sits at the frontier. Inflight stays
 /// custody-based so a hole cannot shrink the 1.25 BDP cap. Not kernel TCP ACK:
 /// the kernel can ACK while the server decoder lags.
-type private SessionRateMember(session: Session, frameOf: unit -> int, uniqueOut: unit -> int64, wireOut: unit -> int64) =
+type private SessionRateMember(session: Session, frameOf: unit -> int, uniqueOut: unit -> int64, wireOut: unit -> int64,
+                               bdpOf: unit -> int64) =
     let mutable lastAck = 0UL
     let mutable lastSeen = 0UL
     let mutable lastNs = 0L
@@ -63,6 +93,9 @@ type private SessionRateMember(session: Session, frameOf: unit -> int, uniqueOut
                 lastSeen <- session.Tx.PeerSeenHi
                 lastNs <- session.Clock.NowNs()
             lastNs
+        /// Summed per-path capacity BDP (bytes) from the carrier's ranking rebuild;
+        /// 0 while --rate-group-bdp-exp is off.
+        member _.BdpBytes = bdpOf()
 
 /// The live path set, published as immutable snapshots.
 ///
@@ -228,9 +261,12 @@ type private PathLiveness =
 [<Sealed>]
 type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tupleMbit: float,
                     ?rxChannel: RxChannel, ?asyncIo: AsyncPollerGroup, ?gatePass2: int, ?txSlots: int,
-                    ?minActivePaths: int) =
+                    ?minActivePaths: int, ?rateGroupBdpExp: bool) =
     let pace = defaultArg uplinkPace false
     let tupleMbit = defaultArg tupleMbit 0.0
+    /// P2 experiment (--rate-group-bdp-exp). Off by default: `Cwnd` then uses the
+    /// pre-experiment formula and `pathBdpSum` stays 0.
+    let bdpExp = defaultArg rateGroupBdpExp false
     let gatePass2 = defaultArg gatePass2 SocketTuning.GatePass2Limit
     let txSlots = SocketTuning.txSlotsFor (defaultArg txSlots 16)
     let channel = rxChannel
@@ -248,6 +284,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let mutable pathSockets: System.Net.Sockets.Socket[] = Array.Empty<System.Net.Sockets.Socket>()
     /// Cached per-path health snapshots published by the owning thread for PathRefresher / CcNudge.
     let mutable pathHealthSnap: struct (uint16 * PathHealth)[] = Array.Empty()
+    /// Sum of per-path capacity BDPs (bytes) from the last ranking rebuild: the P2
+    /// experiment's alternative in-flight bound. 0 means no estimate, or the switch is off.
+    let mutable pathBdpSum = 0L
     let mutable socketHealthSnap: struct (System.Net.Sockets.Socket * PathHealth)[] = Array.Empty()
     /// Indices into `paths` ordered from healthiest to worst. Rebuilt on path change
     /// and on each periodic health refresh (never per frame).
@@ -430,6 +469,11 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let keys = Array.zeroCreate<struct (int * int64 * int)> n
         let pSnap = Array.zeroCreate<struct (uint16 * PathHealth)> n
         let sSnap = ResizeArray<struct (System.Net.Sockets.Socket * PathHealth)>(n)
+        // P2 experiment (--rate-group-bdp-exp). With the switch off, pathBdpSum is written as
+        // 0, so `Cwnd` keeps its pre-experiment formula. The freshness window and the per-path
+        // sum live in SessionCarrierInternals so they are unit-testable without a live carrier;
+        // the sum reads the published snapshot, so it allocates nothing, and with bdpExp off it
+        // is not even called.
         for i in 0 .. n - 1 do
             let p = live.[i]
             let h = healthOf p
@@ -442,6 +486,11 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             | :? PathLink as l -> sSnap.Add(struct (l.Socket, h))
             | :? AsyncPathLink as l -> sSnap.Add(struct (l.Socket, h))
             | _ -> ()
+        pathBdpSum <-
+            if bdpExp then
+                SessionCarrierInternals.freshBdpSumFromSnap
+                    (session.Clock.NowNs()) (SessionCarrierInternals.freshnessWindowNs n) pSnap
+            else 0L
         if n > 1 then
             System.Array.Sort(keys, System.Comparison(fun (struct (ta, ra, ia)) (struct (tb, rb, ib)) ->
                 let c1 = compare ta tb
@@ -583,8 +632,10 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// First successfully rendered DATA/initial PARITY bytes on charged submissions.
     /// Repeated DATA and BOOSTER copies remain in wireOut, not uniqueOut.
     let mutable uniqueOut = 0L
-    let group = RateGroup(session.Clock)
-    let member' = SessionRateMember(session, (fun () -> session.FrameLength), (fun () -> uniqueOut), (fun () -> wireOut))
+    let group = RateGroup(session.Clock, rateGroupBdpExp = bdpExp)
+    let member' =
+        SessionRateMember(session, (fun () -> session.FrameLength), (fun () -> uniqueOut), (fun () -> wireOut),
+                          (fun () -> pathBdpSum))
     let mutable samplePrimed = false
     do
         if pace then

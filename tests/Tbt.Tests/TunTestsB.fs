@@ -11,12 +11,15 @@ open Tbt.Tests.TunTests
 type private FakeMember() =
     member val Inflight = 0 with get, set
     member val Delivered = 0L with get, set
+    /// Own capacity BDP, 0 = no estimate. Default 0 keeps these cap tests byte-exact.
+    member val Bdp = 0L with get, set
     interface IRateMember with
         member m.Inflight = m.Inflight
         member m.Delivered = m.Delivered
         member _.CopyEstimate = 0L
         member _.MinRttNs = 40_000_000L
         member _.LastDeliveredNs = 0L
+        member m.BdpBytes = m.Bdp
 
 [<Fact>]
 let ``rate group: after startup the in-flight cap is 1.25 BDP, not 2`` () =

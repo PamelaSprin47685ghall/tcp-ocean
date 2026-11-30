@@ -15,12 +15,15 @@ type private Member(rtt: int64) =
     member val Delivered = 0L with get, set
     member val Copies = 0L with get, set
     member val LastDelivered = 0L with get, set
+    /// Own capacity BDP, 0 = no estimate (the group ignores it unless the experiment is on).
+    member val Bdp = 0L with get, set
     interface IRateMember with
         member m.Inflight = m.Inflight
         member m.Delivered = m.Delivered
         member m.CopyEstimate = m.Copies
         member _.MinRttNs = rtt
         member m.LastDeliveredNs = m.LastDelivered
+        member m.BdpBytes = m.Bdp
 
 /// Supply measured rounds to the real controller; this is not a link simulation.
 type private Rounds(rateMbit: float, rttMs: int, paths: int) =
@@ -411,3 +414,184 @@ let ``after an ACK-only direction, per-ACK samples fill the pipe sooner than int
     Assert.True(fast > 0 && slow > 0)
     // The interval sampler applies a rate one sample late; per-ACK samples (BBR) at once.
     Assert.True(float fast <= 0.9 * float slow, sprintf "per-ACK %d ms vs interval %d ms" fast slow)
+
+// ---------------------------------------------------------------------------------------------
+// --rate-group-bdp-exp: an experimental, off-by-default cap. When on, the group holds the sum
+// of the members' own capacity BDPs instead of only the shared min-RTT product. When off, the
+// cap is byte-exact the old product. Each expected value is derived from the group's own
+// reported Bandwidth / MinRttNs / phase, not from a predicted sample, so the assertion pins the
+// max(base, sum) relationship rather than a number that would drift with the rate filter.
+// ---------------------------------------------------------------------------------------------
+
+/// The gain Cwnd uses for the current phase: startup is 2.885, every steady phase is 1.25.
+let private startupGain (group: RateGroup) = if group.InStartup then 2.885 else 1.25
+
+/// Feed `samples` rounds of `delivered` bytes from every member listed, so the group's rate and
+/// min RTT are established and it stays in startup (no backlog/limited flag, so no full pipe).
+let private prime (clock: Clock) (group: RateGroup) (members: Member list) (delivered: int) (samples: int) =
+    for _ in 1 .. samples do
+        clock.Now <- clock.Now + 40_000_000L
+        for m in members do
+            m.Delivered <- m.Delivered + int64 delivered
+            m.LastDelivered <- clock.Now
+        group.OnSent (delivered * members.Length)
+        group.Service clock.Now
+
+[<Fact>]
+let ``the experiment raises the cap to the sum of the members' own BDPs`` () =
+    let L = 1415
+    let clock = Clock()
+    let group = RateGroup(clock, rateGroupBdpExp = true)
+    let fast = Member(40_000_000L)   // the group's min RTT
+    let slow = Member(400_000_000L)  // long RTT, but its own capacity estimate
+    slow.Bdp <- 40_000_000L          // 40 MB of its own capacity
+    group.Add fast
+    group.Add slow
+    prime clock group [ fast; slow ] 5_000_000 4
+    let g = startupGain group
+    let baseTerm = g * group.Bandwidth * float group.MinRttNs
+    let sumTerm = g * float slow.Bdp
+    // The estimate path must actually dominate; otherwise this only re-tests the product.
+    Assert.True(sumTerm > baseTerm, sprintf "sum %.0f vs base %.0f" sumTerm baseTerm)
+    let expected = sumTerm + 4.0 * float L
+    Assert.InRange(float (group.Cwnd L), expected * 0.999, expected * 1.001)
+
+[<Fact>]
+let ``with the experiment off a member BDP never moves the cap`` () =
+    let L = 1415
+    // A real estimate on the member must not change the cap while the experiment is off:
+    // two groups with identical inputs, one member reporting 40 MB of capacity and one 0,
+    // must produce the exact same integer cwnd.
+    let clockBdp = Clock()
+    let withBdp = RateGroup(clockBdp)        // default: off
+    let mBdp = Member(40_000_000L)
+    mBdp.Bdp <- 40_000_000L
+    withBdp.Add mBdp
+    prime clockBdp withBdp [ mBdp ] 5_000_000 4
+
+    let clockZero = Clock()
+    let withoutBdp = RateGroup(clockZero)    // default: off
+    let mZero = Member(40_000_000L)          // same RTT, Bdp stays 0
+    withoutBdp.Add mZero
+    prime clockZero withoutBdp [ mZero ] 5_000_000 4
+
+    Assert.Equal(withoutBdp.Cwnd L, withBdp.Cwnd L)
+    // And it is the plain product, not the sum: the off group ignores the 40 MB estimate.
+    Assert.Equal(int (startupGain withBdp * withBdp.Bandwidth * float withBdp.MinRttNs) + 4 * L, withBdp.Cwnd L)
+
+[<Fact>]
+let ``with the experiment on but no member estimate the cap is the plain product`` () =
+    let L = 1415
+    // Experiment on, but no member reports an estimate: cachedBdpSum stays 0, so the cap is
+    // the plain product, byte-for-byte the same as the experiment off with the same inputs.
+    let clockOn = Clock()
+    let on = RateGroup(clockOn, rateGroupBdpExp = true)
+    let mOn = Member(40_000_000L)            // Bdp stays 0
+    on.Add mOn
+    prime clockOn on [ mOn ] 5_000_000 4
+
+    let clockOff = Clock()
+    let off = RateGroup(clockOff)            // default: off
+    let mOff = Member(40_000_000L)
+    off.Add mOff
+    prime clockOff off [ mOff ] 5_000_000 4
+
+    Assert.Equal(off.Cwnd L, on.Cwnd L)
+    // The plain product, exactly: int(raw) + 4 frames, no sum term.
+    Assert.Equal(int (startupGain on * on.Bandwidth * float on.MinRttNs) + 4 * L, on.Cwnd L)
+
+[<Fact>]
+let ``a stalled member with no estimate does not inflate the cap`` () =
+    let L = 1415
+    let clock = Clock()
+    let group = RateGroup(clock, rateGroupBdpExp = true)
+    let live = Member(40_000_000L)
+    let stalled = Member(400_000_000L) // long RTT, Bdp stays 0, delivers nothing
+    live.Bdp <- 40_000_000L
+    group.Add live
+    group.Add stalled
+    prime clock group [ live ] 5_000_000 4   // only the live path advances
+    // The stalled path's 400 ms RTT must never become the group min RTT in the product.
+    Assert.Equal(40_000_000L, group.MinRttNs)
+    let g = startupGain group
+    let baseTerm = g * group.Bandwidth * float group.MinRttNs
+    let sumTerm = g * float live.Bdp
+    Assert.True(sumTerm > baseTerm, sprintf "sum %.0f vs base %.0f" sumTerm baseTerm)
+    let expected = sumTerm + 4.0 * float L
+    Assert.InRange(float (group.Cwnd L), expected * 0.999, expected * 1.001)
+
+[<Fact>]
+let ``a backwards clock jump never drives the experimental cap negative or past the clamp`` () =
+    let L = 1415
+    let clock = Clock()
+    let group = RateGroup(clock, rateGroupBdpExp = true)
+    let m = Member(40_000_000L)
+    m.Bdp <- 40_000_000L
+    group.Add m
+    prime clock group [ m ] 5_000_000 4
+    let before = group.Cwnd L
+    // A 5 s backwards jump makes every age negative. Cwnd reads cached terms only, so the cap
+    // must stay exactly what it was, inside [4 fl, clamp + 4 fl] and never negative.
+    clock.Now <- clock.Now - 5_000_000_000L
+    let after = group.Cwnd L
+    Assert.True(after >= 4 * L, sprintf "cwnd %d" after)
+    Assert.True(after <= 268_435_456 + 4 * L, sprintf "cwnd %d" after)
+    Assert.Equal(before, after)
+
+// ---------------------------------------------------------------------------------------------
+// Freshness contract for the experiment's per-path BDP accumulation. These pin the two pure
+// functions SessionCarrier.rebuildRanking calls to fill pathBdpSum (the bdpOf closure that
+// feeds SessionRateMember.BdpBytes):
+//   SessionCarrierInternals.freshBdpSumFromSnap : nowNs -> windowNs -> struct(uint16 * PathHealth)[] -> int64
+//     sums deliveryRate*minRttUs/1e6 over samples with a positive rate and min RTT whose age
+//     (now - SampledNs) is in [0, window]; a stale, future, invalid or zero sample adds nothing.
+//   SessionCarrierInternals.freshnessWindowNs : pathCount -> int64
+//     the freshness window = 2 x ceil(n/batch) x 50 ms, batch = if n<=128 then n else max 64 (n/3).
+// The window must cover the full refresh cycle: per-path timestamps are recorded when the
+// health sample is taken, and a batched refresh (256 paths over several ticks) means a path
+// not yet re-read this tick still carries a fresh-enough sample.
+// ---------------------------------------------------------------------------------------------
+
+/// A fresh, valid health sample with positive rate and min RTT; the age is set by the caller.
+let private fresh (sampledNs: int64) (rate: int64) (rttUs: uint32) =
+    { PathHealth.unknown with
+        SampledNs = sampledNs
+        DeliveryRate = rate
+        MinRttUs = rttUs
+        Valid = true
+        RateValid = true }
+
+[<Fact>]
+let ``fresh BDP sum includes only fresh, valid, positive samples`` () =
+    let now = 1_000_000_000L
+    let window = 100_000_000L
+    let rate = 1_000_000L   // B/s
+    let rttUs = 40_000u
+    let snap =
+        [| struct (1us, fresh (now - 10_000_000L) rate rttUs)                        // fresh -> 1e6*4e4/1e6 = 40_000 B
+           struct (2us, fresh (now - 200_000_000L) rate rttUs)                       // older than the window
+           struct (3us, fresh (now + 5_000_000L) rate rttUs)                         // future: negative age
+           struct (4us, fresh (now - 10_000_000L) 0L rttUs)                          // no delivery rate
+           struct (5us, fresh (now - 10_000_000L) rate 0u)                           // no min RTT
+           struct (6us, { fresh (now - 10_000_000L) rate rttUs with Valid = false }) |] // invalid sample
+    Assert.Equal(40_000L, SessionCarrierInternals.freshBdpSumFromSnap now window snap)
+
+[<Fact>]
+let ``fresh BDP sum admits the exact sample instant and drops one nanosecond past the window`` () =
+    let now = 1_000_000_000L
+    let exact = [| struct (1us, fresh now 1_000_000L 40_000u) |]
+    Assert.Equal(40_000L, SessionCarrierInternals.freshBdpSumFromSnap now 0L exact)
+    let past = [| struct (1us, fresh (now - 100_000_001L) 1_000_000L 40_000u) |]
+    Assert.Equal(0L, SessionCarrierInternals.freshBdpSumFromSnap now 100_000_000L past)
+
+[<Fact>]
+let ``freshness window covers a full refresh cycle and grows with the path count`` () =
+    let w128 = SessionCarrierInternals.freshnessWindowNs 128
+    let w129 = SessionCarrierInternals.freshnessWindowNs 129
+    let w256 = SessionCarrierInternals.freshnessWindowNs 256
+    // n <= 128 refreshes in a single 50 ms tick: 2 x 50 ms.
+    Assert.Equal(100_000_000L, w128)
+    // A larger set refreshes in batches; the window must cover at least one full cycle.
+    Assert.True(w129 >= 100_000_000L, sprintf "w129 %d" w129)
+    Assert.True(w256 > w128, sprintf "w256 %d vs w128 %d" w256 w128)
+    Assert.True(w256 >= 300_000_000L, sprintf "w256 %d" w256)

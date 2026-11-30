@@ -1285,6 +1285,13 @@ type TunPath(output: ITunOutput, counters: TunCounters, localIp: uint32, localPo
         member _.CopyEstimate = copyEstimate
         member _.MinRttNs = minRttNs
         member _.LastDeliveredNs = deliveredNs
+        // This path's own capacity estimate for the group's --rate-group-bdp-exp cap:
+        // bottleneck bandwidth (bytes/ns, this path's BtlBw estimate) times its min RTT (ns).
+        // A demoted path takes no new frames, so it adds no capacity, as with Inflight above.
+        // Clamped like the group product; 0 whenever the inputs are not a real estimate.
+        member _.BdpBytes =
+            if demoted || btlBw <= 0.0 || minRttNs <= 0L || minRttNs = Int64.MaxValue then 0L
+            else int64 (min 268_435_456.0 (btlBw * float minRttNs))
 
     interface IPath with
         member _.PathId with get () = pathId and set v = pathId <- v

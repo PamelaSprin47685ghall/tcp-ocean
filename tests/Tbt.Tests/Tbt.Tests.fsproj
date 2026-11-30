@@ -50,5 +50,6 @@
     <ProjectReference Include="../../src/Tbt.Crypto/Tbt.Crypto.fsproj" />
     <ProjectReference Include="../../src/Tbt.Session/Tbt.Session.fsproj" />
     <ProjectReference Include="../../src/Tbt.Carrier.Core/Tbt.Carrier.Core.fsproj" />
+    <ProjectReference Include="../../src/Tbt.Carrier/Tbt.Carrier.fsproj" />
   </ItemGroup>
 </Project>

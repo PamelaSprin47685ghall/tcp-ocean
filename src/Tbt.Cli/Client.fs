@@ -177,6 +177,9 @@ let private runCore (o: Options) =
         let statsTag = " session_tag=" + sessionTag p.Keys.SessionId
         bridge.Attach session
         let pace = o.Int("uplink-pace", 0) <> 0
+        // Experimental: bound the session rate group's in-flight window by the summed
+        // per-path capacity BDP. Off by default (see --rate-group-bdp-exp).
+        let bdpExp = o.Int("rate-group-bdp-exp", 0) <> 0
         let tupleMbit = if pace then max 0.0 (o.Float("tuple-mbit", 0.0)) else 0.0
         let gatePass2 = max 4096 (o.Int("gate-pass2", SocketTuning.GatePass2Limit))
         let rxChannel = if asyncMode then Some (new RxChannel()) else None
@@ -194,7 +197,8 @@ let private runCore (o: Options) =
                 pathCount
         let carrier = SessionCarrier(session, bridge, uplinkPace=pace, tupleMbit=tupleMbit,
                                      ?rxChannel=rxChannel, ?asyncIo=ioGroup, gatePass2=gatePass2,
-                                     txSlots=txSlots, minActivePaths=max 1 requestedMin)
+                                     txSlots=txSlots, minActivePaths=max 1 requestedMin,
+                                     rateGroupBdpExp=bdpExp)
         carrier.KeepAlive <-
             Some (fun () ->
                 not (isNull (box poolRef)) && not session.Closed

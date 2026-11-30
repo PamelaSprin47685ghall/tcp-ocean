@@ -24,9 +24,18 @@ type IRateMember =
     abstract MinRttNs: int64
     /// Last time the member delivered anything (cumulative ACK or SACK).
     abstract LastDeliveredNs: int64
+    /// This path's own capacity estimate in bytes: bottleneck bandwidth times this path's
+    /// min RTT. 0 means no estimate, and the group ignores the member. The group adds these
+    /// only under --rate-group-bdp-exp, to bound itself by the real sum of the heterogeneous
+    /// paths' capacity instead of the slowest path's BDP.
+    abstract BdpBytes: int64
 
 [<Sealed>]
-type RateGroup(clock: IClock) =
+type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
+    /// Experiment, off by default: widen the group cap to the sum of the members' own
+    /// capacity BDPs. Off leaves the cap on the shared min RTT and rate, byte-exact the
+    /// pre-experiment behavior.
+    let bdpExp = defaultArg rateGroupBdpExp false
     // Compact array, scanned by index: a F#/List enumerator was 10% of 256-path CPU
     // (MoveNext) on top of the walk itself. Service stays one O(n) pass per round.
     let mutable members = Array.zeroCreate<IRateMember> 16
@@ -103,6 +112,9 @@ type RateGroup(clock: IClock) =
     let mutable cachedDelivered = 0L
     let mutable cachedCopies = 0L
     let mutable cachedLastDelivered = Int64.MinValue / 2L
+    /// Sum of the members' capacity BDPs from the last scan, 0 when the experiment is off
+    /// or no member has an estimate. A 0 here keeps Cwnd on the shared min-RTT product.
+    let mutable cachedBdpSum = 0L
     /// Bytes charged by OnSent since the last scan. A member reports its own in-flight
     /// counter only when scanned, so the group adds what it put on the wire after the
     /// snapshot instead of walking every path for each frame.
@@ -120,6 +132,7 @@ type RateGroup(clock: IClock) =
         let mutable d = 0L
         let mutable c = 0L
         let mutable last = Int64.MinValue / 2L
+        let mutable b = 0L
         for i in 0 .. memberCount - 1 do
             let m = members.[i]
             // A negative member value (only a clock-jump artefact) must not drive the group cwnd below 0.
@@ -128,11 +141,17 @@ type RateGroup(clock: IClock) =
             d <- d + m.Delivered
             c <- c + m.CopyEstimate
             if m.LastDeliveredNs > last then last <- m.LastDeliveredNs
+            // Only under the experiment, and only from a positive estimate: a path with none
+            // adds nothing. With the experiment off b stays 0 and Cwnd is unchanged.
+            if bdpExp then
+                let bm = m.BdpBytes
+                if bm > 0L then b <- b + bm
         cachedMinRtt <- r
         cachedInflight <- n
         cachedDelivered <- d
         cachedCopies <- c
         cachedLastDelivered <- last
+        cachedBdpSum <- b
         lastScanNs <- clock.NowNs()
         sentSinceScan <- 0L
 
@@ -240,7 +259,11 @@ type RateGroup(clock: IClock) =
         // enormous cwnd before the first delivery sample (PaceTests: 4 frames expected).
         if rtt <= 0L || rtt = Int64.MaxValue || bw <= 0.0 then 4 * frameLength
         else
-            let raw = g * bw * float rtt
+            let baseBdp = g * bw * float rtt
+            // Experiment: when the members report their own capacity BDPs, hold the sum of
+            // them rather than only the slowest path's. cachedBdpSum stays 0 with the
+            // experiment off, so raw is byte-exact the plain product.
+            let raw = if cachedBdpSum > 0L then max baseBdp (g * float cachedBdpSum) else baseBdp
             let bounded =
                 if Double.IsNaN raw then 0.0
                 elif Double.IsPositiveInfinity raw then 268_435_456.0

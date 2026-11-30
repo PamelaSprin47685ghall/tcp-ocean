@@ -309,6 +309,9 @@ let private runCore (o: Options) =
     // the bottleneck. Direction-neutral: the client has the same switch as
     // --uplink-pace.
     let pace = o.Int("pace", 0) <> 0
+    // Experimental: bound the group's in-flight window by the summed per-path capacity
+    // BDP. Off by default; the client counterpart is --rate-group-bdp-exp.
+    let bdpExp = o.Int("rate-group-bdp-exp", 0) <> 0
     // Pass-2 write-gate queue per path. The default stays SocketTuning.GatePass2Limit;
     // the switch exists so a smaller queue can be compared as one variable.
     let gatePass2 = max 4096 (o.Int("gate-pass2", SocketTuning.GatePass2Limit))
@@ -511,7 +514,7 @@ let private runCore (o: Options) =
                     maxPaths
             let carrier = SessionCarrier(session, bridge, uplinkPace = pace, ?rxChannel = channel, ?asyncIo = ioGroup,
                                          gatePass2 = gatePass2, txSlots = txSlots,
-                                         minActivePaths = max 1 requestedMin)
+                                         minActivePaths = max 1 requestedMin, rateGroupBdpExp = bdpExp)
             carrier.NoPathGraceNs <- noPathGraceNs
             link.PathId <- 0us
             reply link a.Reply

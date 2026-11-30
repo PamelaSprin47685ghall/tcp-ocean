@@ -83,12 +83,15 @@ type Mem() =
     member val CopiesV = 0L with get, set
     member val MinRttV = 400_000_000L with get, set
     member val LastNsV = 0L with get, set
+    /// Own capacity BDP, 0 = no estimate. Default 0 keeps every existing assertion byte-exact.
+    member val BdpV = 0L with get, set
     interface IRateMember with
         member m.Inflight = m.InflightV
         member m.Delivered = m.DeliveredV
         member m.CopyEstimate = m.CopiesV
         member m.MinRttNs = m.MinRttV
         member m.LastDeliveredNs = m.LastNsV
+        member m.BdpBytes = m.BdpV
 
 [<Fact>]
 let ``RateGroup before the first sample caps cwnd at 4 frames`` () =
