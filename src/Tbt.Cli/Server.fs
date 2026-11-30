@@ -312,6 +312,9 @@ let private runCore (o: Options) =
     // Experimental: bound the group's in-flight window by the summed per-path capacity
     // BDP. Off by default; the client counterpart is --rate-group-bdp-exp.
     let bdpExp = o.Int("rate-group-bdp-exp", 0) <> 0
+    // Experimental: once a per-path policer is inferred, allow past the aggregate window.
+    // Off by default; the aggregate window is the only burst-queue limiter across tuples.
+    let policedPass = o.Int("policed-passthrough", 0) <> 0
     // Pass-2 write-gate queue per path. The default stays SocketTuning.GatePass2Limit;
     // the switch exists so a smaller queue can be compared as one variable.
     let gatePass2 = max 4096 (o.Int("gate-pass2", SocketTuning.GatePass2Limit))
@@ -514,7 +517,8 @@ let private runCore (o: Options) =
                     maxPaths
             let carrier = SessionCarrier(session, bridge, uplinkPace = pace, ?rxChannel = channel, ?asyncIo = ioGroup,
                                          gatePass2 = gatePass2, txSlots = txSlots,
-                                         minActivePaths = max 1 requestedMin, rateGroupBdpExp = bdpExp)
+                                         minActivePaths = max 1 requestedMin, rateGroupBdpExp = bdpExp,
+                                         policedPassthrough = policedPass)
             carrier.NoPathGraceNs <- noPathGraceNs
             link.PathId <- 0us
             reply link a.Reply

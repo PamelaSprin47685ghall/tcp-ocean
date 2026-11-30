@@ -9,6 +9,7 @@
     <Compile Include="../Tbt.Carrier/Path.fs" Link="Path.fs" />
     <Compile Include="../Tbt.Carrier/Packet.fs" Link="Packet.fs" />
     <Compile Include="../Tbt.Carrier/RateGroup.fs" Link="RateGroup.fs" />
+    <Compile Include="../Tbt.Carrier/WidenObserver.fs" Link="WidenObserver.fs" />
     <Compile Include="../Tbt.Carrier/PathPool.fs" Link="PathPool.fs" />
     <Compile Include="../Tbt.Carrier/PathRefresher.fs" Link="PathRefresher.fs" />
   </ItemGroup>

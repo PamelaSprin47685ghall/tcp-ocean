@@ -261,12 +261,18 @@ type private PathLiveness =
 [<Sealed>]
 type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tupleMbit: float,
                     ?rxChannel: RxChannel, ?asyncIo: AsyncPollerGroup, ?gatePass2: int, ?txSlots: int,
-                    ?minActivePaths: int, ?rateGroupBdpExp: bool) =
+                    ?minActivePaths: int, ?rateGroupBdpExp: bool, ?policedPassthrough: bool) =
     let pace = defaultArg uplinkPace false
     let tupleMbit = defaultArg tupleMbit 0.0
     /// P2 experiment (--rate-group-bdp-exp). Off by default: `Cwnd` then uses the
     /// pre-experiment formula and `pathBdpSum` stays 0.
     let bdpExp = defaultArg rateGroupBdpExp false
+    /// Experimental (--policed-passthrough). Off by default: the session aggregate window
+    /// gates traffic exactly as before. When a per-path policer is inferred, turning this
+    /// on lets `groupAllows` bypass the aggregate window for that session (per-path gates
+    /// still apply). Kept behind a switch because the aggregate window is the only limiter
+    /// on burst queueing across five-tuples; its p99 effect is not yet measured.
+    let policedPass = defaultArg policedPassthrough false
     let gatePass2 = defaultArg gatePass2 SocketTuning.GatePass2Limit
     let txSlots = SocketTuning.txSlotsFor (defaultArg txSlots 16)
     let channel = rxChannel
@@ -287,6 +293,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// Sum of per-path capacity BDPs (bytes) from the last ranking rebuild: the P2
     /// experiment's alternative in-flight bound. 0 means no estimate, or the switch is off.
     let mutable pathBdpSum = 0L
+    /// Widen observer: infers whether adding paths raised delivered goodput, so the
+    /// expansion gate stops widening on a shared bottleneck and releases on a policer.
+    /// Owner-thread only; reads the group's delivered-measured goodput (never inflight).
+    /// With the group unpaced there are no samples, so it stays Inconclusive and the
+    /// gate keeps its previous "never Physical" behaviour.
+    let widenObserver = WidenObserver(fun () -> session.Clock.NowNs())
     let mutable socketHealthSnap: struct (System.Net.Sockets.Socket * PathHealth)[] = Array.Empty()
     /// Indices into `paths` ordered from healthiest to worst. Rebuilt on path change
     /// and on each periodic health refresh (never per frame).
@@ -445,7 +457,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 validN <- validN + 1
                 if h.MinRttUs > 0u && h.RttUs >= h.MinRttUs * 3u / 2u && h.RetransRate >= 0.02 then
                     inflated <- inflated + 1
-        let hint, _ = PathClass.sessionHint kinds inflated validN None
+        let hint, _ = PathClass.sessionHint kinds inflated validN widenObserver.Hint
         sessionKind <- hint
         System.Threading.Volatile.Write(&classSnap, verdicts)
 
@@ -636,6 +648,16 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let member' =
         SessionRateMember(session, (fun () -> session.FrameLength), (fun () -> uniqueOut), (fun () -> wireOut),
                           (fun () -> pathBdpSum))
+    let mutable lastWidenSeq = -1L
+    /// Feed the widen observer at most once per closed sample and advance its reopen
+    /// clock. Owner thread only; one int64 compare per service round, no allocation.
+    /// Called only under `pace`, where the group actually closes samples.
+    let feedWiden (now: int64) =
+        let seq = group.SampleSeq
+        if seq > lastWidenSeq then
+            lastWidenSeq <- seq
+            widenObserver.OnSample(now, seq, group.Goodput, group.LastSampleInformed, group.MinRttNs)
+        widenObserver.Tick(now)
     let mutable samplePrimed = false
     do
         if pace then
@@ -726,7 +748,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let groupAllows (fl: int) (repair: bool) (bulk: bool) =
         // A policer is not a shared pipe. The aggregate window would back off the
         // whole session because one tuple is shaped. Per-path gates still apply.
-        if sessionKind = PathKind.Policed then true
+        // Behind --policed-passthrough (default off): the aggregate window is the only
+        // limiter on burst queueing across five-tuples, so bypassing it is an experiment.
+        if policedPass && sessionKind = PathKind.Policed then true
         elif repair then
             if group.Ready && group.TryTakeRepair(fl, fl) then true
             else not group.Ready && uniqueInflight fl <= startupCap fl
@@ -1088,9 +1112,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 // note at the skip branch.
                 // A shared bottleneck does not get more paths. Extra tuples would queue
                 // at the same pipe. A policer does not set this hint, so it can still widen.
-                if pass = 1 && sessionKind <> PathKind.Physical && not expanded && scanLimit < n && budget > 0 && not idle && (activeSaturated || beginBlockedAll) then
+                if pass = 1 && (sessionKind <> PathKind.Physical || widenObserver.Probation) && not expanded && scanLimit < n && budget > 0 && not idle && (activeSaturated || beginBlockedAll) then
                     let prevLimit = scanLimit
                     scanLimit <- n
+                    // Start a post-widen goodput window so the observer can tell whether this
+                    // widen bought throughput (a policer) or not (a shared pipe).
+                    widenObserver.OnWiden(session.Clock.NowNs())
                     beginBlockedAll <- false
                     if weighted then
                         for k in prevLimit .. n - 1 do
@@ -1597,6 +1624,30 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
               .AppendValue(" pace_full_rounds=").AppendValue(group.FullPipeRounds)
               .AppendValue(" pace_app_rounds=").AppendValue(group.AppLimitedRounds)
               .AppendValue(" pace_repair_kib=").AppendValue(group.RepairBytes / 1024L) |> ignore
+        // Widen classification: whether adding paths raised delivered goodput. Testbed
+        // readouts; always present so a bed can falsify the verdict without a new logger.
+        let classStr =
+            match sessionKind with
+            | PathKind.Physical -> "Physical"
+            | PathKind.Policed -> "Policed"
+            | PathKind.Mixed -> "Mixed"
+            | _ -> "Unknown"
+        let hintStr =
+            match widenObserver.Hint with
+            | None -> "none"
+            | Some true -> "true"
+            | Some false -> "false"
+        let evStr =
+            match widenObserver.Evidence with
+            | WidenEvidence.Inconclusive -> "Inconclusive"
+            | WidenEvidence.Raised -> "Raised"
+            | WidenEvidence.Stalled -> "Stalled"
+        sb.AppendValue(" class=").AppendValue(classStr)
+          .AppendValue(" hint=").AppendValue(hintStr)
+          .AppendValue(" ev=").AppendValue(evStr)
+          .AppendValue(" stalls=").AppendValue(widenObserver.StallsInARow)
+          .AppendValue(" prob=").AppendValue(if widenObserver.Probation then 1 else 0)
+          .AppendValue(" widens=").AppendValue(widenObserver.Widens) |> ignore
         // DATA seal counts partition into first/retry. Repair first/repeat are a
         // subset of DATA seals; repair-first-data-first is a subset of repair-first.
         // Parity counts equations, not individual source slots. None imply delivery.
@@ -1874,7 +1925,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             elif not session.WantsToSend then false
             else
                 let fl = session.FrameLength
-                group.Service(session.Clock.NowNs())
+                let now = session.Clock.NowNs()
+                group.Service(now)
+                feedWiden now
                 groupAllows fl false false || groupAllows fl true false
         // Index a snapshot rather than `for link in paths`: a `for` over the published set binds
         // the struct enumerator, and if the compiler ever falls back to the boxed interface the
@@ -1982,7 +2035,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let mutable progress = true
         if pace then
             primeSample ()
-            group.Service(session.Clock.NowNs())
+            let now = session.Clock.NowNs()
+            group.Service(now)
+            feedWiden now
         let mutable backlogNoted = false
         while remaining > 0 && passes < 64 && progress do
             let before = bridge.ReadBytes

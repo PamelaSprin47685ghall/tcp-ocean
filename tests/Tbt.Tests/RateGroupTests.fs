@@ -595,3 +595,26 @@ let ``freshness window covers a full refresh cycle and grows with the path count
     Assert.True(w129 >= 100_000_000L, sprintf "w129 %d" w129)
     Assert.True(w256 > w128, sprintf "w256 %d vs w128 %d" w256 w128)
     Assert.True(w256 >= 300_000_000L, sprintf "w256 %d" w256)
+
+/// The widen observer reads a closed sample's sequence and whether it was informed.
+/// A backlogged, un-limited delivery round is informed; an outage sample is not.
+/// `RateGroup.Add` already calls `restartSample`, so the first `Service` closes a sample;
+/// no extra priming round exists. Exactly one sample closes per round (the lastServiceNs guard).
+[<Fact>]
+let ``closed backlogged sample bumps the sequence and is informed`` () =
+    let r = Rounds(200.0, 20, 1)
+    Assert.Equal(0L, r.Group.SampleSeq)
+    r.Loaded() // one sample: a backlogged, un-limited delivery round
+    Assert.Equal(1L, r.Group.SampleSeq)
+    Assert.True(r.Group.LastSampleInformed)
+
+[<Fact>]
+let ``an outage sample closes uninformed`` () =
+    let r = Rounds(200.0, 20, 1)
+    r.Loaded() // one informed sample
+    Assert.Equal(1L, r.Group.SampleSeq)
+    Assert.True(r.Group.LastSampleInformed)
+    // No delivery and no send: the sample closes as an outage, not a rate.
+    r.Step(0, 0, 0)
+    Assert.Equal(2L, r.Group.SampleSeq)
+    Assert.False(r.Group.LastSampleInformed)

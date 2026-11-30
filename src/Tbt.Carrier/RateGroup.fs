@@ -58,6 +58,13 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
     /// as a full pipe. A source that keeps up with the network (an echo, a handshake
     /// trickle) never sets it, and its rounds say nothing about the pipe.
     let mutable backlogged = false
+    /// Widen-observation plumbing. Every closed sample bumps `sampleSeq` and records
+    /// whether it was a normal (informed) delivery sample: a steady, backlogged,
+    /// un-limited round. The observer compares the sequence across rounds to tell new
+    /// samples apart, and ignores uninformed ones so an outage or a recovery crawl
+    /// never pollutes its baseline. Both are O(1) writes on the sample-close path.
+    let mutable sampleSeq = 0L
+    let mutable lastSampleInformed = false
     /// Group-wide delivery state for per-ACK rate samples (BBR delivery rate estimation:
     /// tp->delivered, delivered_mstamp, first_tx_mstamp), summed over the member paths.
     let mutable ackDelivered = 0L
@@ -188,6 +195,13 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
         lastSendRate <- Double.MaxValue
         // Membership changes the aggregate delivered count: start a fresh delivery round.
         roundTarget <- 0L
+
+    /// Close one goodput sample: bump its sequence and record whether it was a normal
+    /// (informed) delivery sample for the widen observer. An outage sample and a
+    /// recovery sample are uninformed; only a steady, backlogged, un-limited sample is.
+    let closeSample (informed: bool) =
+        sampleSeq <- sampleSeq + 1L
+        lastSampleInformed <- informed
 
     /// True when some member delivered at or after t: a stall on every path at once is an
     /// outage, not one dead path, and must not demote them all.
@@ -351,6 +365,12 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
     member _.WireSentBytes = sentBytes
     /// Unique delivery rate of the last sample (bytes per ns).
     member _.Goodput = goodput
+    /// Count of closed goodput samples; the widen observer compares it across rounds to
+    /// tell new samples apart without a callback.
+    member _.SampleSeq = sampleSeq
+    /// Whether the last closed sample was a normal (informed) delivery sample: a steady,
+    /// backlogged, un-limited round. The widen observer ignores uninformed samples.
+    member _.LastSampleInformed = lastSampleInformed
     /// Rates are bytes per ns. CopyRate is an estimate, not unique delivery.
     member _.CopyRate = copyRate
     member _.LastSampleRate = sampleRate
@@ -411,6 +431,7 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
                 for i in 0 .. memberCount - 1 do
                     if members.[i].Inflight > 0 then waiting <- waiting + 1
                 if waiting >= min 2 memberCount then outageNs <- now
+                closeSample false
             elif now - sampleNs >= max rtt 5_000_000L && now > lastServiceNs then
                 // One sample per instant: the loop asks for its next wait (WaitUs/WaitMs runs
                 // this member to see whether the pacer would allow a frame) and then services
@@ -441,6 +462,7 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
                     sampleNs <- now
                     sampleDelivered <- d
                     sampleCopies <- cp
+                    closeSample false
                 else
                     slot <- (slot + 1) % filter.Length
                     filter.[slot] <- if limited || rate > bw then rate else bw
@@ -497,6 +519,7 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
                             startup <- true
                             fullBw <- 0.0
                             fullCount <- 0
+                    closeSample (not limited && backlogged)
                     limited <- false
                     backlogged <- false
                     sampleNs <- now

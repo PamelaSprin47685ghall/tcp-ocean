@@ -36,6 +36,7 @@
     <Compile Include="WriteGateRateTests.fs" />
     <Compile Include="PathClassTests.fs" />
     <Compile Include="PlatformTests.fs" />
+    <Compile Include="WidenObserverTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="../vectors/*.json" CopyToOutputDirectory="PreserveNewest" LinkBase="vectors" />
