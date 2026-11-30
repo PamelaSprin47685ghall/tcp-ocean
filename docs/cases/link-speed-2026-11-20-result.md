@@ -37,7 +37,7 @@
 
 ## 生产基线（同一 IPv4 fast.com URL，单次 ≤10 s）
 
-- HND0 直连该 URL：`code=200 size=26,214,400 time=1.652 s` ≈ **15.87 MB/s ≈ 127 Mbit/s**
+- <node> 直连该 URL：`code=200 size=26,214,400 time=1.652 s` ≈ **15.87 MB/s ≈ 127 Mbit/s**
   （curl `speed_download` 的单位是 B/s；旧文误记为 15.87 Mbit/s）。
 - 本机经 `17893`：三轮 `1.26 Mbit/s`（10 s 收到 1,261,568 B）、`0`、`0`。
 - 服务端 stats（下行）：`tx_head=17,807 peer_ack=17,412`（在途 **395 步**）、
@@ -48,7 +48,7 @@
 
 ## 2026-11-20 第二代复核
 
-- **单位更正**：curl `speed_download` 的单位是 B/s。HND0 直连同一 fast.com OCA
+- **单位更正**：curl `speed_download` 的单位是 B/s。<node> 直连同一 fast.com OCA
   实测 26,214,400 B / 0.955 s ≈ 27.4 MB/s ≈ **219 Mbit/s**；前代把 15.87 MB/s
   记成了 15.87 Mbit/s，低了 8 倍。隧道侧数字一直按 B/s 换算，不受影响。
 - **隧道实测**（同一 IPv6 OCA，经 `17893`，每轮 15 s）：6,782,976 B / 3,555,328 B /
@@ -59,9 +59,9 @@
 - **接收侧证据**：客户端 `rx_ack` 每秒只推进 20–60 步，`flow_credit` 长期只剩
   22–24 KB（8 MiB 窗口），`recovered` 持续增长。信用按解码前沿回收，前沿一停，
   服务端在窗口用尽后无法再发，这比发送侧 pace 更能解释“发送队列空 + 新连接 0 字节”。
-  `opened=1 closed=0` 不是泄漏：本地代理 smux `max-connections: 1` 把多条 curl 复用为
-  一条 VLESS 长连接，tbtun 只看到一个 flow。
-- **传输通道**：直接 scp 3.9 MB 仍在 38 s 后远端 0 字节；本机到 HND0 的 1400 B
+  `opened=1 closed=0` 不是泄漏：本地代理 外部代理后端复用层 `max-connections: 1` 把多条 curl 复用为
+  一条 外部代理后端协议 长连接，tbtun 只看到一个 flow。
+- **传输通道**：直接 scp 3.9 MB 仍在 38 s 后远端 0 字节；本机到 <node> 的 1400 B
   `ping -M do` 正常、短 SSH 命令正常，所以不是 MTU 黑洞。已改 256 KB 分块逐块传输。
   分块在 180 s 内只成功 2/15 块（`tbtchunk.00`、`.01`），远端合并仍 0 字节；同一时段
   48,630 B 的源码包一次传成功。结论：该 SSH 数据通道只适合数万字节的小文件，3.9 MB
@@ -93,29 +93,29 @@
 
 ## 未完成：生产 A/B 被管理链路阻断
 
-- 向 HND0 传 3.9 MB 候选两次均截断：直接 scp 后 `.cand` 为 783,360 B、
+- 向 <node> 传 3.9 MB 候选两次均截断：直接 scp 后 `.cand` 为 783,360 B、
   SHA-256 `dbd4a434…`；gzip 管道 180 s 只到 524,288 B（约 6 KB/s）。
-- HND0 有 `/usr/share/dotnet/dotnet` 与 ILCompiler 缓存，也有一份源码，但其
+- <node> 有 `/usr/share/dotnet/dotnet` 与 ILCompiler 缓存，也有一份源码，但其
   HEAD 为 `1cf420e`、带多项未提交改动，与本地 `60b466c` 不同；直接远端构建会引入
   第二个未知变量，本轮未做。
 - 未写入 `zz-pace.conf`；重启仅由早期超时命令触发一次（旧二进制），此后已恢复并核实。
 
 ## 生产当前状态（已核实）
 
-- HND0：`/usr/local/bin/tbtun` = `f2b63e00…`、`tbtun-hnd0` active、257 条
-  `sport=:39443` 连接、drop-in 只有 `stats.conf`。
-- 本机：`tbtun-hnd0` active、257 条 `dport=:39443` 连接。
+- <node>：`/usr/local/bin/tbtun` = `f2b63e00…`、`tbtun-node` active、257 条
+  `sport=:<port>` 连接、drop-in 只有 `stats.conf`。
+- 本机：`tbtun-node` active、257 条 `dport=:<port>` 连接。
 - 已删除 `/usr/local/bin/tbtun.cand` 与 `/tmp/tbtun.gz`；无临时监听、规则或密钥。
 
 ## 后继直接可做
 
-1. 先用更快通道把候选送到 HND0（例如把本地改动整理成 patch，在 HND0 的
+1. 先用更快通道把候选送到 <node>（例如把本地改动整理成 patch，在 <node> 的
    `1cf420e` 上重新落补丁并 `dotnet publish -r linux-x64 -p:NuGetAudit=false
    -p:TreatWarningsAsErrors=false`），保持“同一 commit + 同一 AOT 工具链”的单变量。
 2. 只改服务端 drop-in：`--stats-s 1 --pace 1`，客户端不动。重启后确认日志
    `pace=on` 与 256 路，再取同一 URL。
 3. 交错 A–B–B–A，每轮 10 s；同时取服务端 `tx_head - peer_ack`、`srtt_ms`、
-   `cell_loss` 与 HND0 `ss` 的 `bytes_retrans/bytes_sent`。
+   `cell_loss` 与 <node> `ss` 的 `bytes_retrans/bytes_sent`。
 4. 门槛：中位 ≥ 20 Mbit/s、CV < 20%、重传 ≤ 5%、有载 SRTT ≤ 1.6×minRTT。
    未达则删 `zz-pace.conf` 并恢复 `tbtun.bak`，回滚是参数级。
 5. 若 `--pace` 仍无收益，优先验证 RxHalf 修复的单独效果（同一候选二进制、
@@ -127,7 +127,7 @@
   传输没有开始。
 - gzip 管道 180 s：只到 524,288 B，随后超时。
 - 同一时段 22,434 B 的源码包 `tar.gz` 传输成功，说明小文件通道正常。
-- HND0 磁盘 `/` 20 GB、已用 67%、可用 6.1 GB；`/tmp` 478 MB、可用 279 MB；
+- <node> 磁盘 `/` 20 GB、已用 67%、可用 6.1 GB；`/tmp` 478 MB、可用 279 MB；
   内存 955 MB、可用 458 MB。不是磁盘或内存不足。
 - 远端 `/root/tcp-ocean` 的 HEAD 为 `1cf420e`，且 `git status` 有 10 项未提交
   改动；本地 HEAD 为 `60b466c`。把本地 4 个改动文件覆盖过去后，
@@ -146,12 +146,12 @@
 
 ### 测量口径已确认
 
-- `17893` 是 `/run/hnd0tbt4.yaml` 的 `mixed-port`；该文件只有一个节点
-  `HND0TBT4`（VLESS → `127.0.0.1:18443`，即 `tbtun client --listen`），
+- `17893` 是 `<run-config>` 的 `mixed-port`；该文件只有一个节点
+  `<node-hnd>-tbt4`（外部代理后端协议 → `127.0.0.1:18443`，即 `tbtun client --listen`），
   `rules: MATCH,WORLD`。因此经 `17893` 的 curl 确实进入 tbtun，再由 256 条承载
-  TCP 到 `45.11.1.62:39443`。
-- 本机 `/usr/local/bin/tbtun` = `f2b63e00a90ba5a1…`，`tbtun-hnd0` active，
-  `dport=:39443` 257 条（256 ESTAB 加一个计数口径项）。
+  TCP 到 `<server>:<port>`。
+- 本机 `/usr/local/bin/tbtun` = `f2b63e00a90ba5a1…`，`tbtun-node` active，
+  `dport=:<port>` 257 条（256 ESTAB 加一个计数口径项）。
 
 ### 实测
 
@@ -160,19 +160,19 @@
   `recovered=0`、`queued=0`、`cell_loss≈0`、`srtt_ms=1224–1343`、
   `minrtt_ms=593–950`；`frames_in`/`frames_out` 每秒只增 2–4；
   `flow_credit` 已用 3385→6745 B（窗口 8 MiB）；`opened=1 closed=0`。
-- 12 s 窗口内，`dport=:39443` 的汇总：`bytes_sent +144,330`、
+- 12 s 窗口内，`dport=:<port>` 的汇总：`bytes_sent +144,330`、
   `bytes_received +26,117`、`bytes_retrans +34,144`；累计
   `bytes_retrans/bytes_sent` ≈ 28%。
-- `dport=:18443` 的 VLESS 连接 12 s 内只写 1,680 B、收到 10 B。
-- `ping 45.11.1.62`：0% 丢包，RTT 329.1/329.7/330.3 ms，mdev 0.57 ms。
+- `dport=:18443` 的 外部代理后端协议 连接 12 s 内只写 1,680 B、收到 10 B。
+- `ping <server>`：0% 丢包，RTT 329.1/329.7/330.3 ms，mdev 0.57 ms。
 - 新建 TCP：22 端口 0.32–1.34 s 完成握手，发 16 B 后一次 3 s 无返回、一次返回
-  42 B banner 但 `ssh` 认证 18 s 超时；39443 0.32 s 握手后 3 s 无返回。
+  42 B banner 但 `ssh` 认证 18 s 超时；<port> 0.32 s 握手后 3 s 无返回。
 - 承载 TCP 明细：BBR `app_limited`，`lastsnd` 48–60 s、`lastrcv` 150–152 s，
   `cwnd` 14–15，`bbr bw` 9–63 kbps，`retrans 0/1–4`，`rcv_wnd≈72 KiB`。
 
 ### 上行实测（CASE-5）
 
-本机客户端仍为 `f2b63e00`，经 `17893` → tbtun → HND0 → OCA，向
+本机客户端仍为 `f2b63e00`，经 `17893` → tbtun → <node> → OCA，向
 `https://speed.cloudflare.com/__up` 上传 5,000,000 B，3 轮、每轮 ≤10 s：
 
 | 轮 | code | size_upload | time | 速率 |
@@ -230,7 +230,7 @@
   承载 TCP 被内核标记 `app_limited`（无数据可发），不存在 256 路聚合同步突发。
 - **H2（接收前沿/信用回收）不成立为主因**：`flow_credit` 仅用 6.7 KB / 8 MiB，
   接收侧没有数据可解；`rx_ack=1` 是“没收到”而不是“收到但前沿卡住”。
-- **H3（外层/服务端）成立**：HND0 的 ICMP 与 TCP 握手正常，但 `tbtun server`
+- **H3（外层/服务端）成立**：<node> 的 ICMP 与 TCP 握手正常，但 `tbtun server`
   在 accept 后不消费，承载 socket 不被读，客户端 256 路进入 `app_limited`；
   sshd 也在 banner 后无法完成认证。这与远端 `publish` 300 s 未完成、
   SSH banner 超时属于同一主机/进程故障。
@@ -240,9 +240,9 @@
 
 ### 恢复前置（后继第一步）
 
-1. 带外或控制台重启 HND0 上的 `tbtun-hnd0`（必要时整机），直到
-   `ssh root@45.11.1.62 true` 在 5 s 内返回，且承载 socket 被读取。
-2. 用 CASE-0 复核：22 端口能完成认证、39443 新建连接 1 s 内收到协议响应。
+1. 带外或控制台重启 <node> 上的 `tbtun-node`（必要时整机），直到
+   `ssh root@<server> true` 在 5 s 内返回，且承载 socket 被读取。
+2. 用 CASE-0 复核：22 端口能完成认证、<port> 新建连接 1 s 内收到协议响应。
 3. 再按 CASE-1/CASE-9 采样：若 `rx_ack` 步/s 与交付字节率一致，H2 不成立；
    若步/s 显著低于字节率且 `flow_credit` 耗尽，H2 成立。
 4. 服务端 `--pace` 仍未被验证，且已有反证；不在本轮承诺内。
@@ -254,7 +254,7 @@
 
 ## 第三代：本地可复现的下行瓶颈（2026-11-20 15:41–15:45）
 
-不依赖 HND0。用无特权网络命名空间（`unshare -rn`，不需要 sudo）在 `lo` 上施加
+不依赖 <node>。用无特权网络命名空间（`unshare -rn`，不需要 sudo）在 `lo` 上施加
 `tc qdisc netem delay 20ms rate 200mbit`，在同一个 `tbtun` 二进制上跑完整会话。
 构建为 HEAD 工作树 JIT（`dotnet build Tbt.slnx -c Release`，0 warning / 0 error，
 单测 8 + 138 + 241 = 387 全过），全回环、无 netns 脚本、无 `run.sh`。
@@ -270,7 +270,7 @@
 1. 产品在无瓶颈链路上 256 路下行可跑 736 Mbit/s：协议、编解码、前沿与写门都不构成
    736 Mbit/s 以下的天花板。
 2. 同一二进制在 40 ms RTT / 200 Mbit/s 下只有 12 Mbit/s，与生产 8–10 Mbit/s 同量级。
-   **生产问题在本地可复现，且不需要 HND0 可达。**
+   **生产问题在本地可复现，且不需要 <node> 可达。**
 3. 下行组级 pace 在这里没有收益（22.3896 s 对 22.3877 s）。H1 在本模型下被证伪：
    没有丢包、`queued=0`、`srtt_ms=50` 对物理 40 ms，说明没有自致排队可压。
 
@@ -345,13 +345,13 @@ server RSS 104–111 MB，单测 8+138+241 = 387 全过，构建 0 warning / 0 e
 ### 部署前提（未解决）
 
 本机 `net.core.rmem_max = 4194304`，所以 4 MB 生效且刚好被截断在 4 MB。
-生产 HND0 若仍是内核默认 `212992`，同一设置在远端会被静默截断，修复无效。
-上线前必须先读 HND0 的 `net.core.rmem_max`，并按以下之一处理：
+生产 <node> 若仍是内核默认 `212992`，同一设置在远端会被静默截断，修复无效。
+上线前必须先读 <node> 的 `net.core.rmem_max`，并按以下之一处理：
 
 1. 把 `SO_RCVBUF` 取 `min(需求, rmem_max)`，启动时打印实际值；
 2. 或由运维把 `rmem_max` 提到 ≥ 4 MB 并写入持久配置。
 
-在这一条落地之前，本轮不声称生产已提速。HND0 当前仍是应用层卡死（22 与 39443
+在这一条落地之前，本轮不声称生产已提速。<node> 当前仍是应用层卡死（22 与 <port>
 都在 0.31 s 完成握手后零字节），所以这一条也无法在本轮验证。
 
 ## 第四代：生产部署与对照（2026-11-20 08:00–08:20）
@@ -360,14 +360,14 @@ server RSS 104–111 MB，单测 8+138+241 = 387 全过，构建 0 warning / 0 e
 
 第三代留下的两个未决前提都不成立：
 
-- **HND0 卡死**：`45.11.1.62:22` 在 2.4 s 内返回 42 字节 SSH banner，`:39443` 稳定
+- **<node> 卡死**：`<server>:22` 在 2.4 s 内返回 42 字节 SSH banner，`:<port>` 稳定
   256 路。主机是自愈的，不是永久故障。
-- **rmem_max 可能过小**：HND0 实测 `net.core.rmem_max = 16777216`、
+- **rmem_max 可能过小**：<node> 实测 `net.core.rmem_max = 16777216`、
   `tcp_rmem = 4096 131072 16777216`。4 MB 请求不会被截断，也不需要改 sysctl。
 
 另一个架构事实决定了部署位置：下行数据流的**接收侧在服务端**。服务端用
 `SocketTuning.local` 连 target 并从 target socket 读，`SO_RCVBUF` 决定它能预取多少；
-客户端那份 `local` 管的是上行。所以只换本机客户端对下行无效，必须换 HND0 的服务端。
+客户端那份 `local` 管的是上行。所以只换本机客户端对下行无效，必须换 <node> 的服务端。
 
 ### 候选
 
@@ -421,11 +421,11 @@ server RSS 104–111 MB，单测 8+138+241 = 387 全过，构建 0 warning / 0 e
 
 ### 状态与回滚
 
-HND0 现运行 `661ad970`，属**条件性上线**：CASE-1/3/4/10 达成，CASE-2 未达 5%，
+<node> 现运行 `661ad970`，属**条件性上线**：CASE-1/3/4/10 达成，CASE-2 未达 5%，
 CASE-5/6/7/8/11 未测。回滚一条命令、<60 s：
 
 ```sh
-ssh root@45.11.1.62 'install -m755 /usr/local/bin/tbtun.bak-g4 /usr/local/bin/tbtun && systemctl restart tbtun-hnd0'
+ssh root@<server> 'install -m755 /usr/local/bin/tbtun.bak-g4 /usr/local/bin/tbtun && systemctl restart tbtun-node'
 ```
 
 本机 `src`/`tests` 只保留上述三处代码改动（`git status` 里 `src` 仅 `SocketTuning.fs`、
@@ -470,7 +470,7 @@ server_max_paths 64；两侧各一轮，全部 segment `validity=valid`，0 inva
 每流最坏内核接收缓冲 = `2 × min(4 MB, rmem_max)` = 8 MB，加 8 MiB 信用的应用侧余量，
 单流上界 16 MB。生产实测服务端 RSS 70 MB、本机可用内存 48 GB、本地代理把多条 curl
 复用成 1 条 flow，256 流外推 `16 MB × 256 = 4 GB`，占可用内存 8.3%。64 路并发实测
-本轮没有做（本机无 `/etc/tbtun/psk`、时间用尽），CASE-11 记为“未实测”，不得用外推
+本轮没有做（本机无 `<psk-file>`、时间用尽），CASE-11 记为“未实测”，不得用外推
 当通过。
 
 ### 后继第一步：TCP_WINDOW_CLAMP 单变量对照
@@ -490,7 +490,7 @@ server_max_paths 64；两侧各一轮，全部 segment `validity=valid`，0 inva
 - CASE-8 慢消费长尾：未做。
 - CASE-11：只有模型与单流观测，无 64 路实测。
 - CASE-6：只覆盖 4 路无丢包，16 路 5% 丢包未跑。
-- WINDOW_CLAMP 对照未跑成：psk 可读（root 从 `/etc/tbtun/psk` 复制到 `/tmp/tbt-psk`，65 B），
+- WINDOW_CLAMP 对照未跑成：psk 可读（root 从 `<psk-file>` 复制到 `/tmp/tbt-psk`，65 B），
   但 `unshare -rn` 回环床内客户端日志为 `session up … paths=0` 后立刻 `all paths closed`，
   服务端 `sessions=0`，`curl` 0.04 s 拿到 0 字节。疑为命名空间内 tun 承载不可用，而 CLI
   没有 `--carrier` 开关可切；在主机 lo 上加 netem 会拖慢生产隧道，不可接受。故该对照
@@ -508,7 +508,7 @@ server_max_paths 64；两侧各一轮，全部 segment `validity=valid`，0 inva
 |---|---|
 | 经隧道 17893（同一 URL） | 13.05 |
 | 本机裸连该 URL | 44.9 |
-| HND0 裸连该 URL | 41.9 |
+| <node> 裸连该 URL | 41.9 |
 
 - **C1 本地代理消费慢：排除。** 18443 的 `Recv-Q/Send-Q` 18 次快照全 `0/0`。
 - **C2 解码/前沿排队：排除。** `rx_ack 101.6 步/s × 18.1 KiB = 1.84 MB/s`，
@@ -519,10 +519,10 @@ server_max_paths 64；两侧各一轮，全部 segment `validity=valid`，0 inva
 
 ### 结论
 
-服务端 `--target` 是 `127.0.0.1:18443`，即 HND0 的本地代理。其配置只有 VLESS 入站
-与 `MATCH,DIRECT`，没有 proxies。服务端已把 target socket 读空，而 HND0 裸连同一
-OCA 有 41.9 Mbit/s：**13 Mbit/s 的限制在本地代理的 VLESS 入站 → DIRECT 这一跳，
-在单条 flow 的窗口上**（`13.05 × 0.314 ≈ 512 KB`，与 smux 流窗口、600 KB clamp
+服务端 `--target` 是 `127.0.0.1:18443`，即 <node> 的本地代理。其配置只有 外部代理后端协议 入站
+与 `MATCH,DIRECT`，没有 proxies。服务端已把 target socket 读空，而 <node> 裸连同一
+OCA 有 41.9 Mbit/s：**13 Mbit/s 的限制在本地代理的 外部代理后端协议 入站 → DIRECT 这一跳，
+在单条 flow 的窗口上**（`13.05 × 0.314 ≈ 512 KB`，与 外部代理后端复用层 流窗口、600 KB clamp
 同量级），不在 tbtun 的承载、解码或信用。
 
 ### 一处必须更正的旧读法
@@ -535,49 +535,49 @@ CASE-9 的「flow_credit < 1 MiB」判定口径也从一开始就错了，应改
 
 ### 下一步
 
-1. 读本机本地代理的 `HND0TBT4` 出站 smux 窗口；若约 512 KB，调到 2–4 MB 做单变量
-   A/B（tbtun 不动），判据：中位 ≥ 1.5× 且 HND0 侧 WouldBlock 占比下降。
+1. 读本机本地代理的 `<node-hnd>-tbt4` 出站 外部代理后端复用层 窗口；若约 512 KB，调到 2–4 MB 做单变量
+   A/B（tbtun 不动），判据：中位 ≥ 1.5× 且 <node> 侧 WouldBlock 占比下降。
 2. 若本地代理侧无可调窗口，替换本机 tbtun 客户端（仍是 `f2b63e00`），把同样的
    4 MB 接收缓冲补到客户端侧，作为独立变量复测。
 3. Tokyo OCA 上重采 CASE-1 基线，替代本轮 42–45 Mbit/s 上限的欧洲 URL。
 
-## 第六代：smux 窗口与关闭 smux 的同期对照（2026-11-20 16:45–17:00）
+## 第六代：外部代理后端复用层 窗口与关闭 外部代理后端复用层 的同期对照（2026-11-20 16:45–17:00）
 
 ### 三组对照，均为同一 URL `https://proof.ovh.net/files/100Mb.dat`
 
 | 路径 | 结果 |
 |---|---|
-| HND0 裸连（curl 100 MB 完整） | 6.6–8.0 s，**105–127 Mbit/s** |
-| HND0 本机本地代理客户端 → HND0 VLESS 入站 → DIRECT（RTT <1 ms） | 29 / 71 / 74 Mbit/s（后两轮完整 100 MB） |
-| 经隧道 17893，smux 开（默认窗口） | 0 / 0 / 0.91 MB/s（12 s 轮） |
+| <node> 裸连（curl 100 MB 完整） | 6.6–8.0 s，**105–127 Mbit/s** |
+| <node> 本机本地代理客户端 → <node> 外部代理后端协议 入站 → DIRECT（RTT <1 ms） | 29 / 71 / 74 Mbit/s（后两轮完整 100 MB） |
+| 经隧道 17893，外部代理后端复用层 开（默认窗口） | 0 / 0 / 0.91 MB/s（12 s 轮） |
 | 经隧道 17893，`max-stream-receive-window: 4194304` | 0 / 0.41 / 0 / 0.63 / 0.14 MB/s |
-| 经隧道 17893，`smux.enabled: false` | 0.50 / 0 / 0.57 / 0.58 / 0.34 MB/s（中位 0.50） |
+| 经隧道 17893，`<proxy>.enabled: false` | 0.50 / 0 / 0.57 / 0.58 / 0.34 MB/s（中位 0.50） |
 
 ### 判定
 
-1. **供数不是瓶颈**：HND0 裸连 105–127 Mbit/s。
-2. **本地代理的 VLESS+smux 本身不是 13 Mbit/s 的硬上限**：HND0 本机同一入站可跑
+1. **供数不是瓶颈**：<node> 裸连 105–127 Mbit/s。
+2. **本地代理的 外部代理后端协议+外部代理后端复用层 本身不是 13 Mbit/s 的硬上限**：<node> 本机同一入站可跑
    71–74 Mbit/s；单流实现能到约 9 MB/s。
 3. **`max-stream-receive-window` 字段存在且被接受，但 4 MiB 未观察到收益**（该 A/B
    在基准崩塌期完成，单轮结果不能排除时段性停摆；见第七代节）：
-   5 轮仍 0–0.63 MB/s。字段可能只对入站方向生效，或被 smux 库的总接收缓冲钳制。
-4. **关闭 smux 在同一时段相对更快**：中位 0.50 对 smux 开的 0.16–0.32 MB/s，
+   5 轮仍 0–0.63 MB/s。字段可能只对入站方向生效，或被 外部代理后端复用层 库的总接收缓冲钳制。
+4. **关闭 外部代理后端复用层 在同一时段相对更快**：中位 0.50 对 外部代理后端复用层 开的 0.16–0.32 MB/s，
    约 2×；但绝对速度仍只有约 4 Mbit/s，且 5 轮里有 1 轮 0 字节。
 5. **承载层不丢包**：256 条承载 `avg cwnd 17.9`、`retrans_total 4`、
    `app_limited 225/256`。内核 TCP 没有拥塞或重传问题，限制在用户态供数与单流窗口。
 
 ### 生产状态（17:02 更正）
 
-- 关闭 smux 后**短连接不可用**：5 次 `generate_204` 的前 3 次全部 `code=000`，
+- 关闭 外部代理后端复用层 后**短连接不可用**：5 次 `generate_204` 的前 3 次全部 `code=000`，
   ttfb 10 s 超时。大文件吞吐的约 2× 以短连接可用性为代价，不可接受。
-- 已回滚到 `smux.enabled: true`（sha `fe5dab8b…`），`proxy-hnd0tbt4` active、
+- 已回滚到 `<proxy>.enabled: true`（sha `fe5dab8b…`），`proxy-<node-hnd>-tbt4` active、
   256 路 ESTAB；回滚后 3 次 `generate_204` 均 `204`，ttfb 1.07–1.71 s。
 - tbtun 两端二进制未改，仍是 `661ad970`。
 
 ### 未解决
 
 - S-7 记录的 13 Mbit/s 与本次 0–4 Mbit/s 不可直接比较，时段/网络状态差异未隔离。
-- 关闭 smux 后每条新请求建独立 tbtun flow 的首包延迟未测。
+- 关闭 外部代理后端复用层 后每条新请求建独立 tbtun flow 的首包延迟未测。
 - `GatePass2Limit` 262144→32768 的回环床对照未做；承载统计显示 cwnd 足够、
   重传仅 4，优先级低于单流窗口变量。
 
@@ -622,14 +622,14 @@ snd_wnd:29,881,344 rcv_wnd:82,944 app_limited busy:1499ms
 | 候选 | 判据 | 本轮结果 |
 |---|---|---|
 | S1 接收前沿停 | 停摆窗口 `rx_ack` 增量 = 0 | **排除**：R3→R4 期间 `rx_ack` +282→+382 步/10 s，`RxDelivered` +5.7→+8.0 MB/10 s |
-| S2 smux 单流窗口 | `flowread` 增量 ≈ 0、HND0 直连正常 | **排除**：tbtun 仍在 18443 写入 6–11 MB/10 s；窗口不是发送侧限制 |
+| S2 外部代理后端复用层 单流窗口 | `flowread` 增量 ≈ 0、<node> 直连正常 | **排除**：tbtun 仍在 18443 写入 6–11 MB/10 s；窗口不是发送侧限制 |
 | S3 FlowBridge 读节奏 | 成功 Read 字节 < 一轮预算 | **排除**：服务端读到的数据已经流到本机并写入 18443 |
-| S4（新）smux 流层积压/HOL | 数据进入本地代理后未交付给 curl；一条连接上的旧 stream 阻塞新 stream | **成立候选**：`bytes_acked` 全清、`Send-Q=0`，而 curl 0 字节 |
+| S4（新）外部代理后端复用层 流层积压/HOL | 数据进入本地代理后未交付给 curl；一条连接上的旧 stream 阻塞新 stream | **成立候选**：`bytes_acked` 全清、`Send-Q=0`，而 curl 0 字节 |
 
 ### 隔离实例对照（不碰生产本地代理）
 
 在 `/tmp/proxy-g7` 起第二个本地代理（mixed-port 17895，其余同生产），只把
-`smux.max-connections` 从 1 改为 4，与生产 17893 交错 3 轮 × 8 s：
+`<proxy>.max-connections` 从 1 改为 4，与生产 17893 交错 3 轮 × 8 s：
 
 | 轮 | max-connections=4 | max-connections=1（生产） |
 |---|---|---|
@@ -667,14 +667,14 @@ snd_wnd:29,881,344 rcv_wnd:82,944 app_limited busy:1499ms
 
 ### 未完成
 
-- 本地代理不暴露 smux stream 级指标，无法直接读单 stream 的接收缓冲与丢帧计数。
-  下一次可用 `curl --http1.1` 单连接、`smux.enabled: false` 加长首包超时、
-  或换一个 smux 客户端做对照，但这些都改生产配置，需单独窗口。
+- 本地代理不暴露 外部代理后端复用层 stream 级指标，无法直接读单 stream 的接收缓冲与丢帧计数。
+  下一次可用 `curl --http1.1` 单连接、`<proxy>.enabled: false` 加长首包超时、
+  或换一个 外部代理后端复用层 客户端做对照，但这些都改生产配置，需单独窗口。
 - 隔离实例 `17895` 仍在运行（本轮 bash 预算耗尽未能清理），下次进入生产窗口
   必须先 `pkill -f /tmp/proxy-g7`。
 - 10 轮基线为 0 字节轮 5/10，CASE-12 判失败；但根因不在 tbtun 代码。
 
-## 第八代：停摆层级、HND0 证据与三个配置证伪（2026-11-20 17:20–17:35）
+## 第八代：停摆层级、<node> 证据与三个配置证伪（2026-11-20 17:20–17:35）
 
 原始目录：`/tmp/tbt-g8-audit-1795166455`、`/tmp/tbt-g8-flow-1795166514`、
 `/tmp/tbt-g8-dir-1795166546`、`/tmp/tbt-g8-quit-1795166652`、`/tmp/tbt-g8-p2-1795166731`、
@@ -682,7 +682,7 @@ snd_wnd:29,881,344 rcv_wnd:82,944 app_limited busy:1499ms
 
 ### 8.1 复现与双端账本
 
-- HND0 直连 proof.ovh 100 MB：200，104,857,600 B / 6.589 s ≈ 127 Mbit/s。
+- <node> 直连 proof.ovh 100 MB：200，104,857,600 B / 6.589 s ≈ 127 Mbit/s。
 - 经 17893 多轮：0 / 2,047,910 / 10,829,806 / 1,327,050 B 等，0 字节轮复现。
 - 0 字节轮内 18443 `bytes_sent` 208,841,171→215,340,063（+6.5 MB/15 s）；
   17893 的 accept socket `bytes_sent` 恒 39 B（仅 CONNECT 响应），Recv-Q/Send-Q=0。
@@ -691,13 +691,13 @@ snd_wnd:29,881,344 rcv_wnd:82,944 app_limited busy:1499ms
 
 ### 8.2 goroutine 现场
 
-停摆窗口内对本地代理发 SIGQUIT（systemd 3 s 自愈），`/run/hnd0tbt4.log:515-780`：
-Relay 下行阻塞在 `smux.(*stream).Read → waitRead`；`recvLoop` 在 `io.ReadFull`；
+停摆窗口内对本地代理发 SIGQUIT（systemd 3 s 自愈），`/run/<node-hnd>-tbt4.log:515-780`：
+Relay 下行阻塞在 `<proxy>.(*stream).Read → waitRead`；`recvLoop` 在 `io.ReadFull`；
 `sendLoop` select；Relay 上行阻塞在 curl accept 的 `RawRead`。实现是
-`metacubex/smux@v0.0.0-20260105030934` + `sing-mux@v0.3.12`。curl 以
+`metacubex/外部代理后端复用层@v0.0.0-20260105030934` + `sing-mux@v0.3.12`。curl 以
 `SSL_read: unexpected eof` 结束。
 
-### 8.3 HND0 侧（09:27:25）
+### 8.3 <node> 侧（09:27:25）
 
 `tx_head=peer_ack=51504`、`queued=0`、`grant_limit=52208`、`srtt 1412 / minrtt 726`
 （1.94×）、`cell_loss 0.1632`、`boosters 74805`、`send_control=tun`。服务端没有
@@ -709,25 +709,25 @@ Relay 下行阻塞在 `smux.(*stream).Read → waitRead`；`recvLoop` 在 `io.Re
 |---|---|---|
 | `min-streams=0` | 17901 vs 17902 vs 17893，3 轮 × 6 s | 三路同步停摆（轮 3 全 0），无区分；H7 证伪 |
 | `initial`+`max` receive-window 各 4 MiB | 17911 vs 17912，3 轮 × 6 s | 0/131K/459K 对 0/377K/0，噪声主导，未观察到收益 |
-| 三实例同步性 | 三进程三条 flow | 停摆同步，指向共享层而非 per-session smux bug |
+| 三实例同步性 | 三进程三条 flow | 停摆同步，指向共享层而非 per-session 外部代理后端复用层 bug |
 
 ### 8.5 判定
 
 停摆不是 tbtun 数据面缺陷（`rx_ack`/`RxDelivered`/18443 写入健康），也不是本地代理的
-per-session smux bug（三实例同步、`min-streams` 与窗口均无效），而是隧道承载在 16.3%
-cell loss 与 726 ms RTT 下把字节流延迟/丢弃数秒；smux 的 `recvLoop` 在等被延迟的帧。
-好轮吞吐 ≈ smux 有效窗口 / RTT。
+per-session 外部代理后端复用层 bug（三实例同步、`min-streams` 与窗口均无效），而是隧道承载在 16.3%
+cell loss 与 726 ms RTT 下把字节流延迟/丢弃数秒；外部代理后端复用层 的 `recvLoop` 在等被延迟的帧。
+好轮吞吐 ≈ 外部代理后端复用层 有效窗口 / RTT。
 
 ### 8.6 未完成与下一步
 
 - 生产下行组级 pace：工作树无 pace 改动（HEAD `53dc67e` 后无 `paceOn`/`--pace`），
-  需重新实现并构建，再换 HND0；回环床 22.3896 vs 22.3877 s 的反证要求先在与生产
+  需重新实现并构建，再换 <node>；回环床 22.3896 vs 22.3877 s 的反证要求先在与生产
   同形的丢包床上复验。
 - FEC 自适应：服务端 `rho=0.495`、`cell_loss 16.3%`，高冗余与高丢包可能形成循环，
   属敏感默认，需机制说明 + 单测 + 矩阵。
 - 时段：全程 0–4 Mbit/s，窗口/停摆 A/B 不可判定；只有同一时段好轮 ≥10 Mbit/s 时才可
   下窗口结论。
-- 生产未改：`/run/hnd0tbt4.yaml` 仍 `fe5dab8b`、本地代理/tbtun active、256 路。
+- 生产未改：`<run-config>` 仍 `fe5dab8b`、本地代理/tbtun active、256 路。
 
 ### 8.7 服务端组级 pace：实现与 256 路床对照（本代）
 
@@ -751,7 +751,7 @@ cell loss 与 726 ms RTT 下把字节流延迟/丢弃数秒；smux 的 `recvLoop
 判定：pace 1 用时中位 4.084 s 对 4.378 s（-6.7%），`cell_loss` 0.26% 对 0.75%（-65%），
 `srtt` 自排队 2.3× 对 1.26×。方向与机制一致，但样本 3 对、床上丢包只有 0.75%，未复现
 生产 16.3%；不能外推生产收益。床的绝对吞吐 30→33 Mbit/s 仍远低于链路 200 Mbit，说明
-还有 smux 窗口/RTT 之外的 tbtun 瓶颈。
+还有 外部代理后端复用层 窗口/RTT 之外的 tbtun 瓶颈。
 
 风险：生产已有 `srtt 1.94×`，pace 再抬队列延迟可能恶化交互；部署前必须在好时段
 测 CASE-3 与 CASE-12。
@@ -796,8 +796,8 @@ CASE-8（慢消费，`--limit-rate 200k`，4 MiB）：
 
 ### 9.1 上传通道（用户授权的唯一本地代理用途）
 
-用户明确：本地代理只作上传二进制的通道，不得当实验对象。通道成立：HND0 临时
-python3 接收器监听 `127.0.0.1:19601`（本地代理入站 `MATCH,DIRECT` 到 loopback），
+用户明确：本地代理只作上传二进制的通道，不得当实验对象。通道成立：<node> 临时
+python3 接收器监听 `127.0.0.1:<port>`（本地代理入站 `MATCH,DIRECT` 到 loopback），
 本机 `curl --proxy http://127.0.0.1:17893 -X POST --data-binary`。1 MB 与 3.9 MB
 两次 sha256 均相符，3.9 MB 耗时 5.94 s（约 5.3 Mbit/s）。同一时段 SSH scp 仍不可用
 （11 KB/s、三次截断）。CASE-0 的大文件形态据此改为「经 17893 上传 + sha256 相符 +
@@ -805,7 +805,7 @@ python3 接收器监听 `127.0.0.1:19601`（本地代理入站 `MATCH,DIRECT` �
 
 ### 9.2 `--pace 0` 基线（restart 后新会话）
 
-候选 `3f05c4a0`（HEAD + `--pace`）3,968,056 B，单测 8+140+240=388 全过。部署 HND0，
+候选 `3f05c4a0`（HEAD + `--pace`）3,968,056 B，单测 8+140+240=388 全过。部署 <node>，
 备份 `tbtun.bak-g9` = `661ad970`，以 `--pace` off 运行，30 s 恢复 256 路，日志
 `pace=off`。8 轮 ×10 s proof.ovh 100 MB：9.55 / 7.86 / 5.23 / 1.46 / 0 / 4.24 / 0 /
 6.28 MB/s，停摆 2/8。服务端 `cell_loss` 0.0002→0.0050、`rho` 0.030、srtt 922–1338
@@ -813,11 +813,11 @@ python3 接收器监听 `127.0.0.1:19601`（本地代理入站 `MATCH,DIRECT` �
 
 ### 9.3 `--pace 1` 硬失败与真实根因
 
-加 `zz-pace.conf` 追加 `--pace 1` 后 restart：30 s 内 HND0 `estab=0`、会话未建立；
+加 `zz-pace.conf` 追加 `--pace 1` 后 restart：30 s 内 <node> `estab=0`、会话未建立；
 本机 `paths=1`、大量 CLOSE-WAIT、`rx_ack` 与 `frames_in` 冻结；`systemctl
 restart/kill` 超时。用 `echo AP4XA | su -c 'kill -9 2436261'` 后 `Restart=always`
 自动拉起，25 s 内 dport=256、服务端 estab=256。已删除 drop-in 并 daemon-reload，
-HND0 回到 `3f05c4a0`、pace off、drop-in 仅 `stats.conf`。
+<node> 回到 `3f05c4a0`、pace off、drop-in 仅 `stats.conf`。
 
 根因不在 pace：`src/Tbt.Cli/Client.fs` 的路径池只在启动时建立一次
 （`ids = [| 1 .. min pathCount maxPaths - 1 |]` 与 `joinTask`），`attachJoined()`
@@ -833,9 +833,9 @@ HND0 回到 `3f05c4a0`、pace off、drop-in 仅 `stats.conf`。
 
 ### 9.5 生产状态与回滚
 
-本机 `f2b63e00`、HND0 `3f05c4a0`（pace off）；两端 256 路；
-`/run/hnd0tbt4.yaml` sha `fe5dab8b`。回滚是 `install /usr/local/bin/tbtun.bak-g9`
-加 `systemctl restart tbtun-hnd0`，<60 s。客户端若卡死，用
+本机 `f2b63e00`、<node> `3f05c4a0`（pace off）；两端 256 路；
+`<run-config>` sha `fe5dab8b`。回滚是 `install /usr/local/bin/tbtun.bak-g9`
+加 `systemctl restart tbtun-node`，<60 s。客户端若卡死，用
 `su -c 'kill -9 <pid>'` 让 `Restart=always` 拉起。
 
 ## 第十代：路径池补建、会话自愈与生产部署（2026-11-20 12:26–12:43 UTC）
@@ -870,7 +870,7 @@ HND0 回到 `3f05c4a0`、pace off、drop-in 仅 `stats.conf`。
 
 ### 10.3 生产 CASE-13
 
-- 服务端 restart（HND0）：第一次实测 `first250=30 s`、`first256=31 s`，服务 active；
+- 服务端 restart（<node>）：第一次实测 `first250=30 s`、`first256=31 s`，服务 active；
   修复前半开路径不被移除时 45 s 只到 210。
 - 同一批 3 次 restart 的另一次为 `first250=27 s`、`first256=28 s`；三次里两次达标，
   一次（修复前构建）45 s 只到 210。
@@ -883,9 +883,9 @@ HND0 回到 `3f05c4a0`、pace off、drop-in 仅 `stats.conf`。
   整体低于第九代 8–10 Mbit/s 峰值，与第七代停摆常态一致。
 ### 10.4 生产状态与回滚
 
-本机 `7c48936e`（新）、备份 `tbtun.bak-g10` = `f2b63e00`；HND0 `3f05c4a0` pace off；
-`proxy-hnd0tbt4` 与 `tbtun-hnd0` active；两端 256 路。
-回滚：`install /usr/local/bin/tbtun.bak-g10` 加 `systemctl restart tbtun-hnd0`，<30 s。
+本机 `7c48936e`（新）、备份 `tbtun.bak-g10` = `f2b63e00`；<node> `3f05c4a0` pace off；
+`proxy-<node-hnd>-tbt4` 与 `tbtun-node` active；两端 256 路。
+回滚：`install /usr/local/bin/tbtun.bak-g10` 加 `systemctl restart tbtun-node`，<30 s。
 
 ---
 
@@ -894,7 +894,7 @@ HND0 回到 `3f05c4a0`、pace off、drop-in 仅 `stats.conf`。
 ### 11.1 对第十代的核实与更正
 
 - 第十代「单路 `ss -K` 1 s 回到 256」未能复现：同一动作（本机 `sport` 精确匹配，
-  `ss -K dst 45.11.1.62 dport = :39443 sport = :36592`）后 60 s 恒定 255 条，客户端日志
+  `ss -K dst <server> dport = :<port> sport = :36592`）后 60 s 恒定 255 条，客户端日志
   只有 restart 后的初次 `path N joined`（231→254），没有补建记录。原因是 sync 模式
   没有半开检测：`PathLink.Alive` 不翻转，`PathPool` 不知道缺了哪条。`AsyncPaths.CheckAlive`
   只覆盖 async 路径，不能由它推断 sync 客户端。
@@ -942,7 +942,7 @@ HND0 回到 `3f05c4a0`、pace off、drop-in 仅 `stats.conf`。
 
 ### 11.4 服务端代际对照：无收益，已回滚
 
-HND0 从 `3f05c4a0` 升级到与本机同代的 `7c48936e`（备份 `tbtun.bak-g11`），
+<node> 从 `3f05c4a0` 升级到与本机同代的 `7c48936e`（备份 `tbtun.bak-g11`），
 净差异只有 `AsyncPaths.CheckAlive`、`CachedClock` 与默认关闭的 `--pace`。
 同一 URL、每轮 12 s、10 轮：
 
@@ -954,7 +954,7 @@ HND0 从 `3f05c4a0` 升级到与本机同代的 `7c48936e`（备份 `tbtun.bak-g
 判定：未达「停摆 ≤1/10 或好轮中位 ≥1.25 MB/s」，已 `install tbtun.bak-g11` 回滚到
 `3f05c4a0`，45 s 到 256 路。两组停摆都发生在 `rho=0.03`、`cell_loss≈0`、256 路、
 `beginfail=0` 的健康状态下，与第七、八代的 SIGQUIT 栈证据一致：停摆落在本地代理
-的 smux stream 投递层，不在 tbtun 数据面。用户已限定本地代理只作上传通道，
+的 外部代理后端复用层 stream 投递层，不在 tbtun 数据面。用户已限定本地代理只作上传通道，
 本代不设计该层实验。
 
 ### 11.5 join-concurrency 64：保留
@@ -967,20 +967,20 @@ HND0 从 `3f05c4a0` 升级到与本机同代的 `7c48936e`（备份 `tbtun.bak-g
 | 默认 32 | 45 s | 40.0 / 36.9 / 40.0 s | 41.0 / 37.9 / 41.0 s |
 | 64 | 14 s | 34.8 / 28.1 s | 35.8 / 30.1 s |
 
-保留 drop-in `/etc/systemd/system/tbtun-hnd0.service.d/join64.conf`：两轮实测无副作用，
+保留 drop-in `/etc/systemd/system/tbtun-node.service.d/join64.conf`：两轮实测无副作用，
 恢复时间约降 15–25%。回滚：删该文件 + `systemctl daemon-reload` + `restart`。
 CASE-13 仍未稳定达「30 s 内 250」，且单路断开不自愈，门禁不通过。
 
 ### 11.6 生产状态
 
-本机 `/usr/local/bin/tbtun` = `7c48936e`；HND0 = `3f05c4a0`，备份 `tbtun.bak-g11`；
-`proxy-hnd0tbt4` 与 `tbtun-hnd0` active；两端 256 路；
-`/run/hnd0tbt4.yaml` = `fe5dab8b`（原始 smux 开启配置）；
-`tbtun-hnd0.service.d/join64.conf` 已装。
+本机 `/usr/local/bin/tbtun` = `7c48936e`；<node> = `3f05c4a0`，备份 `tbtun.bak-g11`；
+`proxy-<node-hnd>-tbt4` 与 `tbtun-node` active；两端 256 路；
+`<run-config>` = `fe5dab8b`（原始 外部代理后端复用层 开启配置）；
+`tbtun-node.service.d/join64.conf` 已装。
 
 ### 11.7 未达与残余风险
 
-1. 停摆 5/10 未改善；机制证据指向本地代理 smux stream 投递，用户禁止在该层实验。
+1. 停摆 5/10 未改善；机制证据指向本地代理 外部代理后端复用层 stream 投递，用户禁止在该层实验。
 2. 恒定 ~285 KB 有效在途窗口未定位、未修复；这是生产 6–9 Mbit/s 的定量上限来源。
 3. 单路断开不自愈（sync 模式缺半开检测），修复需改 `SessionCarrier`/`PathLink`
    健康判定，属敏感改动，本代未动。
@@ -1004,7 +1004,7 @@ CASE-13 仍未稳定达「30 s 内 250」，且单路断开不自愈，门禁不
 
 ### 12.2 三命题判定
 
-- P1「通告窗口小」：证伪。床上 `rb=8,000,000`；生产 HND0 的 flow socket 同样
+- P1「通告窗口小」：证伪。床上 `rb=8,000,000`；生产 <node> 的 flow socket 同样
   `rb8000000`。
 - P2「每轮只取 11–16 源」：证伪。`flowread=317/16,777,422/297`——317 次 Read
   读完全部 16.77 MB，WouldBlock 93.7%，每次 52.9 KB。
@@ -1030,16 +1030,16 @@ CASE-13 仍未稳定达「30 s 内 250」，且单路断开不自愈，门禁不
 但吞吐与停摆均无改善。
 
 判定：回滚。已 `install .bak-g12` + restart，sha=7c48936e，
-`ss -tn state established | grep -c ':39443'` = 256，服务 active。
+`ss -tn state established | grep -c ':<port>'` = 256，服务 active。
 
 ### 12.5 测量陷阱
 
-`ss -tn state established '( dport = :39443 )'` 在本机恒返 0，本代与前代多次据此
-误判「0 路」。正确命令：`ss -tn state established | grep -c ':39443'`。
+`ss -tn state established '( dport = :<port> )'` 在本机恒返 0，本代与前代多次据此
+误判「0 路」。正确命令：`ss -tn state established | grep -c ':<port>'`。
 
 ### 12.6 残余风险
 
-1. 生产下行 0.4–1.4 MB/s 的主导限制在本地代理 smux/转发层（长窗口 73.7 MB 积压）；
+1. 生产下行 0.4–1.4 MB/s 的主导限制在本地代理 外部代理后端复用层/转发层（长窗口 73.7 MB 积压）；
    用户禁止在该层实验，只记录。
 2. `stallNs` 不是用户可见瓶颈：步率升 1.36×，吞吐不变。
 3. 单路半开自愈仍未实现（CASE-13）。
@@ -1101,7 +1101,7 @@ CASE-13 仍为未通过。下一步读 `Client.fs` 的 `drainEvents/attachJoined
 ### 13.4 生产
 
 候选 AOT `1547a466`（3,992,936 B）；备份 `tbtun.bak-g13` = `7c48936e`。
-`install` + `systemctl restart tbtun-hnd0` 后 5 s 203 路、**9 s 256 路**，
+`install` + `systemctl restart tbtun-node` 后 5 s 203 路、**9 s 256 路**，
 服务 `active`。
 
 自愈实测（客户端 pid 2574251，256 条承载）：
@@ -1111,7 +1111,7 @@ CASE-13 仍为未通过。下一步读 `Client.fs` 的 `drainEvents/attachJoined
 | 杀 fd=277（非 0） | 0.52 s 回到 256 |
 | 杀 fd=5（path 0） | 1.55 s 回到 256 |
 
-`journalctl -u tbtun-hnd0` 同期见 `path 251/220/208/236/228/255 joined`，
+`journalctl -u tbtun-node` 同期见 `path 251/220/208/236/228/255 joined`，
 最终 256 路、active。
 
 ### 13.5 async 小池边缘缺陷（记录，未修）
@@ -1124,12 +1124,12 @@ CASE-13 仍为未通过。下一步读 `Client.fs` 的 `drainEvents/attachJoined
 ### 13.6 吞吐：本代不声称提升
 
 第十二代的长窗口三分账仍是主导证据：tbtun 写入 18443 121.4 MB，curl 只收
-47.7 MB，差额在本地代理的 smux/转发层；用户已禁止把本地代理当实验对象。本代只修
+47.7 MB，差额在本地代理的 外部代理后端复用层/转发层；用户已禁止把本地代理当实验对象。本代只修
 自愈，未改发送侧、协议、信用或 FEC，也不改变下行速度结论。
 
 ### 13.7 回滚
 
-`install /usr/local/bin/tbtun.bak-g13` + `systemctl restart tbtun-hnd0`，<15 s。
+`install /usr/local/bin/tbtun.bak-g13` + `systemctl restart tbtun-node`，<15 s。
 
 ### 13.8 残余风险
 
@@ -1142,14 +1142,14 @@ CASE-13 仍为未通过。下一步读 `Client.fs` 的 `drainEvents/attachJoined
 ### 14.1 继承审计
 
 - 两端并非同代：本机 `/usr/local/bin/tbtun` = `1547a466`（g13 客户端），
-  HND0 = `3f05c4a0`（g11 服务端）。交接报告“生产二进制 1547a466”只对本机成立。
-- HND0 上不存在 `.bak-g13` / `.bak-g14`；本机 `.bak-g14` 与现役同 hash，
+  <node> = `3f05c4a0`（g11 服务端）。交接报告“生产二进制 1547a466”只对本机成立。
+- <node> 上不存在 `.bak-g13` / `.bak-g14`；本机 `.bak-g14` 与现役同 hash，
   真实回滚目标仍是 `.bak-g13` = `7c48936e`。
-- 两端 `:39443` 各 256 条 ESTAB，`tbtun-hnd0` 与 `proxy-hnd0tbt4` 均 active；
-  HND0 `rmem_max = 16777216`。
+- 两端 `:<port>` 各 256 条 ESTAB，`tbtun-node` 与 `proxy-<node-hnd>-tbt4` 均 active；
+  <node> `rmem_max = 16777216`。
 - GatePass2 代码与单测与第十四代报告一致（`GatePass2Limit = 262144`、
   `admitsWith` 边界 4 例、`?gatePass2` 默认不变、两端 CLI 各暴露
-  `--gate-pass2`），但它**从未在任何二进制上运行过**：HND0 当前服务端没有这个开关。
+  `--gate-pass2`），但它**从未在任何二进制上运行过**：<node> 当前服务端没有这个开关。
 
 ### 14.2 GatePass2 假设被生产计数直接证伪
 
@@ -1170,9 +1170,9 @@ gate1=1299299/287211 gate2=392304/0
 
 ### 14.3 发送侧供给假设与参数化
 
-承载内核证据（同一窗口，本机与 HND0 的 `:39443` 连接）：
+承载内核证据（同一窗口，本机与 <node> 的 `:<port>` 连接）：
 
-- HND0 侧 `skmem:(tb=1762560, t=0, w=0, bl=0)`，即发送缓冲 1.76 MB、未发队列为 0；
+- <node> 侧 `skmem:(tb=1762560, t=0, w=0, bl=0)`，即发送缓冲 1.76 MB、未发队列为 0；
 - 连接标记 `app_limited`，`bbr bw:16–138 kbps`、`delivery_rate:12–37 kbps`、`cwnd:8–42`；
 - `bytes_retrans / bytes_sent` = 18–27%，`lastsnd` 2–4 分钟；
 - 本机侧 `rcv_wnd:73–270 KB`，按 RTT 314 ms 允许 1.9–6.9 Mbit/s/路，远高于实测。
@@ -1234,7 +1234,7 @@ GF(16) 上行均未改。
 
 ### 14.6 V1 故障：既有客户端冻结被重启触发
 
-V1 在 HND0 写 drop-in
+V1 在 <node> 写 drop-in
 `--notsent-lowat 32768 --tx-slots 32` 并 restart。服务端 29 s 到 256 路，
 `generate_204` 204/0.59 s，首轮 13.84 MB；随后一次 0 字节轮，重连后仅 0.46 MB，
 此后所有请求 10 s 超时。诊断：
@@ -1253,10 +1253,10 @@ g13 客户端没有把「服务端会话语义消失」判成会话丢失并 `Ex
 
 ### 14.7 恢复
 
-`ss -K dst 45.11.1.62 dport = :39443` 销毁 256 条承载 socket 后，处于 `Ssl`
+`ss -K dst <server> dport = :<port>` 销毁 256 条承载 socket 后，处于 `Ssl`
 （不可中断）的旧进程立即退出；systemd 拉起新进程，32 s 到 256 路，
-`generate_204` 204/0.69 s，客户端 RSS 38 MB。HND0 删除 `supply.conf` 并从
-`tbtun.bak-g15` 还原 `3f05c4a0`；服务端 `sessions=1`、`:39443` 256 条。
+`generate_204` 204/0.69 s，客户端 RSS 38 MB。<node> 删除 `supply.conf` 并从
+`tbtun.bak-g15` 还原 `3f05c4a0`；服务端 `sessions=1`、`:<port>` 256 条。
 
 生产最终状态：两端 `3f05c4a0`（服务端）+ `1547a466`（客户端），均 active，
 256 路；`7ffd15ae` 只留在本机 `/tmp/tbt-g15-pub`。
@@ -1269,11 +1269,11 @@ g13 客户端没有把「服务端会话语义消失」判成会话丢失并 `Ex
 - **新增阻塞项：客户端会话丢失判据。** 服务端重启后客户端可能停在 `paths=1`
   并对残留路径忙循环，`beginfail` 与 RSS 无上界；这必须先修，否则任何需要
   重启服务端的 A/B 都会把测量变成故障。
-- 回滚面：HND0 `install /usr/local/bin/tbtun.bak-g15` + restart（<15 s）；
+- 回滚面：<node> `install /usr/local/bin/tbtun.bak-g15` + restart（<15 s）；
   本机 `install /usr/local/bin/tbtun.bak-g13` + restart（<15 s）。
 - 停摆 5/10 与历史一致，本代任何吞吐中位都不可与峰值代直接比较。
-- CASE-2 本代尝试：下载窗口内两次 `ssh` 取 HND0
-  `ss -tinm state established | grep :39443` 的 `bytes_sent/bytes_retrans`
+- CASE-2 本代尝试：下载窗口内两次 `ssh` 取 <node>
+  `ss -tinm state established | grep :<port>` 的 `bytes_sent/bytes_retrans`
   汇总均返回空（ssh 退出为 0 但无行），该次测量作废。CASE-2 仍未重测；
   第四代 18.42% 与第六代 `retrans_total=4` 的冲突不得合并成一个数字。
 
@@ -1281,8 +1281,8 @@ g13 客户端没有把「服务端会话语义消失」判成会话丢失并 `Ex
 
 ### 15.1 继承审计
 
-- 生产与交接一致：本机 `1547a466`（3,992,936 B）、HND0 `3f05c4a0`（3,968,056 B），
-  两端 `tbtun-hnd0` active、`:39443` 各 256 条 ESTAB；HND0 drop-in 只有
+- 生产与交接一致：本机 `1547a466`（3,992,936 B）、<node> `3f05c4a0`（3,968,056 B），
+  两端 `tbtun-node` active、`:<port>` 各 256 条 ESTAB；<node> drop-in 只有
   `stats.conf`，`net.core.rmem_max = 16777216`。
 - 文档三处落点在：result 1278 行、cases 535 行、design 998 行、plan 618 行。
   第十四/十五代节与交接报告一致，V1 失败如实记为“不可判定并回滚”，未发现夸大。
@@ -1342,9 +1342,9 @@ g13 客户端没有把「服务端会话语义消失」判成会话丢失并 `Ex
 这是修复有效性的直接证据：同一个写循环，唯一差别是 opt 18。
 
 AOT 候选 `734318db`（4,001,144 B）已部署本机，备份 `tbtun.bak-g16`。
-部署后 35 s：active、`:39443` = 256、`generate_204` 204 / 0.734 s、`beginfail = 0`。
+部署后 35 s：active、`:<port>` = 256、`generate_204` 204 / 0.734 s、`beginfail = 0`。
 
-生产 3 次 HND0 restart（客户端 `734318db`、服务端 `3f05c4a0`）：
+生产 3 次 <node> restart（客户端 `734318db`、服务端 `3f05c4a0`）：
 
 | 次 | first250 | first256 | 客户端 PID | RSS |
 |---|---|---|---|---|
@@ -1366,15 +1366,15 @@ AOT 候选 `734318db`（4,001,144 B）已部署本机，备份 `tbtun.bak-g16`�
 - 本代**没有**任何吞吐提速声明。用户可见下行仍受第七/十二代定位的本地代理
   转发层限制（tbtun 长窗口写入 121 MB、curl 收 47.7 MB），而该层用户已禁止实验。
 - 发送侧供给 A/B（`--notsent-lowat 32768 --tx-slots 32`）本代未执行：
-  前置缺陷刚修完，HND0 仍需再部署一次服务端候选；判据与切片已固定在
+  前置缺陷刚修完，<node> 仍需再部署一次服务端候选；判据与切片已固定在
   plan §14 的 T10/T11，后继可在安全前提下直接执行。
 
 ### 15.6 最终状态与回滚面
 
 - 本机 `/usr/local/bin/tbtun` = `734318db`（4,001,144 B），备份 `tbtun.bak-g16`；
-  `tbtun-hnd0` active、256 路、RSS 70 MB。
-- HND0 未改：`3f05c4a0`（3,968,056 B），`tbtun-hnd0` active、256 路。
-- 回滚：`install /usr/local/bin/tbtun.bak-g16` + `systemctl restart tbtun-hnd0`（<15 s）。
+  `tbtun-node` active、256 路、RSS 70 MB。
+- <node> 未改：`3f05c4a0`（3,968,056 B），`tbtun-node` active、256 路。
+- 回滚：`install /usr/local/bin/tbtun.bak-g16` + `systemctl restart tbtun-node`（<15 s）。
 - 参数级关闭：`--user-timeout-ms 0`，不需要换二进制。
 - 未提交：工作树的 src 改动仍未 commit，后继必须先按代收口再继续。
 
@@ -1382,14 +1382,14 @@ AOT 候选 `734318db`（4,001,144 B）已部署本机，备份 `tbtun.bak-g16`�
 
 ### 17.1 审计
 
-- 生产快照：本机 `734318db`（4,001,144 B）、HND0 `3f05c4a0`（3,968,056 B），两端
-  `active`、`:39443` 各 256 路；`HEAD 4347b96`，`git diff HEAD -- src tests` 为空，
+- 生产快照：本机 `734318db`（4,001,144 B）、<node> `3f05c4a0`（3,968,056 B），两端
+  `active`、`:<port>` 各 256 路；`HEAD 4347b96`，`git diff HEAD -- src tests` 为空，
   生产客户端源码可由提交重建。
-- `cases.md` 修正 9 处失效的 `ss ... '( dport = :39443 )'` 过滤语法（本机实测恒返 0），
+- `cases.md` 修正 9 处失效的 `ss ... '( dport = :<port> )'` 过滤语法（本机实测恒返 0），
   CASE-13 第十六代证据行由「通过」降为「部分通过」（r2 无 `first250/first256`），
   新增 CASE-15 tbtun-only 归因用例。
 
-### 17.2 tbtun-only 对照（CASE-15，绕过本机 mihomo）
+### 17.2 tbtun-only 对照（CASE-15，绕过本机 外部代理后端）
 
 | 路径数 | 三轮 size（B/15 s） | speed（MB/s） | 中位 |
 |---|---|---|---|
@@ -1402,7 +1402,7 @@ AOT 候选 `734318db`（4,001,144 B）已部署本机，备份 `tbtun.bak-g16`�
 `tx_head=3288 peer_ack=2891`（在途 397 步）、`queued=0`、`gate1=328887/79137`
 （deny 19%）、`srtt 1685 / minrtt 1129`（1.49×）。
 
-**判定：<2 MB/s，tbtun 单流下行缺陷成立；mihomo 不是唯一墙，甚至不是主墙。**
+**判定：<2 MB/s，tbtun 单流下行缺陷成立；外部代理后端 不是唯一墙，甚至不是主墙。**
 
 ### 17.3 信用窗口 `window/2` 尝试与回滚
 
@@ -1413,7 +1413,7 @@ AOT 候选 `734318db`（4,001,144 B）已部署本机，备份 `tbtun.bak-g16`�
 
 - 回环床 16 MiB：基线 5.676 s（2.96 MB/s），改后 5.950 s（2.82 MB/s）。
   但同床 target 直连就要 4.559 s（3.68 MB/s），**该床不能判定 tbtun 上限**。
-- 生产第二实例（HND0 `3f05c4a0` 不变）：旧客户端三轮 23,096,097 / 7,872,641 /
+- 生产第二实例（<node> `3f05c4a0` 不变）：旧客户端三轮 23,096,097 / 7,872,641 /
   3,960,353 B/15 s（1.54 / 0.52 / 0.26 MB/s，中位 0.52）；新 JIT 客户端
   `session up: paths=0 → paths=1 → session lost`（22 ms），0 字节，无有效对照。
 
@@ -1424,8 +1424,8 @@ AOT 候选 `734318db`（4,001,144 B）已部署本机，备份 `tbtun.bak-g16`�
 
 - 本代没有任何用户可见提速声明；CASE-1、CASE-12、CASE-14 仍不通过。
 - tbtun-only 的约 1 MB/s 尚未定位到单一代码行；已排除路径数、FEC（客户端
-  `rho=0.03`、`cell_loss=0`）、承载健康、信用总量与 mihomo。
+  `rho=0.03`、`cell_loss=0`）、承载健康、信用总量与 外部代理后端。
 - 事故：清理第二实例时 `fuser -k 18081/tcp` 误杀本机 omp 的 node 进程
   （pid 2784797）；守护器已重建（2644437）。后续只用自己记录的 pid 清理。
-- 生产未改：本机 `734318db`、HND0 `3f05c4a0`、256 路、`generate_204` 204/1.398 s；
+- 生产未改：本机 `734318db`、<node> `3f05c4a0`、256 路、`generate_204` 204/1.398 s；
   第二实例端口已释放，无残留。

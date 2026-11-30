@@ -6,8 +6,8 @@ A 4-worker 32 MiB `Content-Length` POST through the client stalled every flow, i
 new TLS handshakes. `send()` on the application side filled the kernel buffer, then timed
 out. `curl` through the same listener timed out until the client process was restarted.
 
-Observed on the HND0TBT4 deployment: client `127.0.0.1:18443`, server
-`45.11.1.62:39443`, both kernel-TCP carriers, 256 paths.
+Observed on the production deployment: client `127.0.0.1:18443`, server
+`<server>:<port>`, both kernel-TCP carriers, 256 paths.
 
 ## Evidence
 
@@ -35,7 +35,7 @@ On a 256-path carrier, one late DATA cell creates a pending row; every subsequen
 on every path then enters Gauss-Jordan elimination. With TCP jitter, thousands of parities
 for future steps arrive before their sources. The decoder held up to 16,384 pending rows
 and, for each newly known source, scanned every row (`substitute`), and for each pivot
-scanned every row again (`addPivot`). On HND0's QEMU CPU (no AVX, scalar GF(16) path),
+scanned every row again (`addPivot`). On <node-hnd>'s QEMU CPU (no AVX, scalar GF(16) path),
 one `Service` call spent 33 s inside that elimination, so `tryAccept`, path reads and
 WIN_ACK all stopped.
 
@@ -75,15 +75,14 @@ loop away for the whole elimination pass. Even with a bounded decoder this would
 - Same 4-worker 32 MiB reproduction: server `csvc_us` peaks around 124 ms (was 33 s);
   path sets stay at 256; `tx_head`/`peer_ack` keep advancing; no restart needed.
 - During 4 × 4 MiB and 4 × 16 MiB acknowledged uploads, parallel
-  `curl https://1.1.1.1/cdn-cgi/trace` through the tunnel returned `ip=45.11.1.62`.
+  `curl https://1.1.1.1/cdn-cgi/trace` through the tunnel returned `ip=<server>`.
 - After the upload, `flow_credit` shows `reserve=0`, `tx_head == peer_ack`, and the grant
   stays ahead of the head: the session drains and accepts new work without a restart.
-- `:39443` still answers a garbage probe with zero payload; Xray `:8443`, Hysteria `:444`
-  and warp-go are unchanged.
+- The carrier listener `:<port>` still answers a garbage probe with zero payload; other services on `:<port>` and `:<port>` are unchanged.
 
 ## Note on throughput
 
-The HND0 uplink is about 2.5 Mbit/s. A 32 MiB upload takes minutes to drain even with a
+The <node-hnd> uplink is about 2.5 Mbit/s. A 32 MiB upload takes minutes to drain even with a
 healthy tunnel; new flows then wait behind that queue. The bug was the permanent stall and
 the 33 s accept blackout, not the queue itself.
 
@@ -95,7 +94,7 @@ together (8 KiB window clamp, 256 KiB aggregate unsent cap, erasure-shrunk full-
 distinct TCP 5-tuples, and those changes were removed. Window clamp is 600 KiB again,
 rho is the configured 0.25, NACK stall is 20 ms.
 
-HND0's QEMU CPU has SSE2 and not SSSE3, so GF(16) multiply-add was the scalar byte table.
+<node-hnd>'s QEMU CPU has SSE2 and not SSSE3, so GF(16) multiply-add was the scalar byte table.
 `Gf16.sse2MulX` is the same field (x^4 + x + 1), shift-and-reduce, used only when SSSE3
 is absent. It is not a weaker code.
 
@@ -138,8 +137,8 @@ forces the scalar GF(16) path. These data do not identify the GF(16) branch used
 - `iter_us_max` is 41/42 ms with intrinsics enabled and 42/33 ms with them disabled.
 - Bulk iperf is capped by the 200 Mbit/s shaper and hides the difference. The 64-flow echo
   mix is CPU-bound and halves.
-- HND0 has SSE2 but no SSSE3. The code prefers SSSE3 when available. This testbed comparison
-  does not isolate `sse2MulAdd`, nor does it measure real 256-path HND0 upload. P2-10 remains open.
+- <node-hnd> has SSE2 but no SSSE3. The code prefers SSSE3 when available. This testbed comparison
+  does not isolate `sse2MulAdd`, nor does it measure real 256-path <node-hnd> upload. P2-10 remains open.
 - The A/B requires a JIT binary because NativeAOT ignores `DOTNET_EnableHWIntrinsic`. The
   async e2e normally runs an AOT server, so this measurement used the same JIT build for
   both sides.

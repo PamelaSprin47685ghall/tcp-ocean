@@ -1,6 +1,6 @@
 # 链路提速验收用例集（2026-11-20）
 
-> 目标：本机 ↔ HND0 生产链路（256 路 TCP、TCP-only、内层 `127.0.0.1`）的下行吞吐
+> 目标：本机 ↔ <node> 生产链路（256 路 TCP、TCP-only、内层 `127.0.0.1`）的下行吞吐
 > 从 2026-11-20 实测的好轮 0.21–0.83 MB/s、停摆轮 0 提升到可用量级，且不以缩减
 > 路径数、放松断言或改变既有产品策略换取速度。绝对基线随测量时段变化，CASE-1 使用
 > 同窗口相对口径，不把任一时段的绝对数写死。
@@ -20,7 +20,7 @@
 > |---|---|---|
 > | H1 发送侧无组级速率控制 | 256 路聚合同步突发越过瓶颈 BDP，尾丢转成重传与 cwnd 减半 | 开 `--pace` 后 CASE-2 重传 ≤5% 且 CASE-1 中位不升 ⇒ H1 不充分 |
 > | H2 接收前沿与信用回收 | 前沿步进慢 ⇒ `RxDelivered` 不推进 ⇒ 信用按本地应用写入回收，服务端 TxLimit 停在已交付处 | CASE-9 中 `rx_ack` 步/s 与交付字节率偏差 >50%，或 `RxDelivered` 停滞 >2 s 且 `tx_head − peer_ack` 不为 0 ⇒ H2 成立 |
-> | H3 外层供数与 smux 复用 | 本地代理 `max-connections: 1` 把多请求复用到一条 VLESS 长连接，HND0 直连 219 Mbit/s 而隧道 8–10 Mbit/s | HND0 直连与隧道同 URL 比值 >5×，且两端 stats 显示发送队列空 ⇒ H3 至少是共同成因 |
+> | H3 外层供数与 外部代理后端复用层 复用 | 本地代理 `max-connections: 1` 把多请求复用到一条 外部代理后端协议 长连接，<node> 直连 219 Mbit/s 而隧道 8–10 Mbit/s | <node> 直连与隧道同 URL 比值 >5×，且两端 stats 显示发送队列空 ⇒ H3 至少是共同成因 |
 >
 > 已有一组反证必须写进判定：同一影子服务、同一 OCA，开节拍 8.52 Mbit/s
 > （15 s 收 15,974,400 B）、关节拍 18.11 Mbit/s（11.58 s 收齐 25 MiB），开节拍时
@@ -47,26 +47,26 @@
 
 ## CASE-0 部署与回滚通道（前置）
 
-- **path**：本机 `/usr/local/bin/tbtun` 与 `tbtun-hnd0` 单元；HND0
+- **path**：本机 `/usr/local/bin/tbtun` 与 `tbtun-node` 单元；<node>
   `/usr/local/bin/tbtun` 与云端单元；候选二进制及其 sha256。
 - **threshold**：90。
 - **steps**
   1. 记录两端当前状态：`sha256sum /usr/local/bin/tbtun`、
-     `systemctl is-active tbtun-hnd0`、本机
-     `ss -tn state established | grep -c ':39443'`、HND0 侧同式。**不要用
-     `ss ... '( dport = :39443 )'` 过滤：本机已实测恒返 0（见证据表「测量陷阱」）。**
-  2. 本机部署：`systemctl stop tbtun-hnd0` →
+     `systemctl is-active tbtun-node`、本机
+     `ss -tn state established | grep -c ':<port>'`、<node> 侧同式。**不要用
+     `ss ... '( dport = :<port> )'` 过滤：本机已实测恒返 0（见证据表「测量陷阱」）。**
+  2. 本机部署：`systemctl stop tbtun-node` →
      `install -m 755 <候选> /usr/local/bin/tbtun` →
-     `systemctl start tbtun-hnd0`，整段计时；12 s 后确认 ≥254 且 30 s 内到 256 路。
+     `systemctl start tbtun-node`，整段计时；12 s 后确认 ≥254 且 30 s 内到 256 路。
   3. 本机回滚：`install` 回备份 `<二进制>.bak`，重启，同样确认 256 路，计时。
-  4. HND0 通道只接受三种已核实的形态：(a) ≤64 KiB 的小文件，传后必须 `sha256sum`
+  4. <node> 通道只接受三种已核实的形态：(a) ≤64 KiB 的小文件，传后必须 `sha256sum`
      与本地一致；(b) 远端源码树与本地同一 commit（含 `Trace.FlowGap`）后远端
      `dotnet publish -r linux-x64 -p:NuGetAudit=false -p:TreatWarningsAsErrors=false`；
-     (c) 经本机 `17893` 隧道 HTTP 上传到 HND0 loopback 接收器（第九代实测：HND0
-     起临时 `python3` 接收器 `127.0.0.1:19601`，本机
+     (c) 经本机 `17893` 隧道 HTTP 上传到 <node> loopback 接收器（第九代实测：<node>
+     起临时 `python3` 接收器 `127.0.0.1:<port>`，本机
      `curl --proxy http://127.0.0.1:17893 -X POST --data-binary`，1 MB 与 3.9 MB
      两次 `sha256` 均相符，3.9 MB 用时 5.94 s），判据为上传耗时 <120 s 且 hash 相符。
-     该通道优先用于换 HND0 二进制。大文件 scp、256 KB 分块、无基线远端 publish
+     该通道优先用于换 <node> 二进制。大文件 scp、256 KB 分块、无基线远端 publish
      已是失败样本，不再重试。
   5. 若 (a)(b) 都不可用，则服务端改动不进入本轮生产 A/B，只做本机客户端单变量；
      该判断必须写入结果文档，不得含糊成“计划上线”。
@@ -85,27 +85,27 @@
 
 ## CASE-1 生产下行吞吐持续性
 
-- **path**：本机 `17893` → 本地本地代理 HND0TBT4（VLESS）→ 本地 tbtun client → 隧道 →
-  HND0 tbtun server → `127.0.0.1:18443` 本地代理-tbt4 → fast.com IPv4 OCA。
+- **path**：本机 `17893` → 本地代理 <node-hnd>-tbt4（外部代理后端协议）→ 本地 tbtun client → 隧道 →
+  <node> tbtun server → `127.0.0.1:18443` 本地代理-tbt4 → fast.com IPv4 OCA。
 - **threshold**：80。
 - **steps**
-  1. 在 HND0 取新 targets，并固定一个 IPv4 OCA URL：
+  1. 在 <node> 取新 targets，并固定一个 IPv4 OCA URL：
      `TOKEN='YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm'`；
-     `ssh root@45.11.1.62 "curl -sS 'https://api.fast.com/netflix/speedtest/v2?https=true&token=$TOKEN&urlCount=5'"`；
+     `ssh root@<server> "curl -sS 'https://api.fast.com/netflix/speedtest/v2?https=true&token=$TOKEN&urlCount=5'"`；
      选一个 `ipv4-*` target，记下完整 URL。
-  2. HND0 直连同一 URL 验证供数（不计入本用例）。直连 `speed_download` 低于 50 Mbit/s、
+  2. <node> 直连同一 URL 验证供数（不计入本用例）。直连 `speed_download` 低于 50 Mbit/s、
      或低于当轮隧道中位的 5 倍，或非 200，则该轮无效。curl 的 `speed_download` 单位是
      B/s，`Mbit/s = speed_download * 8 / 1e6`；2026-11-20 复核同一 OCA 为
      26,214,400 B / 0.955 s ≈ 27.4 MB/s ≈ 219 Mbit/s。旧门槛 30 Mbit/s 是在把
      B/s 当 Mbit/s 读的背景下写的，会与前代 15.87 的实测自相矛盾，故废弃。
-     `ssh root@45.11.1.62 "curl -sS --max-time 10 -o /dev/null -w 'code=%{http_code} size=%{size_download} speed=%{speed_download} time=%{time_total}\n' '$URL'"`。
+     `ssh root@<server> "curl -sS --max-time 10 -o /dev/null -w 'code=%{http_code} size=%{size_download} speed=%{speed_download} time=%{time_total}\n' '$URL'"`。
   3. 本机连续 5 轮，每轮 ≤15 s，不并发其他下载：
      `curl --proxy http://127.0.0.1:17893 -sS --max-time 15 -o /dev/null -w 'code=%{http_code} size=%{size_download} speed=%{speed_download} time=%{time_total}\n' "$URL"`。
-  4. 每轮前后各取一次连接数与 stats：`ss -tn state established | grep -c ':39443'`；
-     `journalctl -u tbtun-hnd0 -n 1 --no-pager -o cat`；HND0 侧
-     `ssh root@45.11.1.62 "ss -tn state established | grep -c ':39443'; journalctl -u tbtun-hnd0 -n 2 --no-pager -o cat"`。
+  4. 每轮前后各取一次连接数与 stats：`ss -tn state established | grep -c ':<port>'`；
+     `journalctl -u tbtun-node -n 1 --no-pager -o cat`；<node> 侧
+     `ssh root@<server> "ss -tn state established | grep -c ':<port>'; journalctl -u tbtun-node -n 2 --no-pager -o cat"`。
   5. 把 5 轮原始输出写入一个新目录（如 `/tmp/tbt-link-$(date +%s)`），失败样本也保留。
-- **expected**：先满足 CASE-12 的停摆率（≤1/10），再比较中位：中位 ≥ 同窗口 HND0
+- **expected**：先满足 CASE-12 的停摆率（≤1/10），再比较中位：中位 ≥ 同窗口 <node>
   直连的 1/5，且 ≥ 当次好轮基线的 1.5×；总体相对标准差 < 20%，至少 4/5 收到
   HTTP 200，每轮前后两端都保持 256 路。**绝对门槛 20 Mbit/s 已废弃**：第七代 10 轮
   好轮只有 1.5–4.7 Mbit/s、停摆 5/10，把绝对数写死会把时段性停摆误判成代码退化。
@@ -115,19 +115,19 @@
   - just-below 80：停摆 2/10，或中位为基线 1.2–1.5×。
   - 60–75：停摆 3–4/10，或 2/5 无响应。
   - 0–50：停摆 ≥5/10。
-  - 硬失败（判 0）：任一轮非 256 路却计入样本；用 HND0 直连数字冒充隧道；丢弃失败样本；
+  - 硬失败（判 0）：任一轮非 256 路却计入样本；用 <node> 直连数字冒充隧道；丢弃失败样本；
     改动代理规则把目标变成 DIRECT；部署新二进制后 30 s 内无法完成一次 HTTPS 握手
     （TLS 错误或 0 字节），而同一 URL 在旧版上可完成。
-  - 扣分：未测上行 −10；未做 HND0 直连对照 −10；未记双端连接数 −5；未保存原始目录 −10。
+  - 扣分：未测上行 −10；未做 <node> 直连对照 −10；未记双端连接数 −5；未保存原始目录 −10。
   - 取整 5 分；两次评分差 > 5 时重评。
 
 ## CASE-2 承载 TCP 重传率
 
-- **path**：HND0 `eth0` 上 `sport = :39443` 的 256 条已建 TCP。
+- **path**：<node> `eth0` 上 `sport = :<port>` 的 256 条已建 TCP。
 - **threshold**：80。
 - **steps**
-  1. 选一个 CASE-1 的有效下载轮，在同一窗口内对 HND0 做前后快照：
-     `ssh root@45.11.1.62 "ss -tinmH state established | grep ':39443'" > before.txt`；
+  1. 选一个 CASE-1 的有效下载轮，在同一窗口内对 <node> 做前后快照：
+     `ssh root@<server> "ss -tinmH state established | grep ':<port>'" > before.txt`；
      下载结束后同样取 `after.txt`。
   2. 逐路配对的 `bytes_sent`/`bytes_retrans`（或 `retrans` 计数），只统计配对成功的路径。
   3. 同时记录本机 `nstat -az TcpRetransSegs TcpOutSegs` 的前后差作为旁证。
@@ -147,7 +147,7 @@
 - **path**：两端 tbtun stats 的 `srtt_ms`、`minrtt_ms`，以及同窗口承载 TCP 的 `rtt/rttvar`。
 - **threshold**：85。
 - **steps**
-  1. 在 CASE-1 的单轮下载窗口内每秒取 HND0 服务端与本地客户端的 stats 行。
+  1. 在 CASE-1 的单轮下载窗口内每秒取 <node> 服务端与本地客户端的 stats 行。
   2. 记录 `srtt_ms`、`minrtt_ms`、`queued`、`tx_head - peer_ack`、`gate1/gate2`
      的增量，其中 `gate2` 必须分别记 pass 与 deny；同时记 `beginfail`、`qhigh`
      的窗口增量。`beginfail` 是用户态发送槽满（`AsyncPathLink`，默认 16 槽），
@@ -177,7 +177,7 @@
      正常关闭。
   2. 生产：在 CASE-1 每轮前后取双端连接数，必须都是 256（或 257 含监听项，按历史口径说明）。
   3. 生产下载后核对客户端 `frames_out` 与 `cons_tx_b` 增量非零，服务端 `rx_cells` 增长。
-  4. 关闭后检查 HND0 端 `eventfd` 数量不随批次数增长。
+  4. 关闭后检查 <node> 端 `eventfd` 数量不随批次数增长。
 - **expected**：没有“少路运行”被当成优化结果；字节一致；关闭无描述符泄漏。
 - **rubric**
   - 100：四批全部 256 路且字节一致，生产每轮 256 路，`eventfd` 不增长。
@@ -189,11 +189,11 @@
 
 ## CASE-5 上行不退化
 
-- **path**：本机 → HND0 的 `tx_direction=up` 方向。
+- **path**：本机 → <node> 的 `tx_direction=up` 方向。
 - **threshold**：80。
 - **steps**
   1. 用同一 fast.com URL 通过生产代理做下载（下行）时，另起 `curl --proxy` 上传一个
-     本地 8 MiB 文件到 HND0 影子 HTTP（或复用现有回环校验端点），记录上行速率。
+     本地 8 MiB 文件到 <node> 影子 HTTP（或复用现有回环校验端点），记录上行速率。
   2. 对照改动前同一时段的 `interactive` 行与上行 `path_tx` 分布。
   3. 记录上行 `srtt_ms`、`rho`、`boosters`，确认没有把损失转移到上行。
 - **expected**：上行中位不低于改动前的 90%；交互（握手、DNS、小请求）不出现数秒卡顿。
@@ -231,13 +231,13 @@
 - **threshold**：85。
 - **steps**
   1. 目标无响应：用一个会超时的 URL 跑一轮，确认只有该 curl 失败，隧道与 256 路保持。
-  2. 单路断开：在 HND0 `ss` 找到一条承载并 `ss -K` 关闭，确认会话在本轮内补到 256 路
+  2. 单路断开：在 <node> `ss` 找到一条承载并 `ss -K` 关闭，确认会话在本轮内补到 256 路
      或至少不丢应用字节。
   3. 看门狗：正常 25 MiB 下载不触发 `proxy-watchdog` 重启；人为把阈值临时降到
      1 KiB 的独立实例（不影响生产）应触发一次并自动恢复。
   4. 回滚演练：把候选二进制换回 `f2b63e00…`，确认服务与 256 路恢复，再换回候选。
-  5. 整机重启（可延后）：记录新引导标识、`8890` 规则、`ip route get 45.11.1.62`
-     指向 `enp8s0`、双端 256 路、`17893` 可用。
+  5. 整机重启（可延后）：记录新引导标识、`<pref>` 规则、`ip route get <server>`
+     指向 `<iface>`、双端 256 路、`17893` 可用。
   6. 清理：影子监听、防火墙规则、临时密钥、`/tmp` 目录全部撤除并核实。
 - **expected**：任一单点故障不把整条链路打成 0；回滚在 2 分钟内恢复；没有遗留影子资源。
 - **rubric**
@@ -271,7 +271,7 @@
 ## CASE-9 接收前沿推进与信用回收
 
 - **path**：本机客户端 stats 的 `rx_ack`/`rx_base`/`recovered`/`held`/`flow_credit`，
-  与 HND0 服务端 stats 的 `tx_head`/`peer_ack`/`queued`。
+  与 <node> 服务端 stats 的 `tx_head`/`peer_ack`/`queued`。
 - **threshold**：80。
 - **steps**
   1. 在 CASE-1 的单轮窗口内每秒取一行客户端 stats，另在窗口首尾各取一次服务端 stats。
@@ -299,7 +299,7 @@
 
 - **path**：本机无特权网络命名空间（`unshare -rn`）+ `tc qdisc netem delay 20ms rate 200mbit`，
   同一工作树构建的 `tbtun server/client`，256 路，32 MiB 下载；对照组为无 netem 128 MiB。
-  该用例不依赖 HND0，可在任何 Linux 主机复现。
+  该用例不依赖 <node>，可在任何 Linux 主机复现。
 - **threshold**：80。
 - **steps**
   1. 从服务端启动日志取 `up, S=… flow_rcvbuf_req=<请求> flow_rcvbuf_eff=<有效> rmem_max=<上限>`。
@@ -332,11 +332,11 @@
 
 ## CASE-11 并发流的内存上界
 
-- **path**：本机生产客户端（`/usr/local/bin/tbtun client`）+ 一条 VLESS/smux 长连接，
+- **path**：本机生产客户端（`/usr/local/bin/tbtun client`）+ 一条 外部代理后端协议/外部代理后端复用层 长连接，
   或回环测试床；对同一 URL 起 `N ∈ {1, 8, 64}` 条并发下载，每轮 ≤15 s。
 - **threshold**：80。
 - **steps**
-  1. 测前记录 `systemctl show tbtun-hnd0 -p MemoryCurrent`（或 `ps -o rss=`）与服务端
+  1. 测前记录 `systemctl show tbtun-node -p MemoryCurrent`（或 `ps -o rss=`）与服务端
      `rss_kib`；同时记录 `ss -tinm` 里 flow socket 的 `skmem` 与 `rcv_space`。
   2. 单流跑一轮 15 s，记录两端 RSS 增量与 `skmem.r` 峰值。
   3. 8 路、64 路各跑一轮，记录同样三项；每轮间隔 ≥3 s 让内核回收。
@@ -352,17 +352,17 @@
   - 硬失败：用 `RSS` 代替 `skmem` 记账；不记录流数；只测单流就外推。
   - 扣分：未读 `/proc/net/sockstat` −10；未做 64 路 −15。
 - **备注**：本地代理 `max-connections: 1` 会把多条 curl 复用成一条 flow，所以“并发流”
-  必须由独立 smux 连接或直连 tbtun 产生，否则测到的仍是单流。
+  必须由独立 外部代理后端复用层 连接或直连 tbtun 产生，否则测到的仍是单流。
 
 ---
 
 ## CASE-12 下行间歇停摆
 
-- **path**：本机 `17893` → 本地本地代理 `HND0TBT4` → 本地 tbtun client → 隧道 →
-  HND0 tbtun server → `127.0.0.1:18443` → 固定源（proof.ovh 100 MB 或 fast.com OCA）。
+- **path**：本机 `17893` → 本地代理 `<node-hnd>-tbt4` → 本地 tbtun client → 隧道 →
+  <node> tbtun server → `127.0.0.1:18443` → 固定源（proof.ovh 100 MB 或 fast.com OCA）。
 - **threshold**：85。
 - **steps**
-  1. 记录两端 hash 与 `ss -tan | grep ':39443' | grep -c ESTAB` 的数，要求 256。
+  1. 记录两端 hash 与 `ss -tan | grep ':<port>' | grep -c ESTAB` 的数，要求 256。
   2. 连续 10 轮，每轮独立进程：
      `curl --proxy http://127.0.0.1:17893 -sS --max-time 10 -o /dev/null -w 'code=%{http_code} size=%{size_download} speed=%{speed_download} time=%{time_total}\n' "$URL"`。
      轮间不加人为间隔；单轮 ≤12 s。
@@ -391,27 +391,27 @@
 
 ## CASE-13 路径池自愈（服务端重启与单路丢失）
 
-- **path**：本机客户端 `/usr/local/bin/tbtun client --paths 256`（由 `tbtun-hnd0`
-  单元以 client 模式拉起）与 HND0 服务端单元；确定性前置为
+- **path**：本机客户端 `/usr/local/bin/tbtun client --paths 256`（由 `tbtun-node`
+  单元以 client 模式拉起）与 <node> 服务端单元；确定性前置为
   `tests/e2e/test_async_lifecycle.py` 与新增的路径池单测。
 - **threshold**：85。
 - **steps**
   1. 记录前置：两端 `sha256sum /usr/local/bin/tbtun`、
-     `ss -tn state established | grep -c ':39443'` 为 256、一次
+     `ss -tn state established | grep -c ':<port>'` 为 256、一次
      `generate_204` 成功，并记录客户端进程启动时刻。
-  2. 回环床（不依赖 HND0）：同一构建，对服务端进程连续做 3 次主动 restart，
+  2. 回环床（不依赖 <node>）：同一构建，对服务端进程连续做 3 次主动 restart，
      每次 restart 后每 2 s 读一次客户端 paths 计数，记录“首次 ≥250”与“首次 =256”
      的耗时；3 次都必须 ≤30 s 达 250、≤60 s 达 256。
-  3. 生产：同样连续 3 次 `systemctl restart tbtun-hnd0`（HND0 侧），每次在 30 s 内取
-     `ss -tn state established | grep -c ':39443'`，必须 ≥250，60 s 内 256；每次恢复后
+  3. 生产：同样连续 3 次 `systemctl restart tbtun-node`（<node> 侧），每次在 30 s 内取
+     `ss -tn state established | grep -c ':<port>'`，必须 ≥250，60 s 内 256；每次恢复后
      做一次 `generate_204`，`time_total` ≤3 s。
   4. 单路断开，两例都必须做，且必须分别记录被杀的 path id（用客户端日志的
      `path N joined` 与两端 `path_tx` 列表反查）：
-     (a) **非 0 路径**：在 HND0 用 `ss -K` 关闭一条 `sport = :39443` 的承载，不重启
+     (a) **非 0 路径**：在 <node> 用 `ss -K` 关闭一条 `sport = :<port>` 的承载，不重启
      客户端，记录 60 s 内 paths 是否回到 256；
-     (b) **path 0（握手路径）**：先在本机 `ss -tn | grep ':39443'` 找到最早建立
+     (b) **path 0（握手路径）**：先在本机 `ss -tn | grep ':<port>'` 找到最早建立
      的那条承载（即客户端 `path_tx` 列表里缺 0 之前、服务端 `carrier.Paths` 的第一条），
-     在 HND0 对应 `sport` 上 `ss -K`，记录 60 s 内 paths 是否回到 256，以及客户端日志
+     在 <node> 对应 `sport` 上 `ss -K`，记录 60 s 内 paths 是否回到 256，以及客户端日志
      是否出现 `path 0 joined`。**未做 (b) 时本用例不得判通过**：第十二代在回环上
      两次 `ss -K` 均落在 path 0，结果恒为 255 且池从不补建（见证据表）。
   5. 旧版对照：把本机客户端换回 `f2b63e00…`（`/usr/local/bin/tbtun` 的备份），重复
@@ -445,12 +445,12 @@
 
 ## CASE-14 同会话随运行时长吞吐衰减
 
-- **path**：本机客户端 `tbtun-hnd0` 单元与 HND0 服务端单元；测量入口
+- **path**：本机客户端 `tbtun-node` 单元与 <node> 服务端单元；测量入口
   `curl --proxy http://127.0.0.1:17893`。
 - **threshold**：80。
 - **steps**
   1. 记录前置：两端 `sha256sum /usr/local/bin/tbtun`、
-     `ss -tn state established | grep -c ':39443'` 为 256、一次
+     `ss -tn state established | grep -c ':<port>'` 为 256、一次
      `generate_204` 成功、两端 stats 各取一次（含 `rho`、`cell_loss`、`srtt_ms`、
      `minrtt_ms`、`beginfail`）。记录客户端进程启动时刻，会话年龄从此刻算。
   2. 同一 URL（`https://proof.ovh.net/files/100Mb.dat`，记录响应头与大小）连续 10 轮，
@@ -491,9 +491,9 @@
 | CASE-4 256 路 | 第四代 | 2026-11-20 | 通过：部署后 23 s 见 252 路，测量期 256 路，client rx_ack 5838 > 0 | `/tmp/tbt-g4-prod-*` |
 | CASE-5 上行 | 第四代 | 2026-11-20 | 机制论证通过、未实测：客户端二进制未换，上行接收缓冲仍是自动调优；服务端上行写 target 受 SNDBUF 约束 | result §CASE-5 |
 | CASE-6 矩阵 | 第四代 | 2026-11-20 | 4 路不退化：bulk 175.5/175.4 vs 主线 174.7/175.0 Mbit/s，iperf 差 ≤1.3%，ping-under-bulk p99 52.9 vs 67.8 ms；16 路 5% 丢包未跑 | `/tmp/matrix-main-4p.log`、`/tmp/matrix-cand-4p.log` |
-| CASE-7 故障/回滚 | 第四代 | 2026-11-20 | 回滚 40 s 完成：旧版方向 35 s 到 225 路，新版方向 31 s 到 254 路；SSH 有一次 banner 超时 | HND0 `tbtun.bak-g4` |
+| CASE-7 故障/回滚 | 第四代 | 2026-11-20 | 回滚 40 s 完成：旧版方向 35 s 到 225 路，新版方向 31 s 到 254 路；SSH 有一次 banner 超时 | <node> `tbtun.bak-g4` |
 | CASE-8 长尾 | — | — | 未执行：截至第十二代没有慢消费长尾测量；其余证据行不得视为已覆盖本项 | — |
-| CASE-0 部署/回滚通道 | 第四代 | 2026-11-20 | 通过：gzip+`ssh cat` 1,958,693 B 约 7 分钟，sha256 相符后 install；回滚为 `tbtun.bak-g4` | `/tmp/tbtun-g4.gz`、HND0 `.bak-g4` |
+| CASE-0 部署/回滚通道 | 第四代 | 2026-11-20 | 通过：gzip+`ssh cat` 1,958,693 B 约 7 分钟，sha256 相符后 install；回滚为 `tbtun.bak-g4` | `/tmp/tbtun-g4.gz`、<node> `.bak-g4` |
 | CASE-9 前沿/信用 | 第四代 | 2026-11-20 | 部分：rx_ack 5838、rx_base 5518（推进中无停滞），但 flow_credit 余 9.8 KB < 1 MiB 门槛 | `/tmp/tbt-g4-prod-*` |
 | CASE-10 接收缓冲 | 第四代 | 2026-11-20 | 通过：回环复测 netem 256 路 32 MiB = 4.6687 s（前代 4.673 s），boosters/sealed 0.63%，qhigh 286，RSS 37 MB；生产 server RSS 70 MB | `/tmp/tbt-cand4`、回环复测目录 |
 
@@ -503,51 +503,51 @@
 | CASE-12 下行间歇停摆 | 第七代 | 2026-11-20 | 失败：10 轮 0 字节 5/10；停摆轮 tbtun 向 18443 写入 6–11 MB 而 curl 收 0；四窗口字段与 `max-connections: 4` 均无效 | `/tmp/tbt-g7-1795165621`、`/tmp/proxy-g7b` |
 | CASE-6 16 路 5% 丢包 | 第七代 | 2026-11-20 | 部分：bulk up/down/再 down = 144.8/148.3/147.8 Mbit/s，ping-under-bulk p99 121.4 ms；iperf 段被 180 s 上限截断 | `/tmp/tbt-g7-16p-loss.log` |
 | GatePass2Limit 床 | 第七代 | 2026-11-20 | 未执行：官方床每路 BDP≈250 KiB 与 256 KiB 同量级，降 32768 只会提前停发；正确床需每路 1 Mbit/s×314 ms | result 第七代节 |
-| S-7 细采样 | 第五代 | 2026-11-20 | 隧道 13.05 / 本机直连 44.9 / HND0 直连 41.9 Mbit/s（同一 URL）；18443 send-q 全 0；服务端 `flowread=2958/52561777/2808`、`queued=0`、grant 剩 501 步、flow credit 剩 3.85 MB。结论：限制在本地代理 VLESS 入站→DIRECT 的单流窗口，不在 tbtun 的承载、解码或信用 | `/tmp/tbt-s7-1795164088`、`/tmp/tbt-s7-server-1795164210` |
-| 第六代 smux 窗口 A/B | 第六代 | 2026-11-20 | 未通过：`max-stream-receive-window: 4194304` 5 轮 0/0.41/0/0.63/0.14 MB/s，无收益；已回滚。字段存在且 `本地代理 -t` 通过，但不是限制 | result 第六代节 |
-| 第六代 关闭 smux | 第六代 | 2026-11-20 | 不可用：大文件单流中位 0.43–0.50 MB/s、0 字节轮 1/8（smux 开 2/3），但短请求 3/3 `code=000`、ttfb 10 s 超时；已回滚 smux 开 | result 第六代节 |
-| CASE-12 第八代复测 | 第八代 | 2026-11-20 | 复现：0 字节轮内 18443 +6.5 MB/15 s、17893 accept `bytes_sent` 恒 39 B；HND0 `cell_loss 16.3%`、`srtt 1412/minrtt 726`、`tx_head=peer_ack` | `/tmp/tbt-g8-audit-1795166455`、`/tmp/tbt-g8-flow-1795166514` |
+| S-7 细采样 | 第五代 | 2026-11-20 | 隧道 13.05 / 本机直连 44.9 / <node> 直连 41.9 Mbit/s（同一 URL）；18443 send-q 全 0；服务端 `flowread=2958/52561777/2808`、`queued=0`、grant 剩 501 步、flow credit 剩 3.85 MB。结论：限制在本地代理 外部代理后端协议 入站→DIRECT 的单流窗口，不在 tbtun 的承载、解码或信用 | `/tmp/tbt-s7-1795164088`、`/tmp/tbt-s7-server-1795164210` |
+| 第六代 外部代理后端复用层 窗口 A/B | 第六代 | 2026-11-20 | 未通过：`max-stream-receive-window: 4194304` 5 轮 0/0.41/0/0.63/0.14 MB/s，无收益；已回滚。字段存在且 `本地代理 -t` 通过，但不是限制 | result 第六代节 |
+| 第六代 关闭 外部代理后端复用层 | 第六代 | 2026-11-20 | 不可用：大文件单流中位 0.43–0.50 MB/s、0 字节轮 1/8（外部代理后端复用层 开 2/3），但短请求 3/3 `code=000`、ttfb 10 s 超时；已回滚 外部代理后端复用层 开 | result 第六代节 |
+| CASE-12 第八代复测 | 第八代 | 2026-11-20 | 复现：0 字节轮内 18443 +6.5 MB/15 s、17893 accept `bytes_sent` 恒 39 B；<node> `cell_loss 16.3%`、`srtt 1412/minrtt 726`、`tx_head=peer_ack` | `/tmp/tbt-g8-audit-1795166455`、`/tmp/tbt-g8-flow-1795166514` |
 | H7 `min-streams=0` | 第八代 | 2026-11-20 | 证伪：17901(min0)/17902(min1)/17893 三路同步停摆，3 轮无区分 | `/tmp/tbt-g8-p2-1795166731` |
 | 窗口 `initial`+`max` 4 MiB | 第八代 | 2026-11-20 | 未观察到收益：17911/17912 三轮 0/131K/459K 对 0/377K/0，坏时段不可判定 | `/tmp/tbt-g8-winr-1795166926` |
-| goroutine dump | 第八代 | 2026-11-20 | 停摆栈：Relay→`smux.stream.Read→waitRead`、`recvLoop io.ReadFull`；metacubex/smux v0.0.0-20260105 + sing-mux v0.3.12 | `/run/hnd0tbt4.log:515-780` |
-| CASE-0 隧道上传 | 第九代 | 2026-11-20 | 通道成立：1 MB 与 3.9 MB 经 17893 POST 到 HND0 接收器，sha256 均相符，3.9 MB 用时 5.94 s；同期 scp 仍 11 KB/s 且截断 | HND0 127.0.0.1:19601；result §9.1 |
+| goroutine dump | 第八代 | 2026-11-20 | 停摆栈：Relay→`<proxy>.stream.Read→waitRead`、`recvLoop io.ReadFull`；metacubex/外部代理后端复用层 v0.0.0-20260105 + sing-mux v0.3.12 | `/run/<node-hnd>-tbt4.log:515-780` |
+| CASE-0 隧道上传 | 第九代 | 2026-11-20 | 通道成立：1 MB 与 3.9 MB 经 17893 POST 到 <node> 接收器，sha256 均相符，3.9 MB 用时 5.94 s；同期 scp 仍 11 KB/s 且截断 | <node> 127.0.0.1:<port>；result §9.1 |
 | CASE-12 新会话 | 第九代 | 2026-11-20 | restart 后 8 轮 9.55/7.86/5.23/1.46/0/4.24/0/6.28 MB/s，停摆 2/8；`--pace 1` 触发客户端 paths=1 冻结，30 s 未恢复，`su kill -9` 后恢复 | result §9.2–9.3 |
 | CASE-2 证据冲突 | 第九代 | 2026-11-20 | 仍未重测：第四代 18.42% 与第六代 `retrans_total=4`、`app_limited 225/256` 矛盾未消；本代只取 cell_loss 0.0002–0.0050 | result §9.2 |
 | CASE-13 路径池自愈 | | | 待执行：新客户端 3/3 restart 单测与生产、单路断开、旧版对照 | |
 | CASE-13 路径池补建 | 第十代 | 2026-11-20 | 部分：部署 22 s 到 255；服务端 restart 三次中两次 `first250=30/27 s`，另一次（修复前构建）45 s 只到 210；「单路 `ss -K` 1 s 回到 256」在第十一代同一动作下未复现 | `/tmp/tbt-g10-manual`、生产 `ss` |
 | CASE-13 复测 | 第十一代 | 2026-11-20 | 未通过：默认 `--join-concurrency 32` 三次 restart `first250=40.0/36.9/40.0 s`、`first256=41.0/37.9/41.0 s`；单路 `ss -K` 后 60 s 恒定 255，sync 模式无半开检测；`--join-concurrency 64` 后 `first250=34.8/28.1 s`、初次建池 45→14 s | `/tmp/tbt-g11-case13b.sh`、生产 `ss`/journal |
 | CASE-12/1 第十代 | 第十代 | 2026-11-20 | 10 轮 2.19/0.79/3.47/0/3.06/6.60/0/0/0/13.43 MB，停摆 5/10，中位约 1.1 Mbit/s；时段整体低，不可与第九代峰值比较 | bg_46、bg_47 |
-| CASE-0 部署通道复核 | 第十二代 | 2026-11-20 | 通过：本机客户端 `install` + `restart`，旧版备份 `tbtun.bak-g12`；回滚后 sha=7c48936e、`tbtun-hnd0` active、`ss -tn state established \| grep -c ':39443'` = 256 | `/tmp/tbt-g12-ab3-1795181126` |
+| CASE-0 部署通道复核 | 第十二代 | 2026-11-20 | 通过：本机客户端 `install` + `restart`，旧版备份 `tbtun.bak-g12`；回滚后 sha=7c48936e、`tbtun-node` active、`ss -tn state established \| grep -c ':<port>'` = 256 | `/tmp/tbt-g12-ab3-1795181126` |
 | CASE-12/1 第十二代 | 第十二代 | 2026-11-20 | 未通过：10 轮 16.61/5.08/0/7.41/0.18/8.18/0/7.11/0/3.11 MB，停摆 3/10，好轮中位 0.605 MB/s；修复（`stallNs` 20→2 ms）无用户可见收益，已回滚 | `/tmp/tbt-g12-ab3-1795181126` |
 | CASE-9 三分账 | 第十二代 | 2026-11-20 | 部分：短窗口 `RxDelivered` 6,252,876 B 对 curl 6,209,518 B（差 0.7%）；长窗口 10 轮 `RxDelivered` 121.4 MB 对 curl 47.7 MB（差 73.7 MB），积压在本地代理层 | `/tmp/tbt-g12-ab3-1795181126`、第十二代 result 节 |
 | CASE-13 半开检测 | 第十二代 | 2026-11-20 | 检测生效、补建缺失：回环 `ss -K` 后两端 512→510、客户端 `paths=256→255` 并 60 s 恒定；两端 stats 的 `path_tx` 列表从 1 开始、不含 0，说明丢失的是握手路径 path 0，而 `PathPool` 只补 id 1..255 | `/tmp/tbt-g12-loop`（`client2.log`、`server.log`） |
-| 测量陷阱 | 第十二代 | 2026-11-20 | `ss -tn state established '( dport = :39443 )'` 在本机恒返 0；路径计数须用 `ss -tn state established \| grep -c ':39443'`（实测 256） | 本代 |
+| 测量陷阱 | 第十二代 | 2026-11-20 | `ss -tn state established '( dport = :<port> )'` 在本机恒返 0；路径计数须用 `ss -tn state established \| grep -c ':<port>'`（实测 256） | 本代 |
 | CASE-13 路径池自愈 | 第十三代 | 2026-11-20 | 部分通过：单路自愈（杀非 0 0.52 s、杀 path 0 1.55 s 回到 256；回环 `path 0 joined, paths=256`；部署后 9 s 建池 256）。**3 次服务端 restart 未在本代重测**，沿用 g11 的 28–35 s（其中一次 >30 s），不得写成 3/3 | `/tmp/tbt-g13-loop`、`/tmp/tbt-g13-prod-result.json` |
 | async 小池启动 | 第十三代 | 2026-11-20 | 未修：默认 async 下 `--paths 2` 首轮 paths=0 后 Exit 75；`--paths 256` 45 s 稳定 256，生产 256 路不受影响 | `/tmp/tbt-g13-mini` |
 | CASE-14 会话衰减 | 第十五代 | 2026-11-20 | 未通过：10 轮 13.57/0/6.14/0/4.82/0/3.31/0/0/2.29 MB，停摆 5/10；好轮 1.13→0.51→0.40→0.28→0.19 MB/s 单调降至 0.17×（<0.7×）；`rho 0.105→0.128`、`beginfail 0→3519` | `/tmp/tbt-g15-base`、result §14.5 |
 | GatePass2 / 发送侧供给 | 第十五代 | 2026-11-20 | GatePass2 证伪：生产 `gate2=392304/0`（deny=0），`beginfail` 来自 16 槽；V1（`--notsent-lowat 32768 --tx-slots 32`）触发既有客户端冻结：服务端 `sessions=0`、客户端 `paths=1`、`beginfail` 1.22 亿、RSS 22 GB，`ss -K` 后 32 s 恢复，判不可判定并回滚 | `/tmp/tbt-g15-prod`、result §14.2/14.6 |
-| CASE-13 三次 restart（第十六代） | 第十六代 | 2026-11-20 | 部分通过：客户端 `734318db`，服务端 `3f05c4a0`。r1 `first250=25 s`/`first256=26 s`、r3 `32 s`/`36 s`；r2 建池 24 s 后被 r3 打断，未取得数值。三次均 `session lost → 新 PID`，无 `paths=1` 忙循环；RSS 37 / 45 / 70 MB；最终 256 路、204/0.751 s。按本用例硬失败「只做 1 次 restart 就宣称 3/3」，r2 缺数值不计为 3/3 | `journalctl -u tbtun-hnd0`、生产 `ss`、result §15.4 |
+| CASE-13 三次 restart（第十六代） | 第十六代 | 2026-11-20 | 部分通过：客户端 `734318db`，服务端 `3f05c4a0`。r1 `first250=25 s`/`first256=26 s`、r3 `32 s`/`36 s`；r2 建池 24 s 后被 r3 打断，未取得数值。三次均 `session lost → 新 PID`，无 `paths=1` 忙循环；RSS 37 / 45 / 70 MB；最终 256 路、204/0.751 s。按本用例硬失败「只做 1 次 restart 就宣称 3/3」，r2 缺数值不计为 3/3 | `journalctl -u tbtun-node`、生产 `ss`、result §15.4 |
 | CASE-13 半开路径（第十六代） | 第十六代 | 2026-11-20 | 部分：`TCP_USER_TIMEOUT` 已设（30 s，`--user-timeout-ms` 可关）。进程级实验 2000 ms 设 2.484 s `ETIMEDOUT`、关闭 8.002 s 全 `EAGAIN`；**净丢 FIN/RST 的端到端半开场景未执行**，不得写成已通过 | `/tmp/tbt-ut.py`、result §15.4/15.5 |
-| CASE-1 发送侧供给（第十六代） | 第十六代 | 2026-11-20 | 未执行：前置崩溃已修，但 HND0 服务端候选未部署；判据与切片见 plan §14 T10/T11。本代无吞吐提速声明 | result §15.5 |
+| CASE-1 发送侧供给（第十六代） | 第十六代 | 2026-11-20 | 未执行：前置崩溃已修，但 <node> 服务端候选未部署；判据与切片见 plan §14 T10/T11。本代无吞吐提速声明 | result §15.5 |
 | CASE-15 tbtun-only 对照 | 第十七代 | 2026-11-20 | 完成：32 路 1.32/1.13/0.67 MB/s、256 路 1.47/0.65/0.91 MB/s；客户端 57.4 步/s × 17.6 KB；服务端读入 69.25 MB、955 B/次、WouldBlock 9、gate1 deny 19%。判定 <2 MB/s，tbtun 缺陷成立 | `/tmp/tbt-g17`、`/tmp/tbt-g17-b` |
 | 信用窗口 `window/2` | 第十七代 | 2026-11-20 | 未验证并回滚：床上基线 5.676 s、改后 5.950 s（同床 target 直连 4.559 s，床不可判）；生产第二实例旧客户端中位 0.52 MB/s，新 JIT 客户端 `paths=1 → session lost`，无有效对照。源码恢复 `window/8` | `/tmp/tbt-g17b`、result §17.3 |
 | 清理事故 | 第十七代 | 2026-11-20 | `fuser -k 18081/tcp` 误杀本机 omp node（pid 2784797），守护器已重建（2644437）；后续只用记录的 pid 清理。生产未受影响 | 本代会话 |
 
 ## CASE-15 tbtun-only 下行上限对照（归因诊断）
 
-- **path**：HND0 第二 `tbtun server --listen 0.0.0.0:39444 --target 127.0.0.1:18080 --max-paths 32`，
-  其中 `18080` 是 HND0 本机 `python3 -m http.server`，只提供 `/tmp/tbt-only/100mb.bin` 一个固定
-  文件；本机第二 `tbtun client --server 45.11.1.62:39444 --listen 127.0.0.1:18444 --paths 32`；
-  `curl http://127.0.0.1:18444/100mb.bin`。生产单元、`:39443` 会话与 mihomo 配置全部不动。
+- **path**：<node> 第二 `tbtun server --listen 0.0.0.0:39444 --target 127.0.0.1:18080 --max-paths 32`，
+  其中 `18080` 是 <node> 本机 `python3 -m http.server`，只提供 `/tmp/tbt-only/100mb.bin` 一个固定
+  文件；本机第二 `tbtun client --server <server>:39444 --listen 127.0.0.1:18444 --paths 32`；
+  `curl http://127.0.0.1:18444/100mb.bin`。生产单元、`:<port>` 会话与 外部代理后端 配置全部不动。
 - **threshold**：75。本用例是归因诊断，不替代 CASE-1；它的数字不得写成用户可见吞吐。
 - **steps**
-  1. 前置：生产 `:39443` 为 256 路；第二实例建池 32 路；一次 `curl` 成功。
+  1. 前置：生产 `:<port>` 为 256 路；第二实例建池 32 路；一次 `curl` 成功。
   2. 连续 3 轮，每轮 ≤15 s，轮间 0 间隔；记录 `code`、`size_download`、`speed_download`、`time_total`。
   3. 每轮前后各取一次第二 server 与第二 client 的 stats 一行；计算 `rx_ack` 增量（步/s）、
      `RxDelivered` 增量（每步字节）与 `flowread` 三元组增量。
   4. 清理：停第二 client、第二 server 与 `http.server`，删 `/tmp/tbt-only`；复验生产 256 路与一次
      `generate_204`。
-- **expected**：好轮中位 ≥5 MB/s ⇒ 墙在外层（mihomo），tbtun 数据面不是主因；<2 MB/s ⇒
+- **expected**：好轮中位 ≥5 MB/s ⇒ 墙在外层（外部代理后端），tbtun 数据面不是主因；<2 MB/s ⇒
   tbtun 单流下行缺陷成立；2–5 MB/s ⇒ 两侧都有份。步/s × 每步字节必须与 `speed_download`
   偏差 ≤20%。
 - **rubric**
@@ -555,13 +555,13 @@
   - just-PASS 75：中位 ≥5 MB/s，或 <2 MB/s 但归因数据完整。
   - just-below 70：只有中位，没有 stats 与步/s 对照。
   - 0–50：清理不完整，或把本用例数字当生产验收。
-  - 硬失败：改 mihomo 配置；留下第二实例；用本用例数字替代 CASE-1；只测一轮就判墙层。
+  - 硬失败：改 外部代理后端 配置；留下第二实例；用本用例数字替代 CASE-1；只测一轮就判墙层。
   - 扣分：未记步/s −10；未记两端连接数 −5；未清理 −20。
 
 ## 不可改的约束（验收前提）
 
-- 256 路 TCP、TCP-only、`:39443` 静默、无 TLS/REALITY、TFO/BBR 保留。
-- 本地代理 `max-connections: 1`、`min-streams: 1` 不变；不关 smux。
+- 256 路 TCP、TCP-only、`:<port>` 静默、无 TLS/REALITY、TFO/BBR 保留。
+- 本地代理 `max-connections: 1`、`min-streams: 1` 不变；不关 外部代理后端复用层。
 - `rho=0.25` 语义保留（自适应关闭时）；GF(16) 上行不改。
 - 8 MiB 单流信用、32 MiB 池为当前基线；若要改，必须另有单变量生产对照，不在本用例
   集的“通过”条件里。

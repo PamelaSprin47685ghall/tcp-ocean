@@ -4,7 +4,7 @@
 
 本地经隧道下载 proof.ovh.net 的 100 MB 文件，连续三次 30 s 只得到
 1.9 Mbit/s、连接失败、2.9 Mbit/s；同一时段本地上行方向正常
-（minrtt 311 ms、beginfail 0）。HND0 服务端下行 stats 显示
+（minrtt 311 ms、beginfail 0）。<node-hnd> 服务端下行 stats 显示
 `minrtt 4.77 s → 13.0 s → 16.4 s`、`srtt 19.7 s`、`beginfail 49/秒`。
 
 ## 根因
@@ -39,7 +39,7 @@ pacing 全部按十几秒缩放，发送队列进一步变长，形成正反馈�
 
 - 30 s 下载三次：20.2、11.5、9.9 Mbit/s（修复前 1.9、0、2.9）。
 - 30 MiB 上传 11.7 s ≈ 21.5 Mbit/s，服务端计数逐字节一致。
-- HND0 下行 `minrtt 331 ms`、`srtt 753 ms`，不再出现秒级最小值。
+- <node-hnd> 下行 `minrtt 331 ms`、`srtt 753 ms`，不再出现秒级最小值。
 - 两端 `paths=256`；本地上行 `minrtt 313 ms`。
 
 ## 官方矩阵

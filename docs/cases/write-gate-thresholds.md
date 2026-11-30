@@ -2,7 +2,7 @@
 
 ## 1. 为什么要改阈值
 
-真实链路（310 ms RTT、256 条承载 TCP）下行长期停在 15–16 Mbit/s，而 HND0 直连
+真实链路（310 ms RTT、256 条承载 TCP）下行长期停在 15–16 Mbit/s，而 <node-hnd> 直连
 proof.ovh 是 125 Mbit/s。诊断计数把范围一步步缩小：
 
 - `gate1` 每秒只通过约 508 次，`iter_n = 96` 轮/秒 → 每轮约 5 条路径被放行；
@@ -53,9 +53,9 @@ let admits (pass: int) (notSent: int) =
 
 ## 3. 一次空二进制部署事故
 
-部署脚本在 `rsync` 尚未完成时就到 HND0 上解压 `/tmp/tbtun-gate.xz`。文件不存在，
+部署脚本在 `rsync` 尚未完成时就到 <node-hnd> 上解压 `/tmp/tbtun-gate.xz`。文件不存在，
 `xz -dc` 输出空文件；脚本没有校验就 `install`，`/usr/local/bin/tbtun` 变成 0 字节
-（sha256 `e3b0c442…`），`tbtun-hnd0` 反复重启，生产链路中断。
+（sha256 `e3b0c442…`），`tbtun-node` 反复重启，生产链路中断。
 
 回滚：`systemctl stop` → `cp -a /usr/local/bin/tbtun.bak-gate /usr/local/bin/tbtun`
 → `systemctl start`。恢复后 sha256 `32b2f22b…`、`active`、NRestarts 0、本地 222 条
@@ -71,6 +71,6 @@ let admits (pass: int) (notSent: int) =
 ## 4. 验证状态
 
 - 本地：`889bd3f3…`，`active`。
-- HND0：`32b2f22b…`，`active`（回滚后），新压缩包待校验。
-- 下一步：确认 HND0 上 `/tmp/tbtun-gate.xz` 的 sha256 与本地一致，解压校验
+- <node-hnd>：`32b2f22b…`，`active`（回滚后），新压缩包待校验。
+- 下一步：确认 <node-hnd> 上 `/tmp/tbtun-gate.xz` 的 sha256 与本地一致，解压校验
   `889bd3f3…` 后再 `stop → install → start`，然后跑 20 秒下载读 `gate1` 增量。
