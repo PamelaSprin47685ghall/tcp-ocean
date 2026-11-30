@@ -127,12 +127,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// queueing behind its own sends, and that is the spec's congestion signal: the loss is
     /// then ours, so adding parity only feeds the queue that causes it.
     let mutable rttRatio = 1.0
-    // No sustainedQueueRounds in window mode: there srtt mixes the worst
-    // previous-hole close delay into every cumulative-ack sample, so the ratio
-    // never distinguishes queueing from waiting on parity. Window rho covers
-    // loss only; delay is the kernel congestion control's business, and it can
-    // see the path without the repair tail. The legacy (non-window) leg below
-    // still gates on rttRatio at its own 2.0x threshold.
+    /// Consecutive adaptation rounds with rttRatio above the queueing threshold.
+    /// Repair-driven srtt inflation is bursty (falls back after the hole closes);
+    /// shaper/queueing-driven inflation is sustained. A sustained high ratio with
+    /// stable minRtt means the delay is queueing, not wire loss.
+    let mutable sustainedQueueRounds = 0
     let smooth = 1.0 / float (max 1 fecWindowCells)
     /// Eight adaptation rounds of history. A rise that raises the peer's measured loss is our
     /// own queue, not the wire, and must be taken back; one round is too short to see it.
@@ -226,37 +225,38 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 if lossBase <= 0.0 then lossBase <- peerErasure
                 else lossBase <- lossBase + (peerErasure - lossBase) / 128.0
                 let holeFloor = if wndHoles >= 4.0 then min 0.25 (0.03 * wndHoles) else 0.0
-                // Two duties, two different pieces of evidence. This split is the design.
-                //
-                //   Burst duty — "can the code decode right now?": wndHoles, a decayed count
-                //   of the gaps the receiver had to name. It is direct decoder evidence, so it
-                //   may move within a round or two. holeFloor carries it.
-                //
-                //   Sustained-loss duty — "what does this path lose over time?": lossBase, a
-                //   128-round mean of the peer's erasure report. Deliberately slow, because an
-                //   erasure report cannot tell wire loss from a deadline our own parity queue
-                //   created: parity -> queue -> late cells -> "loss" -> higher floor -> more
-                //   parity. The long-horizon anchor is what breaks that loop; a spike cannot
-                //   ratchet the very parity that produced it.
-                //
-                // srtt takes no part here. In window mode a seal-to-cumulative-ack sample
-                // carries the repair round trip, so the ratio cannot separate queueing from
-                // waiting on parity, and gating on it collapsed real-loss throughput. Delay is
-                // the kernel's congestion control's business; this controller covers loss.
-                let queueingIndicator = 0.0
+                // Queueing discrimination: repair-driven srtt inflation is bursty (the hole
+                // closes and srtt falls back within a round or two), while shaper/queueing-
+                // driven inflation is sustained (the queue does not drain because the shaper
+                // is the bottleneck). Track consecutive rounds with rttRatio above 1.5.
+                // Only sustained elevation is queueing; bursty elevation is repair.
+                if rttRatio > 1.5 then sustainedQueueRounds <- sustainedQueueRounds + 1
+                else sustainedQueueRounds <- 0
+                let queueingIndicator =
+                    if sustainedQueueRounds < 3 then 0.0
+                    else min 1.0 (max 0.0 (rttRatio - 1.5) / 1.5)
+                // When queueing is detected, dampen the erasure-driven floor: the erasure
+                // report is inflated by deadline violations from queueing delay, not wire loss.
+                // The dampening is proportional: at full queueing (indicator=1.0) the erasure
+                // floor is halved, never zeroed. holeFloor is untouched: actual holes still
+                // need coverage. rhoFloor is untouched: the absolute minimum is inviolable.
                 let erasureFloor =
-                    if peerErasure > 0.01 then min 0.30 (2.0 * lossBase) else 0.0
+                    if peerErasure > 0.01 then
+                        let rawFloor = min 0.30 (2.0 * peerErasure)
+                        if queueingIndicator > 0.5 then rawFloor * (1.0 - queueingIndicator * 0.5)
+                        else rawFloor
+                    else 0.0
                 let floorEff =
                     min rhoMax
                         (max rhoFloor
                             (max holeFloor erasureFloor))
-                // Headroom for a burst, on the same anchor as the floor: 2.5 x the long-horizon
-                // loss plus a fixed allowance, never below 0.28. At steady loss this equals the
-                // former 2.5 x instantaneous report + 0.08; it differs only while a report spike
-                // is still being decided, which is exactly when parity must not chase itself.
-                // The floor takes precedence, and the single arbitration below shrinks an
-                // exceeded limit by at most 0.02 per round before hole growth is considered.
-                let ceiling = min rhoMax (max 0.28 (2.5 * lossBase + 0.08))
+                // A strict 6 * peerErasure ceiling previously limited recovery at 5.28 %
+                // erasure: throughput fell from 106.7 to 17.6 Mbit/s when bursts needed
+                // more parity. Use the greater of current and sustained loss, with a 0.28
+                // minimum, to leave room for bursts while limiting parity-induced queueing.
+                // The floor takes precedence; the single arbitration below reduces an
+                // exceeded limit by at most 0.02 per round before considering hole growth.
+                let ceiling = min rhoMax (max 0.28 (2.5 * max lossBase peerErasure + 0.08))
                 let limit = max floorEff ceiling
                 rhoRounds <- rhoRounds + 1L
                 rhoMean <- mean
@@ -337,25 +337,43 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // deep undershoot: parity clearly overshoots, step down faster
                         rho <- max floorEff (rho - 0.02)
                     elif abs err >= 0.3 then
+                        // Queueing freeze: when sustained high rttRatio proves the delay is
+                        // queueing (not wire loss), climbing rho adds parity to an already
+                        // congested queue, worsening the very delay that caused the false
+                        // erasure report. Freeze upward movement but allow downward correction.
+                        let stepEff =
+                            if queueingIndicator > 0.8 && step > 0.0 then 0.0
+                            else step
                         // Deadband: without it, a measured rate marginally above target
                         // ratchets rho upward in small steps every round until it parks at
                         // the cap (zero-loss e2e: rho pinned at 0.55 on TUN drop-tail holes,
                         // uplink 156 -> 121 Mbit/s). Only errors large enough to matter move rho.
-                        rho <- rho + step |> max floorEff |> min limit
-                    // No deadband decay here: in window mode holes and loss are the
-                    // only evidence, and srtt cannot separate queueing from waiting
-                    // on parity. A rise that raised the peer's measured loss is caught
-                    // by self-harm above; a self-filled queue is the kernel's to answer.
+                        rho <- rho + stepEff |> max floorEff |> min limit
+                    else
+                        // Deadband decay: when the hole error is too small to act on but
+                        // queueing is confirmed (sustained high rttRatio), the current rho
+                        // is still over-provisioned for a lossless-shaped link. Decay
+                        // proportionally to the queueing indicator so the controller
+                        // actively drains toward the floor instead of parking in the
+                        // deadband. Rate is bounded: at full queueing 0.008/round, at
+                        // half 0.004/round. Never below floorEff. This is the active
+                        // correction that complements the passive climb freeze above.
+                        if queueingIndicator > 0.5 then
+                            rhoLastBranch <- 5
+                            let decay = 0.008 * queueingIndicator
+                            rho <- max floorEff (rho - decay)
                     wndHoles <- wndHoles * 0.5
                     wndNackReports <- wndNackReports * 0.5
                 else
                     rhoLastBranch <- 6
                     // With insufficient evidence for a hole response, decay toward the
                     // current floor. The floor still protects reported loss and holes.
-                    // Decay toward the floor: in window mode holes and loss are the
-                    // only evidence. A self-filled queue still shows up as a loss
-                    // rise, which self-harm answers, and the floor bounds the drift.
-                    rho <- max floorEff (rho - 0.005)
+                    // When queueing is confirmed, accelerate the decay proportionally:
+                    // the parity is feeding a queue, not covering loss.
+                    let idleDecay =
+                        if queueingIndicator > 0.5 then 0.005 + 0.008 * queueingIndicator
+                        else 0.005
+                    rho <- max floorEff (rho - idleDecay)
                 rhoBranches.[rhoLastBranch] <- rhoBranches.[rhoLastBranch] + 1L
                 // decay the accumulators even when below the report threshold, so stale
                 // evidence from a previous traffic phase cannot steer a new one. Snap to zero

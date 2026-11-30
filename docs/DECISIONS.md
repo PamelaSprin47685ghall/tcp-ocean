@@ -389,13 +389,18 @@ F6 B3 交互死亡：ping-under-bulk ok=18/200、unrun=181、ontime 0.090、p99 
 
 验收与 falsifier：单测覆盖 (a) waited 前不 arm、waited 后 arm；(b) 冷却内不重复 arm；(c) 已解码/已释放步跳过；(d) 回归：windowMode 下 legacy `repairs` 恒空（防死锁形状）；(e) mask 被精确 NACK 的 lanes 经 `RemoveKnown` 收缩。床 B3 格：`ping-under-bulk` ontime 必须改善且 bulk 不退。预注册 falsifier：若 B3 型吞吐不升且 ontime 不改善，说明瓶颈不在发送端 arm 侧，转 W1b（接收端立即发 bitmap + lanes、乱序判断移发送端 RACK 窗），而不是加大 arm 频率。
 
-## W2 window 模式下 srtt 被累计确认污染，不可作排队判据（已实施，但形状被床测纠正）
+## W2 window 模式下 srtt 被累计确认污染：概念成立，但「删除阻尼」被床测否定（已回撤）
 
-状态：已实施，且**实施形状与原设计不同**——原设计只删 `queueingIndicator` 驱动，留下以瞬时 `peerErasure` 为锚的 `erasureFloor` / `ceiling`；床测证明那会打开正反馈。
+状态：**已回撤**（`64d5db1` 之上再回撤）。概念判断（window 模式 srtt 含修复往返尾，不能当排队证据）成立，但据此删除阻尼被两次床测否定，现保留 `fa59e62` 原阻尼代码。下文保留推理，作为「为何正确的前提导出了错误的改动」的存档。
+
+床测否定一（原形状，只删阻尼）：L8 20 ms/5%/8 路，OFF 124.8/115.2 → ON 102.7/108.5 = up **0.823×**，`up_rho_med` 0.025→0.097，`up_holes_max` 106→2062（**19.4×**）。
+床测否定二（换锚形状，`lossBase` 长程锚地板与上限）：同格 OFF 115.2/122.0 → ON 114.0/102.7 = up 0.990×、down **0.842×**，`down_holes_max` 94→1840（**19.6×**），`down_rho_med` 0.213→0.264。同一 OFF 水平下，W1-only（保留原阻尼）为 up 1.072×、down 1.032×、holes 1.49×/0.91×。
+
+结论（机制）：被删除的阻尼并非「错误信号带来的偶发副作用」，而是该系统当时唯一的**抽水机**——它把 rho 从上限拉回与损失相称的水平。srtt 在 window 模式确实被污染，但它与「修复在等、parity 没换来进展」同向，所以它触发的加速衰减**效果正确、信号错误**。换锚（地板/上限改读长程均值）只修正了地板，没有提供任何把 rho 从上限抽回的力，因此下行仍被钉在 0.26–0.28 并以 parity 挤占 goodput。
+
+因此恢复 `fa59e62` 的 dampening，并把「用正确信号复现该抽水效果」列为 W4（见下）。
 
 床测反证（OFF = fa59e62，ON = fa59e62 + W1 + 原形状 W2，L8 20 ms/5%/8 路）：up 102.7 / 124.8 = **0.823×**，`up_rho_med` 0.025 → 0.097，`up_holes_max` 106.15 → 2061.81（**19.4×**）。同床 W1-only 为 1.072×，故回归源是原形状的 W2，不是 W1。机制：地板/上限读瞬时擦除上报，而 parity → 排队 → 迟到 → 被判擦除 → 地板更高 → 更多 parity，构成自激；srtt 门控被删后 再无任何刹车。
-
-正确形状（已实施）：**一条原理，两处应用**——慢变量锚长程、快变量管突发。`erasureFloor = min 0.30 (2.0 × lossBase)`、`ceiling = min rhoMax (max 0.28 (2.5 × lossBase + 0.08))`，`lossBase` 是 128 轮长程均值（追不动瞬时尖峰）；突发覆盖仍由 `holeFloor = min 0.25 (0.03 × wndHoles)` 承担，它读解码失败的直接证据。稳态下与旧式 `2.5 × report + 0.08` 等值，只在尖峰期间不同。srtt 依旧不参与。
 
 下文保留原设计的机制推导与验收规格，作为该实现的依据；其中「实施方向」一段已被本节取代。
 
@@ -410,6 +415,29 @@ F6 B3 交互死亡：ping-under-bulk ok=18/200、unrun=181、ontime 0.090、p99 
 与 K7 交互：K7 延长 reoTol → 洞关闭更慢 → srtt 污染更重 → W2 必要性上升（协同非重复）。W1 使洞关闭更快 → 污染减轻（双保险）。
 
 验收：单测 (t1) 注入 srtt 膨胀但 wndHoles / peerErasure 稳定 → rho 不被冻结、floorEff 由 holeFloor 主导；(t2) 真 selfHarm 场景独立触发回滚，证明安全不依赖 srtt；(t3) 短 RTT 5%（rttRatio ≈ 1.1、holes = 0）与旧行为逐字节一致。床：B3/B4 bulk ±3% 不退且 pingbulk ontime 不退；C 组（asym / 整形，真排队风险面）down ±5% 退化则回退到只解 freeze / decay 的分步方案。
+
+## W4 window rho 需要「进展/字节」抽水项（设计，待实施）
+
+状态：未实施。W2 的回撤留下一个真实缺口：window 模式没有一个**用正确信号**实现的抽水项。
+
+缺口的形式化：rho 上升的唯一正当理由是「解码进展随之上升」。若 rho 升而单位字节换来的步进进展不升，
+多余的 parity 只是挤占 goodput。B3/L8 实测都指向这一点：ON 下行 rho 0.26–0.28 时 holes 仍 1800+，
+goodput 反降 16%。`fa59e62` 的加速衰减恰好做到了这个效果，只是用被污染的 srtt 当代理。
+
+设计（建议实现形状）：
+1. 每轮采样自有计数：`progress = peerAck − lastPeerAck`（步进进展）、`sent = 本轮发送字节`
+   （或 `encoder.Head` 增量 × symbolSize 近似），`eff = progress / sent`。
+2. 保留 8 轮环（现有 `rhoHist`/`lossHist` 旁再加一条 `effHist`）。判据：`rho > floorEff` 且
+   `eff < eff8 × 0.85` 且 `rho > rho8 + 0.02` → 判为「parity 未换来进展」，以 0.02/轮抽回，并对
+   climbing 设 4–8 轮冷却。
+3. 只用自有计数，不读 srtt / rttRatio；与 W1（更快关洞）正协同：洞关得更快 → eff 更少被等待拉低。
+4. 保守回退：`eff` 在拥塞起始阶段天然偏低（起步慢启动），故必须在 `histFill ≥ 8` 且
+   `wndHoles ≥ 4` 时才允许判定，避免在冷启动削掉必要 parity（这正是历史上 5% 崩溃的失败模式）。
+
+验收与 falsifier（预注册）：单测覆盖 (a) rho↑ 而 eff 不升 → 抽回；(b) rho↑ 且 eff 同升 → 不抽；
+(c) `histFill < 8` 或 `wndHoles < 4` → 不判定；(d) 零损失稳态不变。床：L8/L4 的 down 必须 ≥ 0.98×
+且 `down_holes_max` 不得再放大 10×；R4 维持现状（W4 不承诺修 B3）。falsifier：若 L8 下行仍 ≤ 0.95×，
+说明抽水项不是瓶颈，下一步应查 parity 与内核排队交互（scheduler/shaper），而不是继续调控制律。
 
 ## W3 parity 行的渲染形状与便利 API 分离（已实施）
 

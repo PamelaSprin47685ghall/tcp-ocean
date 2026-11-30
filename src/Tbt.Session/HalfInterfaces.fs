@@ -30,11 +30,9 @@ type RhoControlSnapshot =
       PreciseLanes: int64
       OtherLanes: int64
       UnknownLanes: int64
-      /// Window-mode diagnostics. 0.0 in window mode by design: the feed that
-      /// would fill it, sustained rttRatio, mixes the worst previous-hole close
-      /// delay into srtt through cumulative acks, so it cannot separate queueing
-      /// from the repair tail. Diagnostic shape only; it does not drive rho
-      /// decisions. Non-window mode still fills it from rttRatio.
+      /// Sustained-queueing discriminator: 0.0 = no queueing evidence, 1.0 = full queueing.
+      /// Computed from consecutive rounds of elevated rttRatio; bursty repair-driven
+      /// inflation does not trigger it. Used to dampen the erasure-driven rho floor.
       QueueingIndicator: float }
 
 /// Contract of the sending half; implementations retain ownership of their state.
