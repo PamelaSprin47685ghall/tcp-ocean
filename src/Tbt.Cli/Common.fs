@@ -87,6 +87,15 @@ type Options(args: string[]) =
         | _ -> fallback
     member _.Has(name: string) = values.ContainsKey name
 
+/// --carrier kernel|udp. "kernel" (or "tcp") is the kernel TCP carrier and the default;
+/// "udp" the datagram carrier. Both ends resolve the name through this one function, so a
+/// typo fails on either side instead of silently selecting a different transport.
+let isUdpCarrier (o: Options) =
+    match (o.TextOr("carrier", "kernel")).Trim().ToLowerInvariant() with
+    | "" | "kernel" | "tcp" -> false
+    | "udp" -> true
+    | other -> failUsage ("--carrier must be kernel or udp; got: " + other)
+
 /// The build's version label, for `--version`. Answering "what am I" needs the assembly
 /// identity, and `GetName()` is the one reflection call NativeAOT cannot trim: the runtime
 /// needs that metadata to load the assembly at all. Nothing else here reads attributes —
@@ -300,3 +309,105 @@ let onInterrupt (action: unit -> unit) : IDisposable =
 /// Accept from a non-blocking listener; null when nothing waits.
 let tryAccept (listener: System.Net.Sockets.Socket) : System.Net.Sockets.Socket | null =
     try listener.Accept() with :? System.Net.Sockets.SocketException -> null
+
+/// Rotate the JSONL stats file at this size: the full file moves aside as `.1`
+/// (single generation, the older one is dropped) and a fresh file starts.
+/// Bounded by construction: at most cap + one period's lines on disk, times two files.
+[<Literal>]
+let statsFileCapBytes = 8L * 1024L * 1024L
+
+/// Minimal correct JSON string escaping onto a buffer: quotes, backslash and
+/// control characters; everything else passes through (UTF-8 encoded at write).
+let private appendJsonEscaped (sb: Text.StringBuilder) (text: string) =
+    for c in text do
+        match c with
+        | '"' -> sb.Append "\\\"" |> ignore
+        | '\\' -> sb.Append "\\\\" |> ignore
+        | '\b' -> sb.Append "\\b" |> ignore
+        | '\f' -> sb.Append "\\f" |> ignore
+        | '\n' -> sb.Append "\\n" |> ignore
+        | '\r' -> sb.Append "\\r" |> ignore
+        | '\t' -> sb.Append "\\t" |> ignore
+        | c when c < ' ' -> sb.Append("\\u" + (int c).ToString("x4")) |> ignore
+        | c -> sb.Append c |> ignore
+
+/// Append-only JSONL stats sink for `--stats-file`. One line per record, written in
+/// a single Write so a crash can lose or truncate only the last line; readers skip a
+/// trailing partial line. Rotation keeps the file bounded. Writes serialise on a lock
+/// because several coordinator threads can share one file on the server.
+///
+/// An empty path is a valid permanently-disabled sink, so callers need no option
+/// plumbing and no nullable disposal. The file never gates the data path:
+/// open/write/dispose failures disable the sink after one stderr warning instead of
+/// raising. The open is lazy at the first line, so a unit that never reaches a stats
+/// tick never creates the file.
+[<Sealed>]
+type StatsFile(path: string) =
+    let gate = obj ()
+    let sb = Text.StringBuilder 1024
+    let enabled = path.Length > 0
+    let mutable stream: FileStream | null = null
+    let mutable rotate = false
+    let mutable disabled = false
+    let mutable warned = false
+    member private _.Open() : FileStream =
+        if rotate then
+            rotate <- false
+            let rotated = path + ".1"
+            if File.Exists rotated then File.Delete rotated
+            File.Move(path, rotated)
+        match stream with
+        | null ->
+            let mode = if File.Exists path then FileMode.Append else FileMode.Create
+            let s = new FileStream(path, mode, FileAccess.Write, FileShare.ReadWrite)
+            stream <- s
+            s
+        | s -> s
+    /// One self-contained JSON record per call: ts (unix ms), role, tag, and the stats line
+    /// itself as one string field. The line stays the single source of truth — this file is
+    /// an outlet for it, not a parallel accounting.
+    member this.WriteLine (role: string) (tag: string) (line: string) =
+        if enabled && not disabled then
+            lock gate (fun () ->
+                if not disabled then
+                    try
+                        let s = this.Open()
+                        sb.Clear() |> ignore
+                        sb.Append "{\"ts\":" |> ignore
+                        sb.Append(unixMs ()) |> ignore
+                        sb.Append ",\"role\":\"" |> ignore
+                        appendJsonEscaped sb role
+                        sb.Append "\",\"tag\":\"" |> ignore
+                        appendJsonEscaped sb tag
+                        sb.Append "\",\"line\":\"" |> ignore
+                        appendJsonEscaped sb line
+                        sb.Append "\"}\n" |> ignore
+                        let text = sb.ToString()
+                        let bytes = Text.Encoding.UTF8.GetBytes text
+                        s.Write(bytes, 0, bytes.Length)
+                        s.Flush true
+                        if s.Length >= statsFileCapBytes then
+                            s.Dispose()
+                            stream <- null
+                            rotate <- true
+                    with _ ->
+                        disabled <- true
+                        match stream with
+                        | null -> ()
+                        | s -> (try s.Dispose() with _ -> ())
+                        stream <- null
+                        if not warned then
+                            warned <- true
+                            log ("stats-file disabled after write failure: " + path))
+    interface IDisposable with
+        member _.Dispose() =
+            lock gate (fun () ->
+                match stream with
+                | null -> ()
+                | s -> (try s.Dispose() with _ -> ())
+                stream <- null)
+
+/// `--stats-file PATH` shared resolution: empty or absent means the sink is disabled
+/// (the object still exists, so no caller handles an option or a null).
+let statsFileFromOptions (o: Options) =
+    new StatsFile(o.TextOr("stats-file", "").Trim())

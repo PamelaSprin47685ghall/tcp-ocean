@@ -296,6 +296,9 @@ let private runCore (o: Options) =
     let noPathGraceNs = int64 (max 0 (o.Int("no-path-grace-s", 30))) * 1_000_000_000L
     let windowClamp = o.Int("window-clamp", SocketTuning.WindowClamp)
     let statsMs = int64 (o.Int("stats-s", 0)) * 1000L
+    // --stats-file: JSONL mirror of the same stats lines (stderr / journald are lossy
+    // and hard to join). Several sessions share one sink; writes serialise inside it.
+    use statsFile = statsFileFromOptions o
     // Congestion-control re-init of carrier sockets (0 = off).
     // Default pick "degraded" reads cached PathHealth snapshots (zero getsockopt), does nothing
     // while idle, and only re-inits sockets stuck in Loss or BBR collapse (never healthy fast paths).
@@ -375,9 +378,18 @@ let private runCore (o: Options) =
     /// the window closes. The window is the old join timeout, so addressability is what it was; the
     /// difference is that nobody waits for it.
     let retiring = List<struct (Entry * int64)>()
+    // --carrier selects the path transport and nothing else. Both ends resolve the name
+    // through `isUdpCarrier`, and the combinations that cannot work are refused before any
+    // socket or TUN exists: a rejected flag must not leave a device, a listener, or a
+    // second TCP socket behind.
+    let isUdp = isUdpCarrier o
+    if isUdp && o.Has "tun" then failwith "--carrier udp and --tun are mutually exclusive"
+    if isUdp && o.Has "listen-ports" then
+        failwith "--carrier udp holds one datagram socket; --listen-ports needs the kernel TCP carrier"
     // Kernel TCP listener for paths (the baseline carrier); optional when a TUN is used.
     let listener: Socket | null =
         match listenAt with
+        | ValueSome _ when isUdp -> null
         | ValueSome at ->
             let l = new Socket(at.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
             l.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true)
@@ -414,7 +426,23 @@ let private runCore (o: Options) =
                      + " tun_drain=" + drainMode + " recv_budget=" + string recvBudget + ymsg)
                 t
         else null
-    if isNull listener && isNull tun then failwith "need --listen or --tun with --tun-listen"
+    // --carrier udp: one wildcard datagram socket on the --listen address serves every
+    // path (UDP carrier phase 1). A datagram is one frame; the demux routes bound peers
+    // straight to their path and offers unbound peers to the classifier (the bootstrap
+    // frame).
+    let demux: UdpDemux | null =
+        if isUdp then
+            match listenAt with
+            | ValueSome at ->
+                let s = new Socket(at.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
+                s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true)
+                s.Bind at
+                s.Blocking <- false
+                log ("server on " + at.ToString() + " (UDP carrier) -> " + target.ToString())
+                UdpDemux(s)
+            | ValueNone -> failwith "--carrier udp needs --listen"
+        else null
+    if isNull listener && isNull tun && isNull demux then failwith "need --listen or --tun with --tun-listen"
     let listenSocks =
         let extras =
             match listenAt with
@@ -457,10 +485,21 @@ let private runCore (o: Options) =
         let bytes = Array.append responseHead frame
         path.SendReliable(ReadOnlySpan bytes)
 
+    // UDP has no HTTP head: the bootstrap reply is one whole frame in one datagram.
+    // Write it through the path so the send goes out the demux's shared socket.
+    let udpReply (path: UdpServerPath) (frame: byte[]) =
+        let p = path :> IPath
+        let mutable span = Span<byte>.Empty
+        p.FrameLength <- frame.Length
+        if p.TryBeginFrame(&span) then
+            ReadOnlySpan<byte>(frame).CopyTo span
+            p.CommitFrame()
+
     let reply (path: IPath) (frame: byte[]) =
         match path with
         | :? PathLink as l -> kernelReply l frame
         | :? TunPath as t -> tunReply t frame
+        | :? UdpServerPath as u -> udpReply u frame
         | _ -> ()
 
     let tryJoinAny (pendingOwner: Pending option) (link: IPath) (frame: byte[]) =
@@ -498,7 +537,7 @@ let private runCore (o: Options) =
             let session = Session(Role.Server, a.Params, bridge, clock, config)
             let statsTag = " session_tag=" + sessionTag a.Params.Keys.SessionId
             bridge.Attach session
-            let channel = if asyncMode && isNull tun then Some (new RxChannel()) else None
+            let channel = if asyncMode && isNull tun && isNull demux then Some (new RxChannel()) else None
             let ioGroup = if channel.IsSome then Some (ensureIoPool ()) else None
             let requestedMin =
                 defaultMinActivePaths
@@ -531,7 +570,10 @@ let private runCore (o: Options) =
                 | Some group, Some rx ->
                     let co = AsyncSessionCoordinator.createWith carrier clock group rx
                     co.StatsEveryMs <- statsMs
-                    co.OnStats <- (fun () -> log ("stats " + carrier.Describe() + co.Stats.DescribeWindow() + statsTag))
+                    co.OnStats <- (fun () ->
+                        let line = "stats " + carrier.Describe() + co.Stats.DescribeWindow() + statsTag
+                        log line
+                        statsFile.WriteLine "server" statsTag line)
                     match inbox with
                     | Some jobs ->
                         co.BeforeService <- (fun _ -> jobs.DrainWithClock((fun () -> Environment.TickCount64), queueReply))
@@ -560,6 +602,28 @@ let private runCore (o: Options) =
                  + " pace=" + (if pace then "on" else "off"))
             JoinOutcome.Accepted
         | ValueNone -> tryJoinAny pendingOwner link frame
+
+    // Offer one datagram from an unbound UDP peer to classification. Only a
+    // bootstrap-sized frame is offered: a bound peer's data never reaches here (the
+    // demux routes it straight to the path), and refusing other sizes keeps junk
+    // traffic from allocating a path per datagram. The arriving datagram IS the
+    // bootstrap, so the handshake consumes it here instead of queueing it as data.
+    let classifyUdp (remote: IPEndPoint) (data: byte[]) : (byte[] -> unit) voption =
+        match demux with
+        | null -> ValueNone
+        | d ->
+            if data.Length <> Layout.BootFrameLength then ValueNone
+            else
+                let path =
+                    UdpServerPath(
+                        (fun ep (m: ReadOnlyMemory<byte>) -> (d.SendTo(ep, m.Span); UdpSent)),
+                        (fun ep -> d.RemovePath ep),
+                        remote)
+                let p = path :> IPath
+                match classify None p data with
+                | JoinOutcome.Accepted | JoinOutcome.Queued ->
+                    if p.Alive then ValueSome path.EnqueueRx else ValueNone
+                | _ -> ValueNone
 
     let servicePending (poller: Poller) (now: int64) =
         let mutable i = pending.Count - 1
@@ -661,6 +725,11 @@ let private runCore (o: Options) =
         match tun with
         | null -> ()
         | t -> poller.WatchFd t.Fd
+        // UDP carrier: one datagram socket serves every path, so the server reactor
+        // watches it directly (a path's Watch is a no-op on the server side).
+        match demux with
+        | null -> ()
+        | d -> poller.WatchRead d.Socket
         // A coordinator that exits wakes the shared pool descriptor, so the main
         // loop can reap a dead session at once instead of waking on a timer.
         match asyncGroup with
@@ -737,6 +806,13 @@ let private runCore (o: Options) =
         match asyncGroup with
         | Some g when g.WakeFd >= 0 && poller.IsFdReadable g.WakeFd -> g.ClearWake()
         | _ -> ()
+        // Input side of the UDP carrier: read every ready datagram and classify new
+        // peers. This runs before the session Service loop below, so frames queued
+        // now are delivered in the same iteration. Level-triggered: draining to
+        // WouldBlock lets the next Wait block cleanly.
+        match demux with
+        | null -> ()
+        | d -> if poller.IsReadable d.Socket then d.Drain(classifyUdp) |> ignore
         clock.Tick() |> ignore
         let iterA = stamp ()
         let now = Environment.TickCount64
@@ -865,25 +941,33 @@ let private runCore (o: Options) =
                 match tun with
                 | null -> struct (0, 0, 0)
                 | t -> t.TakeRecvWindow()
-            log ("stats sessions=" + string sessions.Count + " sessions_failed=" + string failed
-                 + " session_exceptions=" + string faults + " frames_in=" + string fin + " frames_out=" + string fout
-                 + " rss_kib=" + string (rssKiB ()) + " alloc_kib=" + string (GC.GetTotalAllocatedBytes false / 1024L)
-                 + " gc0=" + string (GC.CollectionCount 0)
-                 + " recv_calls=" + string recvCalls + " recv_pkts=" + string recvPkts + " recv_max=" + string recvMax
-                 + " recv_us=" + string winRecvUs + " recv_us_max=" + string winRecvUsMax
-                 + " svc_us=" + string winSvcUs + " svc_us_max=" + string winSvcUsMax
-                 + " csvc_us=" + string winCsvcUs + " iter_n=" + string winIterN + " iter_us_max=" + string winIterUsMax
-                 + " svc_gap_us_max=" + string winSvcGapMax
-                 + " tun_drain=" + drainMode + " cc_nudged=" + string ccNudge.Nudged)
+            let aggregate = "stats sessions=" + string sessions.Count + " sessions_failed=" + string failed
+                            + " session_exceptions=" + string faults + " frames_in=" + string fin + " frames_out=" + string fout
+                            + " rss_kib=" + string (rssKiB ()) + " alloc_kib=" + string (GC.GetTotalAllocatedBytes false / 1024L)
+                            + " gc0=" + string (GC.CollectionCount 0)
+                            + " recv_calls=" + string recvCalls + " recv_pkts=" + string recvPkts + " recv_max=" + string recvMax
+                            + " recv_us=" + string winRecvUs + " recv_us_max=" + string winRecvUsMax
+                            + " svc_us=" + string winSvcUs + " svc_us_max=" + string winSvcUsMax
+                            + " csvc_us=" + string winCsvcUs + " iter_n=" + string winIterN + " iter_us_max=" + string winIterUsMax
+                            + " svc_gap_us_max=" + string winSvcGapMax
+                            + " tun_drain=" + drainMode + " cc_nudged=" + string ccNudge.Nudged
+            log aggregate
+            statsFile.WriteLine "server" "server-aggregate" aggregate
             winRecvUs <- 0L; winRecvUsMax <- 0L; winSvcUs <- 0L; winSvcUsMax <- 0L
             winCsvcUs <- 0L; winIterN <- 0; winIterUsMax <- 0L; winSvcGapMax <- 0L
             // An async session's carrier belongs to its coordinator thread; walking
             // it here would race with that thread's path joins and drops.
             for e in sessions do
-                if e.Coordinator.IsNone then log ("stats " + e.Carrier.Describe() + e.StatsTag)
+                if e.Coordinator.IsNone then
+                    let line = "stats " + e.Carrier.Describe() + e.StatsTag
+                    log line
+                    statsFile.WriteLine "server" e.StatsTag line
             match tun with
             | null -> ()
-            | t -> log ("stats " + t.Describe())
+            | t ->
+                let line = "stats " + t.Describe()
+                log line
+                statsFile.WriteLine "server" "server-tun" line
             Tbt.Contracts.Trace.flush ()
     log "draining"
     match listener with
@@ -919,6 +1003,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun server --target HOST:PORT --psk-file FILE [--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT] [--listen-ports PORTS] [--max-paths 64] [--min-active-paths min(max-paths,16)] [--window 1024] [--cc-nudge-s 0] [--cc-nudge-pick degraded|worst|oldest] [--stats-s 0]"
+        Console.Error.WriteLine "usage: tbtun server --target HOST:PORT --psk-file FILE [--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT] [--carrier kernel|udp] [--listen-ports PORTS] [--max-paths 64] [--min-active-paths min(max-paths,16)] [--window 1024] [--cc-nudge-s 0] [--cc-nudge-pick degraded|worst|oldest] [--stats-s 0] [--stats-file PATH]"
         0
     else runCore o

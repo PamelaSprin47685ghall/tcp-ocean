@@ -19,10 +19,10 @@ open Tbt.Cli.Common
 /// A finished background JOIN, delivered to the session thread. The background
 /// task never touches `SessionCarrier`; only this event crosses threads.
 type private PathEvent =
-    | PathJoined of uint16 * PathLink
+    | PathJoined of uint16 * IPath
     | PathFailed of uint16 * string
     /// A refresh JOIN (higher incarnation of a live id) succeeded or failed.
-    | PathRefreshed of uint16 * PathLink
+    | PathRefreshed of uint16 * IPath
     | PathRefreshFailed of uint16 * string
 
 type private TimerEvent =
@@ -110,11 +110,93 @@ let private bootstrap (server: IPEndPoint) (host: string) (boot: byte[]) (window
         SocketTuning.closeGraceful socket
         reraise()
 
+// --- UDP client carrier (phase 1) ---
+//
+// One connected UDP socket per path is the path identity (a stable source port).
+// There is no HTTP head: a datagram carrier has no stream to disguise, and the
+// handshake reply is exactly one datagram. The socket is handed to the path as
+// soon as the reply lands; PathPool then drives it like any other IPath.
+
+let private udpConnectSocket (server: IPEndPoint) =
+    let socket = new Socket(server.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
+    socket.ReceiveBufferSize <- 4 * 1024 * 1024
+    socket.SendBufferSize <- 4 * 1024 * 1024
+    let any = if server.AddressFamily = AddressFamily.InterNetworkV6 then IPAddress.IPv6Any else IPAddress.Any
+    try
+        socket.Bind(IPEndPoint(any, 0))
+        socket.Connect server
+        socket
+    with _ ->
+        socket.Dispose()
+        reraise ()
+
+/// Copy the bootstrap frame into the path's one-frame transmit buffer and send it.
+let private fillBootstrapFrame (path: IPath) (boot: byte[]) =
+    path.FrameLength <- boot.Length
+    let mutable span = Span<byte>.Empty
+    if not (path.TryBeginFrame(&span)) then failwith "udp path refused the bootstrap frame"
+    System.ReadOnlySpan<byte>(boot).CopyTo span
+    path.CommitFrame()
+
+let private udpBootstrap (server: IPEndPoint) (boot: byte[]) (timeoutMs: int) : struct (IPath * byte[]) =
+    let socket = udpConnectSocket server
+    let path = UdpClientPath(socket) :> IPath
+    let mutable ok = false
+    let mutable result = Unchecked.defaultof<byte[]>
+    try
+        socket.ReceiveTimeout <- timeoutMs
+        socket.SendTimeout <- timeoutMs
+        fillBootstrapFrame path boot
+        let buf = Array.zeroCreate<byte> 2048
+        let n = socket.Receive(Span<byte>(buf, 0, buf.Length))
+        if n <= 0 then failwith "path closed during bootstrap"
+        socket.Blocking <- false
+        ok <- true
+        result <- buf.[0 .. n - 1]
+    finally
+        if not ok then path.Close()
+    struct (path, result)
+
+let private udpBootstrapAsync (server: IPEndPoint) (boot: byte[]) (timeoutMs: int) (stopToken: CancellationToken) : Task<struct (IPath * byte[])> =
+    task {
+        let socket = udpConnectSocket server
+        let path = UdpClientPath(socket) :> IPath
+        use cts = CancellationTokenSource.CreateLinkedTokenSource stopToken
+        cts.CancelAfter timeoutMs
+        let mutable ok = false
+        let mutable result = Unchecked.defaultof<byte[]>
+        try
+            fillBootstrapFrame path boot
+            let buf = Array.zeroCreate<byte> 2048
+            let! n = socket.ReceiveAsync(Memory<byte>(buf, 0, buf.Length), SocketFlags.None, cts.Token).AsTask()
+            if n <= 0 then failwith "path closed during bootstrap"
+            socket.Blocking <- false
+            ok <- true
+            result <- buf.[0 .. n - 1]
+        finally
+            if not ok then path.Close()
+        return struct (path, result)
+    }
+
+/// The kernel-TCP bootstrap helpers above return a concrete PathLink; these lift
+/// them to IPath so one JOIN path serves both carriers. Behavior is unchanged.
+let private tcpBootstrapAsPath (server: IPEndPoint) (host: string) (boot: byte[]) (windowClamp: int) (notsentLowat: int) (userTimeoutMs: int) (timeoutMs: int) : struct (IPath * byte[]) =
+    let struct (link, reply) = bootstrap server host boot windowClamp notsentLowat userTimeoutMs timeoutMs
+    struct (link :> IPath, reply)
+
+let private tcpBootstrapAsyncAsPath (server: IPEndPoint) (host: string) (boot: byte[]) (windowClamp: int) (notsentLowat: int) (userTimeoutMs: int) (timeoutMs: int) (stopToken: CancellationToken) : Task<struct (IPath * byte[])> =
+    task {
+        let! struct (link, reply) = bootstrapAsync server host boot windowClamp notsentLowat userTimeoutMs timeoutMs stopToken
+        return struct (link :> IPath, reply)
+    }
+
 let private runCore (o: Options) =
     markFromOptions o
     let windowMode = windowCodec o
     let asyncMode = AsyncMode.isEnabled ()
     let server = endpoint (o.Text "server")
+    // --carrier udp selects the datagram carrier (phase 1); kernel TCP is the default.
+    let carrierUdp = isUdpCarrier o
     let hopPorts =
         if o.Has "server-ports" then portList (o.Text "server-ports")
         else [| server.Port |]
@@ -127,7 +209,16 @@ let private runCore (o: Options) =
     let listenAt = endpoint (o.Text "listen")
     let psks = readPsks (o.Text "psk-file")
     let pathCount = bounded o "paths" 4 1 256
-    let mss = bounded o "mss" 1448 576 9000
+    let mssRaw = bounded o "mss" 1448 576 9000
+    // IPv6 has no MSS: 1280 - 40 (v6 header) - 8 (UDP) - 71 (frame overhead) leaves
+    // symbol 1152. Convey the budget through the offer's MssClient; symbolForMss
+    // derives 1152 and no protocol field changes.
+    let mss =
+        if carrierUdp && server.AddressFamily = AddressFamily.InterNetworkV6 then min mssRaw 1255
+        else mssRaw
+    if carrierUdp then
+        log ("carrier udp: mss_client=" + string mss
+             + (if server.AddressFamily = AddressFamily.InterNetworkV6 then " (ipv6 symbol budget)" else ""))
     let windowClamp = o.Int("window-clamp", SocketTuning.WindowClamp)
     let notsentLowat = SocketTuning.notsentLowatFor (o.Int("notsent-lowat", SocketTuning.NotSentLimit))
     let userTimeoutMs = SocketTuning.userTimeoutMsFor (o.Int("user-timeout-ms", SocketTuning.UserTimeoutMs))
@@ -149,7 +240,9 @@ let private runCore (o: Options) =
                                   offerX25519 = offerX25519, offerChaCha8 = offerChaCha8,
                                   offerAegis = offerAegis, offerChaCha20 = offerChaCha20,
                                   ?windowOffer = (if windowMode then Some Tbt.Crypto.Bootstrap.WindowOffer.defaults else None))
-        let struct (link0, reply) = bootstrap (nextServer ()) host offer.Frame windowClamp notsentLowat userTimeoutMs timeoutMs
+        let struct (link0, reply) =
+            if carrierUdp then udpBootstrap (nextServer ()) offer.Frame timeoutMs
+            else tcpBootstrapAsPath (nextServer ()) host offer.Frame windowClamp notsentLowat userTimeoutMs timeoutMs
         match offer.TryAccept(ReadOnlySpan reply) with
         | ValueNone ->
             link0.Close()
@@ -248,7 +341,7 @@ let private runCore (o: Options) =
         let events = ConcurrentQueue<PathEvent>()
         // Timer notifications do not count as in-flight JOINs for NoPathWatch.
         let timerEvents = ConcurrentQueue<TimerEvent>()
-        let pending = ResizeArray<PathLink>()
+        let pending = ResizeArray<IPath>()
         let applying = HashSet<uint16>()
         let mutable readyLogged = false
         use joinCts = new CancellationTokenSource()
@@ -258,13 +351,19 @@ let private runCore (o: Options) =
             | Some ch -> ch.Wake()
             | None -> ()
         // Non-blocking async JOIN: no LongRunning OS threads, no Thread.Sleep backoff.
-        let joinOnceAsync (id: uint16) (inc: uint32) : Task<PathLink> =
+        let joinOnceAsync (id: uint16) (inc: uint32) : Task<IPath> =
             task {
                 let join = JoinOffer(p.Keys.PathKey, entropy, p.Keys.SessionId, p.Symbol, p.Caps, maxPaths, id, inc, mss, p.Keys.Suite)
-                let! struct (link, ack) = bootstrapAsync (nextServer ()) host join.Frame windowClamp notsentLowat userTimeoutMs timeoutMs joinCts.Token
+                let! struct (link, ack) =
+                    if carrierUdp then udpBootstrapAsync (nextServer ()) join.Frame timeoutMs joinCts.Token
+                    else tcpBootstrapAsyncAsPath (nextServer ()) host join.Frame windowClamp notsentLowat userTimeoutMs timeoutMs joinCts.Token
                 if tryAcceptJoinReply join ack then
                     link.PathId <- id
-                    link.Incarnation <- inc
+                    // Incarnation is only read back for kernel paths (TCP_INFO export).
+                    match box link with
+                    | :? PathLink as pl -> pl.Incarnation <- inc
+                    | :? UdpClientPath as up -> up.Incarnation <- inc
+                    | _ -> ()
                     return link
                 else
                     link.Close()
@@ -460,6 +559,11 @@ let private runCore (o: Options) =
         listener.Blocking <- false
         use poller = new Poller()
         let statsMs = int64 (o.Int("stats-s", 0)) * 1000L
+        // --stats-file: JSONL mirror of the same stats lines, for post-hoc analysis
+        // (stderr / journald are lossy and hard to join). Mirror semantics: written
+        // exactly where the stderr line is written, so it is gated by --stats-s
+        // together with stderr (stats-s 0 disables both).
+        use statsFile = statsFileFromOptions o
         let mutable lastStats = Environment.TickCount64
         // SIGINT/SIGTERM (or Ctrl-C on Windows): close the session with SESSION_CLOSE (spec 6.10a), at most 2 s.
         // The async main thread blocks on the coordinator's signal; the interrupt must
@@ -515,9 +619,11 @@ let private runCore (o: Options) =
             // synchronous fallback.
             if not asyncMode && statsMs > 0L && Environment.TickCount64 - lastStats >= statsMs then
                 lastStats <- Environment.TickCount64
-                log ("stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
-                         + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
-                         + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax + statsTag)
+                let line = "stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
+                           + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
+                           + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax + statsTag
+                log line
+                statsFile.WriteLine "client" statsTag line
                 Tbt.Contracts.Trace.flush ()
         let acceptNow (pl: Poller) =
             if pl.IsReadable listener then
@@ -545,10 +651,12 @@ let private runCore (o: Options) =
             coordinator.OnStats <-
                 (fun () ->
                     lastStats <- Environment.TickCount64
-                    log ("stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
-                         + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
-                         + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax
-                         + coordinator.Stats.DescribeWindow() + statsTag)
+                    let line = "stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
+                               + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
+                               + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax
+                               + coordinator.Stats.DescribeWindow() + statsTag
+                    log line
+                    statsFile.WriteLine "client" statsTag line
                     Tbt.Contracts.Trace.flush ())
             coordinator.Start()
             // Wait on the coordinator's own signals. `carrier.Alive` reads owner-thread state
@@ -603,6 +711,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,16)] [--window 1024] [--join-concurrency 32] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0]"
+        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--carrier kernel|udp] [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,16)] [--window 1024] [--join-concurrency 32] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0] [--stats-file PATH]"
         0
     else runCore o
