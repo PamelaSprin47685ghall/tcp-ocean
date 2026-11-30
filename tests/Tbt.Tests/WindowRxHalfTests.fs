@@ -76,7 +76,9 @@ let ``encrypted window flow recovers an entirely lost step through nack`` () =
     while tx.HasCandidate do deliver true
     Assert.Equal(16, dropped)
     let mutable span, deficit = 0, 0
-    now <- now + 30_000_000L
+    // The reorder tolerance is now the erasure deadline (>= 90 ms floor), not the old fixed
+    // 5 ms: a hole younger than that deadline is reorder noise. Wait past the floor.
+    now <- now + 95_000_000L
     Assert.True(rx.TryNack(now, &span, &deficit), "whole-step loss must request repair")
     tx.OnNack(rx.AckStepLo, span, deficit, 0UL)
     let mutable count = 0
@@ -86,6 +88,41 @@ let ``encrypted window flow recovers an entirely lost step through nack`` () =
     flows.Pump 1
     let expected = Array.concat [| [|11uy|]; [|for i in 0..15 -> byte (20+i)|]; [|77uy|] |]
     Assert.Equal<byte[]>(expected, received.ToArray())
+
+[<Fact>]
+let ``reorder tolerance tracks the erasure deadline through rxhalf wiring`` () =
+    // Locks the deadlineNs -> reorderTolNs -> SetReorderTolerance wiring: the gap tracker's
+    // reorder tolerance must equal the erasure deadline (>= 90 ms floor), not the historical
+    // fixed 25 ms cap. Every delivered cell shares one timestamp, so spread = 0, the deadline
+    // sits exactly on its 90 ms floor, and the hole age equals the probe offset exactly (the
+    // predecessor advances the clock per frame, which would make the age depend on frame count).
+    let tx, rx, _, _, _ = setup ()
+    append tx 0 StreamFlags.Open 11uy
+    tx.Flush()
+    for i = 0 to 15 do append tx (i + 1) StreamFlags.None (byte (20 + i))
+    append tx 17 StreamFlags.None 77uy
+    tx.Flush()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let t0 = 1_000_000_000L
+    let deliver () =
+        Assert.True(tx.TryRenderNext(Span frame, 0us, rx.AckStepLo, rx.Grant, 0us))
+        match rx.Open(Span frame, 0us) with
+        | ValueSome m ->
+            // Drop the whole of step 1 (data and parity) so a hole remains; everything else
+            // arrives at t0.
+            if m.Type = CellType.Data && m.StepId = 1UL then ()
+            elif m.Type = CellType.Parity then ()
+            else rx.OnCoded(m, ReadOnlySpan(frame, Layout.SymbolOffset, 1024), 0us, t0)
+        | ValueNone -> failwith "authenticated frame rejected"
+    while tx.HasCandidate do deliver ()
+    let mutable span, deficit = 0, 0
+    // 40 ms is above the old 25 ms cap but below the 90 ms erasure-deadline floor: the old
+    // wiring would NACK here, the deadline-wired one treats the hole as reorder noise.
+    Assert.False(rx.TryNack(t0 + 40_000_000L, &span, &deficit),
+        "a hole younger than the erasure deadline floor must not raise loss evidence")
+    // Past the deadline floor the hole is loss evidence again (and the clamp is honoured).
+    Assert.True(rx.TryNack(t0 + 95_000_000L, &span, &deficit),
+        "a hole past the erasure deadline must request repair")
 
 [<Fact>]
 let ``rejected authenticated window metadata cannot change progress or erasure`` () =

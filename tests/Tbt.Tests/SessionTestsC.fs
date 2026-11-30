@@ -51,7 +51,10 @@ let ``pending window NACK follows receive progress before rendering`` (closeLast
     send 0 0
     send 1 0
     Assert.Equal(0UL, receiver.Frontier)
-    pair.Clock.Now <- pair.Clock.Now + 20_000_000L
+    // The reorder tolerance now IS the erasure deadline (its 90 ms floor here: no spread
+    // has been learned in this harness): a hole younger than the deadline is reorder noise
+    // on the kernel TCP carrier, so the NACK arms only once the hole outlives the deadline.
+    pair.Clock.Now <- pair.Clock.Now + 100_000_000L
     receiver.Tick() // Arm a two-step, two-symbol NACK, but do not render it yet.
     Assert.True(receiver.ControlWaiting)
     send 0 1 // The pending request must not be rebased to steps 1 and 2.
@@ -60,9 +63,9 @@ let ``pending window NACK follows receive progress before rendering`` (closeLast
         send 1 1
         Assert.Equal(2UL, receiver.Frontier)
 
-    // The new frontier's gap passes the 5 ms reorder debounce, without a Tick
-    // that could replace the pending NACK. The closed-gap case remains quiet.
-    pair.Clock.Now <- pair.Clock.Now + 6_000_000L
+    // The new frontier's gap passes the reorder debounce (the erasure deadline), without
+    // a Tick that could replace the pending NACK. The closed-gap case remains quiet.
+    pair.Clock.Now <- pair.Clock.Now + 100_000_000L
     Assert.True(receiver.TryProduce(0us, Span frame))
     Assert.NotEqual(UInt64.MaxValue, sender.OnFrame(0us, Span frame))
     let mutable meta = Unchecked.defaultof<Tbt.Wire.Meta>

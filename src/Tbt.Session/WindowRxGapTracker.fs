@@ -16,9 +16,13 @@ type WindowRxGapTracker() =
     /// unset instance behaves exactly as before.
     let mutable reoTolNs = 5_000_000L
 
-    /// Set the reorder tolerance used by TryRange. Clamped to [1ms, 50ms] so a broken
-    /// estimate cannot freeze loss detection or disable the debounce entirely.
-    member _.ReorderToleranceNs with set v = reoTolNs <- max 1_000_000L (min 50_000_000L v)
+    /// Set the reorder tolerance used by TryRange. Clamped to [5ms, 1.2s] so a broken
+    /// estimate cannot freeze loss detection or disable the debounce entirely. The upper
+    /// end matches the erasure-accounting deadline: on a kernel TCP carrier a "hole" is a
+    /// delay event (kernel retransmission), not a true erasure, so the NACK timescale must
+    /// follow the same deadline the timely ledger uses to call a cell erased — a hole
+    /// younger than that deadline is reorder noise, not loss evidence.
+    member _.ReorderToleranceNs with set v = reoTolNs <- max 5_000_000L (min 1_200_000_000L v)
 
     member _.SeenEnd = seenEnd
     member _.Frontier = frontier

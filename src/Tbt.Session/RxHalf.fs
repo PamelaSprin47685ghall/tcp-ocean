@@ -140,6 +140,15 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     // against 0.05 physical), drove rho up, and paid for repairs that were never missing. The
     // spread term already tracks the multi-path skew; only the cap was in the way.
     let deadlineNs () = min 1_200_000_000L (max 90_000_000L (45_000_000L + 4L * spreadNs))
+    /// Reorder tolerance for hole NACKing, fed to the gap tracker. On a kernel TCP carrier
+    /// a "hole" is a delay event (kernel retransmission), not a true erasure: a step the
+    /// timely ledger would not yet call erased must not generate loss evidence either, or
+    /// every retransmit-delayed step becomes a NACK'd hole, the hole floor pins rho at its
+    /// cap, and the wire pays permanent parity against loss that is really latency. The
+    /// NACK timescale therefore IS the erasure deadline: a hole younger than the deadline
+    /// is reorder noise, a hole older than it is genuine loss evidence (a dead path, or a
+    /// stall beyond the retransmit horizon). One definition, one clock — no separate knob.
+    let reorderTolNs () = deadlineNs ()
     /// 10 ms windows of due and erased source cells. Spec 6.10 asks for the mean over the
     /// recent cells and the 95th percentile of the window series: a mean alone hides the
     /// bursts that FEC actually has to survive, one step at a time.
@@ -347,12 +356,12 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 let anchor = if timelyMidNs.[i] > 0L then timelyMidNs.[i] else timelyFirstNs.[i]
                 let sample = max 0L (min 30_000_000L (now - anchor))
                 spreadNs <- spreadNs + (sample - spreadNs) / 32L
-                // Feed the learned cross-path reorder spread into the gap tracker: holes
-                // caused purely by reordering fill within roughly 2x the observed spread.
-                // Floor 5 ms keeps single-path behavior unchanged; cap 25 ms is far below
-                // any RTO, so true loss detection is not degraded.
+                // Feed the erasure deadline into the gap tracker as its reorder tolerance
+                // (see reorderTolNs): on the kernel TCP carrier a retransmit-delayed hole
+                // fills within the same deadline the timely ledger applies, so a hole
+                // younger than it is reorder noise and must not raise loss evidence.
                 match window with
-                | Some w -> w.SetReorderTolerance(min 25_000_000L (max 5_000_000L (2L * spreadNs + 5_000_000L)))
+                | Some w -> w.SetReorderTolerance(reorderTolNs ())
                 | None -> ()
             if target > 0 && timelyAccounted.[i] >= target then
                 timelyDone.[i] <- true
@@ -362,7 +371,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                     let sample = max 0L (min 30_000_000L (timelyLastNs.[i] - anchor))
                     spreadNs <- spreadNs + (sample - spreadNs) / 8L
                     match window with
-                    | Some w -> w.SetReorderTolerance(min 25_000_000L (max 5_000_000L (2L * spreadNs + 5_000_000L)))
+                    | Some w -> w.SetReorderTolerance(reorderTolNs ())
                     | None -> ()
 
     /// Note that a cell of step t arrived: this starts the step's ledger and its clock.

@@ -59,3 +59,40 @@ let ``a decoder frontier that steps back keeps the hole reportable`` () =
     Assert.Equal(10UL, tracker.Frontier)
     Assert.False(tracker.TryRange(5_000_005L, &span))
     Assert.Equal(6, span)
+
+[<Fact>]
+let ``injected tolerance scales the debounce: younger holes wait, older holes report`` () =
+    // Kernel-TCP carrier semantics: the tolerance fed from RxHalf is the erasure deadline
+    // itself, so a hole younger than the deadline is reorder noise and must not NACK.
+    let tracker = WindowRxGapTracker()
+    let mutable span = 0
+    tracker.ReorderToleranceNs <- 90_000_000L
+    Assert.True(tracker.ObserveSealed(3UL, 8UL, 100L))
+    // The debounce is measured from the observe that started the clock (nowNs 100), so the
+    // boundary sits at 90 ms + 100 ns, not 90 ms exactly.
+    Assert.False(tracker.TryRange(90_000_099L, &span))
+    Assert.True(tracker.TryRange(90_000_100L, &span))
+    Assert.Equal(4, span)
+
+[<Fact>]
+let ``tolerance clamps to the erasure deadline ceiling of 1.2 s`` () =
+    // A broken estimate cannot disable loss detection: the clamp caps the debounce at the
+    // deadline ceiling, so a hole that outlives even the worst deadline must NACK.
+    let tracker = WindowRxGapTracker()
+    let mutable span = 0
+    tracker.ReorderToleranceNs <- 10_000_000_000L
+    Assert.True(tracker.ObserveSealed(3UL, 8UL, 100L))
+    // Clamp ceiling 1.2 s measured from the observe at nowNs 100 => boundary 1.2 s + 100 ns.
+    Assert.False(tracker.TryRange(1_200_000_099L, &span))
+    Assert.True(tracker.TryRange(1_200_000_100L, &span))
+    Assert.Equal(4, span)
+
+[<Fact>]
+let ``tolerance cannot be squeezed below the 5 ms floor`` () =
+    let tracker = WindowRxGapTracker()
+    let mutable span = 0
+    tracker.ReorderToleranceNs <- 1L
+    Assert.True(tracker.ObserveSealed(3UL, 8UL, 100L))
+    Assert.False(tracker.TryRange(5_000_099L, &span))
+    Assert.True(tracker.TryRange(5_000_100L, &span))
+    Assert.Equal(4, span)
