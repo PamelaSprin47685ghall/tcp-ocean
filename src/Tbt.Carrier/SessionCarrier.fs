@@ -258,6 +258,30 @@ type private PathLiveness =
     { Ids: uint16[]
       EmptySinceNs: int64 option }
 
+/// Async pre-open: authenticate and decrypt cells on the IO threads before the session
+/// owner sees them. It is the default path, and every production unit sets no variable.
+///
+/// `TBTUN_PREOPEN=0|false|off|disabled` turns it off, matching the `TBTUN_ASYNC_MODE`
+/// convention. The older `TBT_NO_PREOPEN` escape hatch (any non-empty value) still turns
+/// it off, so units that already set it keep their behaviour; the positive name wins when
+/// both are set. An empty value counts as unset: the e2e harness forwards variables
+/// unconditionally, and an empty `TBT_NO_PREOPEN` must not silently drop pre-open.
+module private PreOpen =
+    /// True only for an explicitly set, explicitly disabling value.
+    let private disabled (value: string) =
+        match value.Trim().ToLowerInvariant() with
+        | "0" | "false" | "off" | "disabled" -> true
+        | _ -> false
+
+    let isDisabled () =
+        let flag name =
+            Environment.GetEnvironmentVariable name
+            |> Option.ofObj
+            |> Option.filter (fun v -> v.Trim() <> "")
+        match flag "TBTUN_PREOPEN" with
+        | Some value -> disabled value
+        | None -> (flag "TBT_NO_PREOPEN").IsSome
+
 [<Sealed>]
 type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tupleMbit: float,
                     ?rxChannel: RxChannel, ?asyncIo: AsyncPollerGroup, ?gatePass2: int, ?txSlots: int,
@@ -663,9 +687,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         if pace then
             group.Add member'
             group.ProtectRecovery <- true
-        // Async IO: authenticate/decrypt cells on the IO threads (TBT_NO_PREOPEN=1 turns it off).
+        // Async IO: authenticate/decrypt cells on the IO threads unless pre-open is disabled.
         match channel with
-        | Some rx when isNull (Environment.GetEnvironmentVariable "TBT_NO_PREOPEN") ->
+        | Some rx when not (PreOpen.isDisabled ()) ->
             rx.PreOpenerFactory <- Func<RxPreOpener>(fun () -> session.CreatePreOpener())
             rx.OnPreOpened <-
                 PreOpenedHandler(fun path frame c ->
