@@ -144,7 +144,7 @@ let private runCore (o: Options) =
         match System.Environment.GetEnvironmentVariable "TBTUN_RHO" with
         | null | "" -> SessionConfig.defaults.Rho
         | v -> float v
-    let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); NewRepair = o.Int("new-repair", 0) <> 0; FecAdaptive = fecAdaptive; Rho = rho0 }
+    let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); NewRepair = o.Int("new-repair", 0) <> 0; RepairClockMode = repairClockMode o; FecAdaptive = fecAdaptive; Rho = rho0 }
     let entropy = SystemEntropy()
     let struct (offerAegis, offerChaCha8, offerChaCha20, offerX25519) = offerFromOptions o
     let rttMs = max 1 (o.Int("rtt-ms", JoinBootstrap.DefaultRttMs))

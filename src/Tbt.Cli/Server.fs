@@ -351,7 +351,7 @@ let private runCore (o: Options) =
         match System.Environment.GetEnvironmentVariable "TBTUN_RHO" with
         | null | "" -> SessionConfig.defaults.Rho
         | v -> float v
-    let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); MaxPaths = maxPaths; NewRepair = o.Int("new-repair", 0) <> 0; FecAdaptive = fecAdaptive; Rho = rho0 }
+    let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); MaxPaths = maxPaths; NewRepair = o.Int("new-repair", 0) <> 0; RepairClockMode = repairClockMode o; FecAdaptive = fecAdaptive; Rho = rho0 }
     let entropy = SystemEntropy()
     let clock = CachedClock(SystemClock())
     let probe = SocketTuning.probe ()

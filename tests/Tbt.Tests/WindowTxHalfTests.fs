@@ -14,7 +14,7 @@ type private Clock() =
         member x.NowNs() = x.Time
         member x.FreshNs() = x.Time
 
-let private makeWithCapacity capacity =
+let private makeMode capacity (mode: RepairClockMode) =
     let key = Array.init 32 byte
     let send = KeyTable()
     let recv = KeyTable()
@@ -24,9 +24,11 @@ let private makeWithCapacity capacity =
     let opener = CellOpener(Direction.Up, 1024, recv, NoHeaderMask())
     let clock = Clock()
     let enc = WindowStepEncoder(1024, capacity)
-    let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, enc :> ICodecEncoder, sealer, 0.5, false, 0.0, 1.0, 0.0, 1.0, 64, 4, 128, clock, useWindowCodec = true)
+    let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, enc :> ICodecEncoder, sealer, 0.5, false, 0.0, 1.0, 0.0, 1.0, 64, 4, 128, clock, useWindowCodec = true, repairClockMode = mode)
     tx.InitialGrant (uint64 capacity)
     tx, opener, clock
+
+let private makeWithCapacity capacity = makeMode capacity RepairClockMode.Srtt
 
 let private makeWithClock () = makeWithCapacity 16
 
@@ -1112,3 +1114,98 @@ let ``window rho descends above ceiling even with repeated nacks and respects su
     Assert.InRange(tx.Rho, 0.279999, 0.280001)
     tx.OnPeerErasure 32768us
     Assert.True(tx.Rho >= 0.30, sprintf "loss floor not applied: %f" tx.Rho)
+
+// ---- RepairClockMode: the window repair clock's basis ----
+// The tail timer and the window repair cooldown both used to scale with SRTT. On a
+// lossy uplink SRTT inflates, so the repair that would drain a hole waited longer the
+// worse the path got. `RepairClockMode.MinRtt` replaces that basis with a multiple of
+// the path's observed minimum RTT. These tests pin the difference and the fallbacks;
+// they never assert sub-200 ms behaviour, because the RTT-free floor is deliberate.
+
+/// Establish MinRtt = 100 ms, then lift SRTT with `samples` clean 300 ms samples
+/// (3 x MinRtt, the per-sample cap). Returns the next un-acked step id.
+let private seedInflatedSrtt (tx: TxHalf) (clock: Clock) (samples: int) =
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let render () =
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    add tx 1uy
+    tx.Flush()
+    render ()
+    clock.Time <- clock.Time + 100_000_000L
+    tx.OnPeerAck(1UL, 16us)
+    Assert.Equal(100_000_000L, tx.MinRttNs)
+    let mutable step = 1UL
+    for i in 1 .. samples do
+        add tx (byte (i + 2))
+        tx.Flush()
+        render ()
+        clock.Time <- clock.Time + 300_000_000L
+        step <- step + 1UL
+        tx.OnPeerAck(step, 16us)
+    Assert.Equal(100_000_000L, tx.MinRttNs)
+    step
+
+/// Drive one repair and return (cooldown, SRTT, MinRtt) for the clock mode under test.
+let private driveRepairCooldown (mode: RepairClockMode) =
+    let tx, _, clock = makeMode 64 mode
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let steps = seedInflatedSrtt tx clock 16
+    add tx 200uy
+    tx.Flush()
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    tx.OnNack(steps, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair, "the NACK must produce a repair")
+    Assert.True(tx.NextRepairNs < Int64.MaxValue, "a repair must leave a cooldown deadline")
+    tx.NextRepairNs - clock.Time, tx.SrttNs, tx.MinRttNs
+
+[<Fact>]
+let ``minrtt repair clock drops the SRTT term from the window repair cooldown`` () =
+    let cooldownSrtt, srtt, minRtt = driveRepairCooldown RepairClockMode.Srtt
+    let cooldownMinRtt, _, _ = driveRepairCooldown RepairClockMode.MinRtt
+    Assert.True(srtt > 1.25 * float minRtt,
+                sprintf "setup must inflate SRTT above 1.25 x MinRtt (srtt=%f minRtt=%d)" srtt minRtt)
+    // Both modes add the same RTTVAR term and share the 50 ms floor and 8 s ceiling,
+    // so the difference is exactly the basis difference: SRTT - 1.25 x MinRtt.
+    let expected = int64 (srtt - 1.25 * float minRtt)
+    Assert.InRange(cooldownSrtt - cooldownMinRtt, expected - 1_000_000L, expected + 1_000_000L)
+    Assert.True(cooldownMinRtt < cooldownSrtt,
+                sprintf "minrtt cooldown %d must beat srtt cooldown %d" cooldownMinRtt cooldownSrtt)
+
+[<Fact>]
+let ``minrtt repair clock never undercuts the RTT-free floor before the first sample`` () =
+    let tx, _, clock = makeMode 16 RepairClockMode.MinRtt
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    for i in 0 .. 15 do add tx (byte (40 + i))
+    tx.Flush()
+    tx.OnNack(0UL, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.Equal(Int64.MaxValue, tx.MinRttNs)
+    // No clean sample exists, so the 200 ms default-RTT floor must still hold.
+    clock.Time <- 1_199_999_999L
+    tx.Prepare()
+    Assert.False(tx.RepairWaiting, "the RTT-free floor forbids a sub-200 ms retry")
+    clock.Time <- 1_200_000_000L
+    tx.Prepare()
+    Assert.True(tx.RepairWaiting, "the tail timer must fire at the floor")
+
+[<Fact>]
+let ``the default repair clock is srtt`` () =
+    let byDefault () =
+        let tx, _, clock = makeWithCapacity 64
+        let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+        let steps = seedInflatedSrtt tx clock 16
+        add tx 200uy
+        tx.Flush()
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        tx.OnNack(steps, 1, 1, 1UL)
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        Assert.True(tx.LastRenderedWasRepair)
+        tx.NextRepairNs - clock.Time
+    Assert.Equal(byDefault (), let c, _, _ = driveRepairCooldown RepairClockMode.Srtt in c)

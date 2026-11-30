@@ -10,6 +10,11 @@ open Tbt.Codec
 open Tbt.Crypto
 open Tbt.Wire
 
+/// Basis for window repair deadlines.
+type RepairClockMode =
+    | Srtt
+    | MinRtt
+
 /// One cell that waits for a path.
 [<Struct>]
 type Candidate =
@@ -44,7 +49,9 @@ module SmallStep =
 type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEncoder, sealer: CellSealer,
             rho0: float, fecAdaptive: bool, rhoMin: float, rhoMax: float, rhoFloor: float,
             rhoGain: float, fecWindowCells: int,
-            maxPaths: int, queueLimit: int, clock: IClock, ?useWindowCodec: bool, ?ordinaryQueueLimit: int) =
+            maxPaths: int, queueLimit: int, clock: IClock, ?useWindowCodec: bool, ?ordinaryQueueLimit: int,
+            ?repairClockMode: RepairClockMode) =
+    let repairClockMode = defaultArg repairClockMode RepairClockMode.Srtt
     let ordinaryLimit = defaultArg ordinaryQueueLimit 64
     // `FillQueueRoom` compares both limits per call and never clamps them: a non-positive
     // value would refuse every ordinary source for the life of the session.
@@ -978,6 +985,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// Wait between repair rounds. Flag off: main's 1.05 × path minRTT (else 1.05 × SRTT).
     /// Flag on: SRTT + 4·RTTVAR, floored at 1.25×minRTT and capped at 4×minRTT; used
     /// only as the tail-loss timer. Mid-window holes are evidence-driven.
+    /// This value itself does not depend on `RepairClockMode`. That switch changes the basis
+    /// of the two deadline sites — tail deadline and window-repair cooldown — from SRTT to
+    /// 1.25 × minRTT, so an inflated SRTT cannot stretch the repair clock.
     member _.RepairWaitNs =
         let m = min minCurNs minPrevNs
         if m = Int64.MaxValue then 1.05 * srttNs
@@ -1338,7 +1348,16 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // The wait itself already scales with the measured RTT (1.05x minRTT or
                 // srtt+4rttvar); before the first sample the seed is 200ms. The floor only
                 // guards against a pathological underestimate, never below one full RTT.
-                let wait = max 200_000_000L (min 8_000_000_000L (max (int64 this.RepairWaitNs) (int64 (1.05 * srttNs))))
+                // `RepairClockMode.MinRtt` swaps the SRTT basis of this clock for
+                // 1.25 × minRTT + 2·RTTVAR: on a lossy uplink the measured SRTT inflates with
+                // the queue, and a tail clock that follows it starves the very repair that
+                // would drain the tail.
+                let minRtt = min minCurNs minPrevNs
+                let basis =
+                    if repairClockMode = RepairClockMode.MinRtt && minRtt <> Int64.MaxValue then
+                        int64 (1.25 * float minRtt) + max 25_000_000L (int64 (2.0 * rttvarNs))
+                    else int64 (1.05 * srttNs)
+                let wait = max 200_000_000L (min 8_000_000_000L (max (int64 this.RepairWaitNs) basis))
                 if reference > Int64.MaxValue - wait then Int64.MaxValue else reference + wait
 
     /// Nanoseconds until HeartbeatDue can turn true, or Int64.MaxValue while the
@@ -1589,11 +1608,17 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // cooldown is the only repair clock for a hole no NACK reports, and it
                         // must not undercut the tail timer's 200 ms default-RTT floor (see
                         // `WindowRepairDeadline`) or the step is retransmitted before its own
-                        // acknowledgement could return.
+                        // acknowledgement could return. The cooldown basis follows
+                        // `RepairClockMode`: SRTT by default, 1.25 × minRTT under `MinRtt`, with
+                        // the 2·RTTVAR allowance shared by both so a retry never precedes a reply.
                         let rttKnown = min minCurNs minPrevNs <> Int64.MaxValue
                         let cooldown =
                             if rttKnown then
-                                max 50_000_000L (min 8_000_000_000L (max wait (int64 srttNs + max 25_000_000L (int64 (2.0 * rttvarNs)))))
+                                let minRtt = min minCurNs minPrevNs
+                                let basis =
+                                    if repairClockMode = RepairClockMode.MinRtt then int64 (1.25 * float minRtt)
+                                    else int64 srttNs
+                                max 50_000_000L (min 8_000_000_000L (max wait (basis + max 25_000_000L (int64 (2.0 * rttvarNs)))))
                             else max 200_000_000L wait
                         windowRepairs.Complete(true, now, cooldown) |> ignore
                     elif fromRepairs then repairs.Dequeue() |> ignore

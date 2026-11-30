@@ -66,6 +66,7 @@ internal static class ClientHost
             d.OrdinaryQueueCells,
             d.Credit,
             false,
+            d.RepairClockMode,
             // Adaptive FEC is on by default in the CLI; the native host follows it.
             true,
             d.RhoMin,

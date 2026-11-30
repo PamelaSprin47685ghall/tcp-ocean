@@ -67,6 +67,8 @@ type SessionConfig =
       Credit: CreditPolicy
       /// Per-step / evidence-driven repair scheduler (default off = main's span OnNack).
       NewRepair: bool
+      /// Clock basis for window repair deadlines.
+      RepairClockMode: RepairClockMode
       /// Parity ratio follows the cell loss this direction measures (NACK deficit
       /// over acked first copies). Off keeps the fixed `Rho`.
       FecAdaptive: bool
@@ -83,7 +85,7 @@ module SessionConfig =
     let defaults =
         { Rho = 0.25; WindowSteps = 4096; MaxRows = 16384; MaxPaths = 288; TxQueueCells = 512
           OrdinaryQueueCells = 64
-          Credit = CreditPolicy.defaults; NewRepair = false
+          Credit = CreditPolicy.defaults; NewRepair = false; RepairClockMode = RepairClockMode.Srtt
           // RhoMax 0.55: the hole-driven window controller cannot overrun this into a queueing
           // spiral because it only climbs while windows verifiably fail first-round decode; at 15 %
           // loss rho 0.55 leaves 0.3 % of windows undecoded against 7.4 % at the old 0.38 cap.
@@ -208,7 +210,8 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         TxHalf(txDir, s, fieldOf txDir, encoder, sealer, config.Rho, config.FecAdaptive,
                config.RhoMin, config.RhoMax, config.RhoFloor, config.RhoGain,
                config.FecWindowCells, config.MaxPaths, config.TxQueueCells, clock,
-               useWindowCodec = windowMode, ordinaryQueueLimit = config.OrdinaryQueueCells) :> ITxHalf
+               useWindowCodec = windowMode, ordinaryQueueLimit = config.OrdinaryQueueCells,
+               repairClockMode = config.RepairClockMode) :> ITxHalf
     do
         // The new per-step / evidence / tail-timer scheduler is opt-in. Off is
         // main's span OnNack exactly. When on, the server also uses RACK evidence.

@@ -10,6 +10,7 @@ open System.Net.Sockets
 open System.Security.Cryptography
 open Tbt.Contracts
 open Tbt.Crypto.Bootstrap
+open Tbt.Session
 
 [<Sealed>]
 type SystemClock() =
@@ -119,6 +120,12 @@ let markFromOptions (o: Options) =
         match Int32.TryParse(body, style, Globalization.CultureInfo.InvariantCulture) with
         | true, v -> Environment.SetEnvironmentVariable("TBTUN_SO_MARK", string v)
         | _ -> failUsage ("option --mark needs a mark (decimal or 0x hex), got: " + text)
+
+let repairClockMode (o: Options) =
+    match o.TextOr("repair-clock", "srtt").Trim().ToLowerInvariant() with
+    | "srtt" -> RepairClockMode.Srtt
+    | "minrtt" -> RepairClockMode.MinRtt
+    | _ -> failUsage "option --repair-clock must be srtt or minrtt"
 
 let windowCodec (o: Options) =
     match o.TextOr("codec", "window").Trim().ToLowerInvariant() with
