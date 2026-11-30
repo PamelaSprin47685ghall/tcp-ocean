@@ -347,19 +347,21 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
 
     /// Counts structural changes to the path set: add, remove, and close.
     ///
-    /// Declared before the ranking because the ranking validity test reads it, and incremented
-    /// with `Interlocked` because `AddPath`/`RemovePath`/`Close` run on different threads — a
-    /// plain read-modify-write can lose one and then look like "nothing changed" to a batch that
-    /// is holding a stale snapshot.
+    /// This is a statistics generation, not the ranking identity test. It gates the
+    /// `kernel_generation` stats field and the `ackRate` change detection, so a periodic report
+    /// can tell whether the path set moved since the last one. Incremented with `Interlocked`
+    /// because `AddPath`/`RemovePath`/`Close` run on different threads — a plain
+    /// read-modify-write can lose one increment.
     let mutable pathVersion = 0L
 
-    /// The `pathVersion` this ranking was computed from.
+    /// The `PathSet.version` this ranking was computed from.
     ///
     /// Length alone cannot tell whether the snapshot is still valid: a replacement keeps the
     /// count identical (one path leaves, one joins), so `rankSnap` would keep pointing at the
     /// removed — and closed — path while `rankedOrder` still holds its position. The batch would
-    /// then hand frames to a dead socket and rank by its stale health. Every add/remove/close
-    /// bumps `pathVersion`, so comparing it is the actual identity test.
+    /// then hand frames to a dead socket and rank by its stale health. `SnapshotWithVersion`
+    /// captures the array and this version in one gate, so comparing it against a fresh
+    /// `paths.Version` is the actual identity test.
     let mutable rankVersion = -1L
 
     /// Record a health sample once per kernel snapshot, then publish verdicts.
