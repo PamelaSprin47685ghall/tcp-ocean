@@ -416,9 +416,9 @@ F6 B3 交互死亡：ping-under-bulk ok=18/200、unrun=181、ontime 0.090、p99 
 
 验收：单测 (t1) 注入 srtt 膨胀但 wndHoles / peerErasure 稳定 → rho 不被冻结、floorEff 由 holeFloor 主导；(t2) 真 selfHarm 场景独立触发回滚，证明安全不依赖 srtt；(t3) 短 RTT 5%（rttRatio ≈ 1.1、holes = 0）与旧行为逐字节一致。床：B3/B4 bulk ±3% 不退且 pingbulk ontime 不退；C 组（asym / 整形，真排队风险面）down ±5% 退化则回退到只解 freeze / decay 的分步方案。
 
-## W4 window rho 需要「进展/字节」抽水项（设计，待实施）
+## W4 window rho 需要「进展/字节」抽水项（设计锁定，待实施+床验证）
 
-状态：未实施。W2 的回撤留下一个真实缺口：window 模式没有一个**用正确信号**实现的抽水项。
+状态：设计锁定（design-locked，待实现与床验证）。未 Implemented（无床数）；信号源已锁定为自有计数 `eff = ΔuniqueAcked / ΔsealedCells`（`uniqueAcked` 为 custody cells，`sealedCells` 为含 parity 的发送计数），不读 srtt/rttRatio。falsifier 预注册见验收段。归属：实现 slice 为 TxHalf window 分支 pump 块 + RhoControl Eff 快照（待 editor 分发），单测 slice 为 WindowTxHalfTests 五例（editor），床 slice 为 L8/R4/Z0 A/B（待 reviewer 床，OFF 锚 fa59e62）。
 
 缺口的形式化：rho 上升的唯一正当理由是「解码进展随之上升」。若 rho 升而单位字节换来的步进进展不升，
 多余的 parity 只是挤占 goodput。B3/L8 实测都指向这一点：ON 下行 rho 0.26–0.28 时 holes 仍 1800+，

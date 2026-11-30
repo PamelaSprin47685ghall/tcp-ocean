@@ -140,13 +140,25 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let mutable histIdx = 0
     let mutable histFill = 0
     let mutable probeCooldown = 0
+    /// Progress-per-byte pump (W4). eff = custody cells newly acknowledged per sealed cell
+    /// (uniqueAcked delta / sealedCells delta, EWMA 0.25). When parity rises but custody
+    /// does not, the pump pulls rho back toward floorEff by 0.02/round. eff8 = the ring
+    /// value eight rounds back. Gated histFill>=8 && wndHoles>=4 so cold-start never arms.
+    let effHist = Array.zeroCreate<float> 8
+    let mutable lastAcked = 0L
+    let mutable lastSealed = 0L
+    let mutable eff = 0.0
+    /// The pump's two inputs live beside its own state, because the control law reads them:
+    /// custody cells acked (progress) over cells sealed (cost).
+    let mutable uniqueAcked = 0L
+    let mutable sealedCells = 0L
     /// Sustained-loss baseline, one update per adaptation round (smooth 1/128). The
     /// instantaneous peer report swings with burstiness; a ceiling must be derived from the
     /// loss the path actually holds.
     let mutable lossBase = 0.0
     // Owner-thread diagnostics. Branch counters are cumulative, never reset by Describe.
-    // Branches: 0 hold, 1 max, 2 floor, 3 limit, 4 self-harm, 5 holes, 6 idle.
-    let rhoBranches = Array.zeroCreate<int64> 7
+    // Branches: 0 hold, 1 max, 2 floor, 3 limit, 4 self-harm, 5 holes, 6 idle, 7 progress-pump.
+    let rhoBranches = Array.zeroCreate<int64> 8
     let mutable rhoRounds = 0L
     let mutable rhoMean = 0.0
     let mutable rhoP95 = 0.0
@@ -299,6 +311,28 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     && loss8 > 0.0
                     && peerErasure > loss8 * 1.5
                     && rho8 > rhoFloor
+                // Progress-per-byte sample: custody delta per sealed delta, EWMA 0.25.
+                // sent==0 (idle) skips and holds eff; predicate below consumes eff/eff8.
+                // No rise gate here: the pathology this pump exists for is rho *parked* at
+                // its ceiling while parity buys no custody (L8 down: rho 0.26-0.28, holes
+                // 1800+). Requiring rho to be rising over eight rounds made the branch
+                // unreachable, because every branch that can move rho in that regime pulls
+                // it down or holds it. Parity merely being above the floor, with holes still
+                // named and custody falling against its own eight-round value, is the
+                // evidence; the 0.02 step plus the four-round cooldown bound the damage.
+                let prod = uniqueAcked - lastAcked
+                let sent = sealedCells - lastSealed
+                lastAcked <- uniqueAcked
+                lastSealed <- sealedCells
+                if sent > 0L then eff <- eff + (float prod / max 1.0 (float sent) - eff) * 0.25
+                let eff8 = effHist.[histIdx]
+                let progressPump =
+                    histFill >= 8
+                    && wndHoles >= 4.0
+                    && probeCooldown = 0
+                    && rho > floorEff + 0.02
+                    && eff8 > 0.0
+                    && eff < eff8 * 0.85
                 rhoLastBranch <- 0
                 if rho > rhoMax then
                     rhoLastBranch <- 1
@@ -322,6 +356,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     // Restart the window from the rolled-back state, so the stale history that
                     // fired cannot fire again on the next round.
                     histFill <- 0
+                elif progressPump then
+                    rhoLastBranch <- 7
+                    // Pull toward floorEff only: never below, never raises rho, max 0.02/round.
+                    rho <- max floorEff (rho - 0.02)
+                    probeCooldown <- 4
                 elif wndNackReports >= 2.0 || wndHoles >= 8.0 then
                     rhoLastBranch <- 5
                     let measured = wndHoles / max 1.0 wndNackReports
@@ -384,6 +423,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // hole evidence, so only window mode needs the ring.
                 rhoHist.[histIdx] <- rho
                 lossHist.[histIdx] <- peerErasure
+                effHist.[histIdx] <- eff
                 histIdx <- (histIdx + 1) &&& 7
                 if histFill < 8 then histFill <- histFill + 1
             else
@@ -421,8 +461,6 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// The receiver retains known sources until custody advances beyond that step.
     let peerKnownSlots: uint16[] = Array.zeroCreate encoder.Capacity
     let mutable uniqueRendered = 0L
-    /// Cumulative first-copy cells the peer has in custody (sum of uniqueCells over acked steps).
-    let mutable uniqueAcked = 0L
     /// Unique cells in custody plus those of steps the peer has reported seeing (t_hi)
     /// that are still ahead of peer_ack. Client uplink rate samples use this.
     let mutable uniqueArrived = 0L
@@ -442,9 +480,8 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let mutable urgentSteps = 0L
     let mutable urgentSources = 0L
     let mutable boostersSent = 0L
-    /// Byte-conservation counters: cells sealed, cells dropped because peer_ack passed
-    /// them before a path took them, and the high-water mark of the cell queues.
-    let mutable sealedCells = 0L
+    /// Byte-conservation counters: cells the peer_ack passed before a path took them,
+    /// and the high-water mark of the cell queues.
     let mutable droppedAcked = 0L
     let mutable queueHigh = 0
     /// Seal time per step, for the round-trip estimate (seal to ack) and per-step
@@ -646,7 +683,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
           Floor = rhoFloorSnapshot; Limit = rhoLimitSnapshot; LastBranch = rhoLastBranch
           BranchCounts = Array.copy rhoBranches
           PreciseLanes = nackPrecise; OtherLanes = nackOther; UnknownLanes = nackUnknown
-          QueueingIndicator = queueingIndicatorSnapshot }
+          QueueingIndicator = queueingIndicatorSnapshot; Eff = eff }
     member _.SymbolSize = symbolSize
     /// Bytes still sitting in the send queues. Credit grants are not included.
     member _.QueuedBytes = int64 (queue.Count + urgent.Count + repairs.Count) * int64 symbolSize

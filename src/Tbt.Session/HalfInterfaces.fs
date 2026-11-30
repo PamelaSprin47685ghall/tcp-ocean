@@ -33,7 +33,9 @@ type RhoControlSnapshot =
       /// Sustained-queueing discriminator: 0.0 = no queueing evidence, 1.0 = full queueing.
       /// Computed from consecutive rounds of elevated rttRatio; bursty repair-driven
       /// inflation does not trigger it. Used to dampen the erasure-driven rho floor.
-      QueueingIndicator: float }
+      QueueingIndicator: float
+      /// Progress-per-byte efficiency EWMA (W4): custody delta per sealed delta.
+      Eff: float }
 
 /// Contract of the sending half; implementations retain ownership of their state.
 type ITxHalf =

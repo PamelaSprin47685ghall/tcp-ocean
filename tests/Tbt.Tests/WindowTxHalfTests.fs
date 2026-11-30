@@ -1284,3 +1284,117 @@ let ``a bitmap proof short of three decoded steps does not arm`` () =
     tx.OnPeerDecodedBitmap(1UL, 0b110UL, 0UL, 0UL, 0UL)
     Assert.False(tx.RepairWaiting, "two decoded steps are not proof of a frontier hole")
 
+// ---- W4: progress-per-byte pump (branch 7) ----------------------------------
+// The pump answers one question the erasure floor cannot: is the parity we are
+// paying for still buying custody? `eff` is custody cells newly acknowledged per
+// sealed cell; when parity rises while custody flattens, eff falls below its
+// eight-round value and rho is pulled back toward the floor. These cases drive
+// the controller through `OnPeerErasure` (one adaptation round per call) and read
+// the outcome from `RhoControl`, never from a private field.
+
+/// Seal one full step of sixteen sources, then drain it, exactly as the factory's
+/// adaptive fixture does. `sealedCells` advances at Seal and the pump samples custody
+/// per sealed cell, so draining does not disturb what these cases measure, while
+/// leaving the step ring full would make the next round's `TryBeginSource` fail.
+let private sealFullStep (tx: TxHalf) =
+    for i in 0 .. 15 do add tx (byte i)
+    tx.Flush()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+
+/// Fill the adaptation ring with custody that keeps pace with parity: one step
+/// sealed and acknowledged per round, so eff settles near one and histFill reaches
+/// eight. Returns nothing; the caller reads `RhoControl`.
+let private runCorrelatedRounds (tx: TxHalf) (rounds: int) =
+    for r in 1 .. rounds do
+        sealFullStep tx
+        tx.OnPeerAck(uint64 (r + 1), 4096us)
+        tx.OnPeerErasure 0us
+
+[<Fact>]
+let ``parity that stops buying custody arms the progress pump`` () =
+    let tx = makeAdaptiveForDecay 0.30 0.02
+    tx.InitialGrant 4096UL
+    runCorrelatedRounds tx 8
+    Assert.Equal(8L, tx.RhoControl.Rounds)
+    Assert.True(tx.RhoControl.Eff > 0.5, sprintf "correlated custody must look efficient: eff %f" tx.RhoControl.Eff)
+    Assert.Equal(0L, tx.RhoControl.BranchCounts.[7])
+    // Custody stalls while parity keeps growing: hold the ack back, name four holes
+    // every round, and keep sealing. eff must decay below its eight-round value.
+    let mutable pumpedAt = 0
+    for r in 1 .. 12 do
+        tx.OnNack(tx.PeerAck, 1, 1, 15UL)
+        sealFullStep tx
+        let before = tx.Rho
+        tx.OnPeerErasure 0us
+        if pumpedAt = 0 && tx.RhoControl.LastBranch = 7 then
+            pumpedAt <- r
+            Assert.True(tx.Rho <= before + 1e-9, "the pump may pull rho down but never raise it")
+            Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
+                        sprintf "the pump must stop at the floor: rho %f floor %f" tx.Rho tx.RhoControl.Floor)
+            Assert.True(tx.RhoControl.Eff < 1.0)
+    Assert.True(pumpedAt > 0, "parity without custody must arm the pump")
+    Assert.True(tx.RhoControl.BranchCounts.[7] >= 1L)
+
+[<Fact>]
+let ``the progress pump stays idle while custody keeps pace with parity`` () =
+    let tx = makeAdaptiveForDecay 0.30 0.02
+    tx.InitialGrant 4096UL
+    runCorrelatedRounds tx 8
+    // Same hole pressure as the armed case, but every step is acknowledged at once,
+    // so custody per sealed cell stays flat instead of falling.
+    for r in 9 .. 24 do
+        tx.OnNack(tx.PeerAck, 1, 1, 15UL)
+        sealFullStep tx
+        tx.OnPeerAck(uint64 (r + 1), 4096us)
+        tx.OnPeerErasure 0us
+    Assert.True(tx.RhoControl.BranchCounts.[7] = 0L,
+                "custody keeping pace with parity must never arm the pump")
+    Assert.True(tx.RhoControl.Eff > 0.5, sprintf "eff must stay high: %f" tx.RhoControl.Eff)
+
+[<Fact>]
+let ``the progress pump never pulls below its floor across a lossy stall`` () =
+    let tx = makeAdaptiveForDecay 0.30 0.02
+    tx.InitialGrant 4096UL
+    runCorrelatedRounds tx 8
+    // Twelve rounds: the window is sixteen steps and phase B stops acknowledging, so the
+    // unacknowledged frontier must stay under that limit. One pump round is enough here.
+    for r in 1 .. 12 do
+        tx.OnNack(tx.PeerAck, 1, 1, 15UL)
+        sealFullStep tx
+        tx.OnPeerErasure 0us
+        Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
+                    sprintf "round %d: rho %f fell under floor %f" r tx.Rho tx.RhoControl.Floor)
+        Assert.True(tx.Rho >= 0.0 && tx.Rho <= 1.0, "rho must stay a probability")
+    Assert.True(tx.RhoControl.BranchCounts.[7] >= 1L, "the pump must have run at least once")
+
+[<Fact>]
+let ``the progress pump cannot arm before the eight-round history fills`` () =
+    let tx = makeAdaptiveForDecay 0.30 0.02
+    tx.InitialGrant 4096UL
+    // Seven rounds only. This is deliberately a weak assertion on its own: it shows
+    // the pump does not fire on a short history, while the armed case shows the same
+    // shape does fire once the ring is full. Together they fix the gate at eight.
+    runCorrelatedRounds tx 7
+    Assert.Equal(7L, tx.RhoControl.Rounds)
+    Assert.Equal(0L, tx.RhoControl.BranchCounts.[7])
+    for _ in 1 .. 3 do
+        tx.OnNack(tx.PeerAck, 1, 1, 15UL)
+        sealFullStep tx
+        tx.OnPeerErasure 0us
+    Assert.True(tx.RhoControl.BranchCounts.[7] = 0L,
+                "a history shorter than eight rounds must not arm the pump")
+
+[<Fact>]
+let ``a lossless steady link parks at its floor with the pump idle`` () =
+    let tx = makeAdaptiveForDecay 0.05 0.02
+    tx.InitialGrant 4096UL
+    for r in 1 .. 30 do
+        sealFullStep tx
+        tx.OnPeerAck(uint64 (r + 1), 4096us)
+        tx.OnPeerErasure 0us
+    Assert.True(tx.RhoControl.BranchCounts.[7] = 0L, "no hole, no stalling custody, no pump")
+    Assert.InRange(tx.Rho, 0.02 - 1e-9, 0.02 + 1e-9)
+    Assert.True(tx.RhoControl.Eff > 0.5, sprintf "custody must look efficient: eff %f" tx.RhoControl.Eff)
+
