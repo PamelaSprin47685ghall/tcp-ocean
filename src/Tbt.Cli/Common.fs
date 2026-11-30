@@ -133,6 +133,21 @@ let windowCodec (o: Options) =
     | "window" -> true
     | _ -> failUsage "option --codec must be legacy or window"
 
+/// FEC/rho experiment tuning, identical on both ends. The e2e harness forwards these
+/// variables unconditionally, so empty counts as unset: TBTUN_FEC_ADAPTIVE=0 turns
+/// adaptive FEC off, and TBTUN_RHO overrides the fixed working point for sweeps.
+let fecTuning () : struct (bool * float) =
+    let fecAdaptive =
+        match Environment.GetEnvironmentVariable "TBTUN_FEC_ADAPTIVE" with
+        | null
+        | "" -> true
+        | v -> v <> "0"
+    let rho0 =
+        match Environment.GetEnvironmentVariable "TBTUN_RHO" with
+        | null | "" -> SessionConfig.defaults.Rho
+        | v -> float v
+    struct (fecAdaptive, rho0)
+
 /// The floor that keeps enough independent tuples open: explicit when given,
 /// otherwise the bundle width, capped at 64.
 let defaultMinActivePaths (explicitValue: int option) (bundleWidth: int) =

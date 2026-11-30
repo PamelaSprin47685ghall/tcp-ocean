@@ -336,8 +336,8 @@ let private runCore (o: Options) =
     let recvBudget =
         let fallback =
             match drainMode with
-            | "main" -> 4096
-            | "adaptive" -> 1_000_000
+            | "main" -> SocketTuning.MainDrainRecvBudget
+            | "adaptive" -> SocketTuning.AdaptiveDrainRecvBudget
             | _ -> SocketTuning.TunRecvBudget
         o.Int("tun-recv-budget", fallback)
     let recvYieldUs = max 1 (o.Int("tun-recv-yield-us", SocketTuning.TunRecvYieldUs))
@@ -345,18 +345,7 @@ let private runCore (o: Options) =
     // (applied when the session comes up); >0 = that many bytes. Default is
     // TunSndBuf (2 MB).
     let sndBufMode = o.Int("tun-sndbuf", SocketTuning.TunSndBuf)
-    let fecAdaptive =
-        // Empty counts as unset: the e2e harness forwards the variable unconditionally.
-        match System.Environment.GetEnvironmentVariable "TBTUN_FEC_ADAPTIVE" with
-        | null
-        | "" -> true
-        | v -> v <> "0"
-    let rho0 =
-        // TBTUN_RHO overrides the fixed working point (experiment sweeps); the e2e harness
-        // forwards environment variables, so empty counts as unset.
-        match System.Environment.GetEnvironmentVariable "TBTUN_RHO" with
-        | null | "" -> SessionConfig.defaults.Rho
-        | v -> float v
+    let struct (fecAdaptive, rho0) = fecTuning ()
     let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); MaxPaths = maxPaths; NewRepair = o.Int("new-repair", 0) <> 0; RepairClockMode = repairClockMode o; FecAdaptive = fecAdaptive; Rho = rho0 }
     let entropy = SystemEntropy()
     let clock = CachedClock(SystemClock())
@@ -930,6 +919,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun server --target HOST:PORT --psk-file FILE [--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT] [--listen-ports PORTS] [--max-paths 64] [--min-active-paths min(max-paths,64)] [--window 1024] [--cc-nudge-s 0] [--cc-nudge-pick degraded|worst|oldest] [--stats-s 0]"
+        Console.Error.WriteLine "usage: tbtun server --target HOST:PORT --psk-file FILE [--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT] [--listen-ports PORTS] [--max-paths 64] [--min-active-paths min(max-paths,16)] [--window 1024] [--cc-nudge-s 0] [--cc-nudge-pick degraded|worst|oldest] [--stats-s 0]"
         0
     else runCore o

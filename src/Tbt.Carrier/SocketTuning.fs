@@ -100,6 +100,15 @@ module SocketTuning =
     [<Literal>]
     let TunRecvBudget = 128
 
+    /// "main" drain mode polls first and reads at most this much per Receive.
+    [<Literal>]
+    let MainDrainRecvBudget = 4096
+
+    /// "adaptive" drain mode reads until EAGAIN; this cap is large enough not to bind,
+    /// and only guards against a pathological endless read.
+    [<Literal>]
+    let AdaptiveDrainRecvBudget = 1_000_000
+
     /// How long an adaptive Receive may run before yielding to Service / ACK.
     [<Literal>]
     let TunRecvYieldUs = 2000

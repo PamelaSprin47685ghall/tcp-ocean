@@ -132,18 +132,7 @@ let private runCore (o: Options) =
     let notsentLowat = SocketTuning.notsentLowatFor (o.Int("notsent-lowat", SocketTuning.NotSentLimit))
     let userTimeoutMs = SocketTuning.userTimeoutMsFor (o.Int("user-timeout-ms", SocketTuning.UserTimeoutMs))
     let txSlots = SocketTuning.txSlotsFor (o.Int("tx-slots", 64))
-    let fecAdaptive =
-        // Empty counts as unset: the e2e harness forwards the variable unconditionally.
-        match System.Environment.GetEnvironmentVariable "TBTUN_FEC_ADAPTIVE" with
-        | null
-        | "" -> true
-        | v -> v <> "0"
-    let rho0 =
-        // TBTUN_RHO overrides the fixed working point (experiment sweeps); the e2e harness
-        // forwards environment variables, so empty counts as unset.
-        match System.Environment.GetEnvironmentVariable "TBTUN_RHO" with
-        | null | "" -> SessionConfig.defaults.Rho
-        | v -> float v
+    let struct (fecAdaptive, rho0) = fecTuning ()
     let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); NewRepair = o.Int("new-repair", 0) <> 0; RepairClockMode = repairClockMode o; FecAdaptive = fecAdaptive; Rho = rho0 }
     let entropy = SystemEntropy()
     let struct (offerAegis, offerChaCha8, offerChaCha20, offerX25519) = offerFromOptions o
@@ -234,12 +223,20 @@ let private runCore (o: Options) =
         let stopExpired () =
             let deadline = stopDeadline ()
             deadline > 0L && Environment.TickCount64 > deadline
-        let pool = PathPool(targetPaths, concurrency, 100_000_000L, 2_000_000_000L, max 1 attempts)
+        // Path rebuild backoff: 100 ms base, doubling per failed attempt, capped at 2 s
+        // (PathPool.Failed), so a dead tuple retries at a bounded rate.
+        let rebuildBaseDelayNs = 100_000_000L
+        let rebuildCapDelayNs = 2_000_000_000L
+        let pool = PathPool(targetPaths, concurrency, rebuildBaseDelayNs, rebuildCapDelayNs, max 1 attempts)
         poolRef <- pool
         // Health-targeted refresh (default "degraded"): zero idle churn/allocation, never kills
         // healthy fast paths; only refreshes aged paths that show genuine Loss/BBR collapse.
         // --path-refresh-mode blind restores the legacy fixed-age rolling refresh for A/B checks.
         let refreshBlind = o.TextOr("path-refresh-mode", "degraded").ToLowerInvariant() = "blind"
+        // Rotation cadence is a process constant. Reading it per housekeeping pass
+        // re-parsed the option string for a decision that ticks once a second.
+        let rotateS = o.Int("path-rotate-s", 60)
+        let rotateAllowAgeFallback = o.Has("path-rotate-s")
         let refresher =
             PathRefresher(int64 (max 0 (o.Int("path-refresh-s", 60))) * 1_000_000_000L,
                           max 0 (o.Int("path-refresh-per-tick", 1)),
