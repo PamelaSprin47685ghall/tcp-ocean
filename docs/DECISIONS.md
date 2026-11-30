@@ -222,6 +222,39 @@ Pkg.Revision 27.2.12479018；`PATH` 上 NDK clang 优先，并加上 `DisableUns
 
 验证：`grep -r local_port src` 只命中 `tbt.h`；`tbt_start` 不读取该字段。
 
+## D15 `--repair-clock` 的 minrtt 基准是载体条件化的，生产保持 srtt
+
+`--repair-clock srtt|minrtt` 把两个修复 deadline 站点的时钟基准从 SRTT 换成
+`1.25×minRTT + 2×RTTVAR`。矩阵按载体分裂，两侧分别测得上行/下行，每臂 ≤60 s、ABBA 或
+交错：
+
+| 载体 | 床形 | 上行 OFF→ON（Mbit/s） | 结论 |
+| --- | --- | --- | --- |
+| tun | 20 ms/200 Mbit/5%/4 路 | 46.6,47.8 → 61.2,58.5（+26.8%） | 采纳 |
+| tun | rtt400 逐五元组 4 Mbit/1% | 4.2,4.7 → 6.6,5.8（+39.3%） | 采纳 |
+| tun | 下行 20 ms/200 Mbit/5% | 50.4 → 62.4（+23.2%） | 采纳（下行） |
+| kernel | 20 ms/200 Mbit/5% | 102.6,113.7 → 103.5,96.8（−7.4%，噪声内） | 不采纳 |
+| kernel | 20 ms 上行瓶颈 20 Mbit/3% | 10.7,10.9 → 11.0,11.0（+1.9%，噪声内） | 不采纳 |
+| kernel | rtt400 逐五元组 4 Mbit/1% | 7.0 → 6.6（−5.7%，n=1） | 不采纳 |
+
+因果：tun 载体中隧道可靠性层是瓶颈（同床 tun 基线约 47 Mbit，kernel 约 108 Mbit）；丢包
+把 srtt 顶高（rtt400 下 srtt 约 1050–1175 ms，minRTT 400 ms），故把修复 deadline 从 srtt
+降到约 `1.25×minRTT` 直接影响吞吐。kernel TCP 投递足够高效，修复时钟不是约束，改基准在
+三种床形均为噪声内、无收益。
+
+安全：30+ 轮全部 `spurious_repairs=0`、`repair_repeats=0`，无自锁、无修复风暴、无吞吐
+坍塌；交互性无退化（A/B 床 OFF 与 ON 均 6/6 ontime；rtt400 下 minrtt 的 p99 705 ms 不高于
+srtt 的 944 ms；唯一的 C3 pingbulk 失败是 400 ms RTT 下负载未爬坡的 harness 启动伪影，同
+minrtt 的 C2 通过且 p99 更低）。
+
+结论：生产部署基线是内核 TCP 监听（kernel 载体），三种床形均无增益，故生产保持默认
+srtt，不为速度开启 minrtt（避免长 RTT 回归风险）；minrtt 仍作为 `--repair-clock minrtt`
+opt-in 保留，仅对 tun 载体（隔离、测试床、mesh netns）场景建议启用。
+
+验证：`tbtun client --repair-clock bogus` 输出 `option --repair-clock must be srtt or
+minrtt`（rc=2）；上述数值来自本地 netns 矩阵（tun/kernel 各三床形，每臂 ≤60 s，ABBA 或
+交错，全轮 `spurious_repairs=0`），生产 4 PoP + 7 客户端单元保持默认 srtt。
+
 # 新一代 window 模式实现决议
 
 本节记录当前 window 模式的实现行为，不是 v2.2 线协议互通决议。新协议的正式版本、能力协商、线格式和不匹配对端的拒绝行为仍需核实并决议。下述测试和本地短时实验不构成生产 WAN 验收。
