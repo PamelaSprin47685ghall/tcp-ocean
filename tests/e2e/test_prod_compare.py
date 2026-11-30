@@ -48,7 +48,7 @@ class FakeApi:
 
 
 class FakeProc:
-    def __init__(self, output="200 2621440 0 0.5", code=0, pending=1):
+    def __init__(self, output="200 2621440 0 0.5 0.02 0.04 0.06", code=0, pending=1):
         self.output = output
         self.returncode = code
         self.pending = pending
@@ -106,7 +106,7 @@ class RunRequestTest(unittest.TestCase):
 
     def test_timeout_is_invalid_not_zero(self):
         api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
-        row = self._request(api, FakeProc(output="000 0 0 0.0", code=28))
+        row = self._request(api, FakeProc(output="000 0 0 0.0 0.0 0.0 0.0", code=28))
         self.assertEqual(row["validity"], "invalid")
         self.assertIn("timeout", row["reasons"])
         self.assertIsNone(row["rate_mbit"])
@@ -143,7 +143,7 @@ class RunRequestTest(unittest.TestCase):
 
     def test_empty_body_invalid(self):
         api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
-        row = self._request(api, FakeProc(output="200 0 0 0.4"))
+        row = self._request(api, FakeProc(output="200 0 0 0.4 0.02 0.04 0.06"))
         self.assertEqual(row["validity"], "invalid")
         self.assertIn("empty_body", row["reasons"])
 
@@ -177,7 +177,7 @@ class PostRequestTest(unittest.TestCase):
 
     def test_uploaded_bytes_count_toward_rate(self):
         api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
-        row = self._post(api, FakeProc(output="200 0 1048576 0.5"))
+        row = self._post(api, FakeProc(output="200 0 1048576 0.5 0.02 0.04 0.06"))
         self.assertEqual(row["validity"], "valid", row["reasons"])
         self.assertEqual(row["direction"], "up")
         self.assertEqual(row["bytes"], 1048576)
@@ -185,7 +185,7 @@ class PostRequestTest(unittest.TestCase):
 
     def test_partial_upload_is_size_mismatch_not_smaller_rate(self):
         api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
-        row = self._post(api, FakeProc(output="200 0 524288 0.5"), expect_bytes=1048576)
+        row = self._post(api, FakeProc(output="200 0 524288 0.5 0.02 0.04 0.06"), expect_bytes=1048576)
         self.assertEqual(row["validity"], "invalid")
         self.assertIn("size_mismatch", row["reasons"])
         self.assertIsNone(row["rate_mbit"])
@@ -203,7 +203,7 @@ class PostRequestTest(unittest.TestCase):
 
     def test_short_post_names_too_short_to_prove(self):
         api = FakeApi(chains=[])  # nothing appears while the post is alive
-        row = self._post(api, FakeProc(output="200 0 1048576 0.5", pending=0))
+        row = self._post(api, FakeProc(output="200 0 1048576 0.5 0.02 0.04 0.06", pending=0))
         self.assertEqual(row["validity"], "invalid")
         self.assertIn("route_unproven", row["reasons"])
         self.assertIn("too_short_to_prove", row["reasons"])
@@ -220,7 +220,7 @@ class RunSharedPayloadTest(unittest.TestCase):
             path = next(arg[1:] for arg in cmd if arg.startswith("@"))
             paths.append(path)
             sizes.append(os.path.getsize(path))
-            return FakeProc(output="200 0 1048576 0.5")
+            return FakeProc(output="200 0 1048576 0.5 0.02 0.04 0.06")
 
         current = dict(TRANSFER)
         current["method"] = "post"
@@ -345,6 +345,128 @@ class RunTest(unittest.TestCase):
         self.assertEqual([r["side"] for r in measured], list(schedule(0)) + list(schedule(1)))
         stats = prod_compare.summarize(rows)
         self.assertEqual(stats["paired_blocks"], 2)
+
+    def test_latency_probe_is_off_unless_requested(self):
+        # Default TRANSFER has no latency_probe key: a throughput comparison must send exactly
+        # what it did before, so no probe rows are produced.
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"], ["B", "MANUAL", "WORLD"]])
+        rows = []
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        prod_compare.run(selector, {"A": "A", "B": "B"}, dict(TRANSFER), 2, rows.append,
+                         spawn=spawn_of(FakeProc), sleep=lambda _s: None, now=clock())
+        self.assertFalse([r for r in rows if r.get("phase") == "probe"])
+
+    def test_latency_probe_runs_when_requested(self):
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"], ["B", "MANUAL", "WORLD"]])
+        rows = []
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        transfer = {**TRANSFER, "latency_probe": "https://probe.test/one-byte"}
+        prod_compare.run(selector, {"A": "A", "B": "B"}, transfer, 2, rows.append,
+                         spawn=spawn_of(FakeProc), sleep=lambda _s: None, now=clock())
+        probes = [r for r in rows if r.get("phase") == "probe"]
+        self.assertEqual(len(probes), 4)  # one per side per block
+        self.assertEqual(sorted(r["side"] for r in probes), ["A", "A", "B", "B"])
+
+
+class FieldParseTest(unittest.TestCase):
+    def test_seven_field_output_populates_timings(self):
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        current = dict(TRANSFER)
+        current["side"] = "A"
+        row = prod_compare.run_request(selector, "A", current, 0, 0, "measure",
+                                       spawn=spawn_of(FakeProc(output="200 2621440 0 0.5 0.02 0.04 0.06")),
+                                       sleep=lambda _s: None, now=clock())
+        self.assertEqual(row["validity"], "valid", row["reasons"])
+        self.assertAlmostEqual(row["time_connect_s"], 0.02)
+        self.assertAlmostEqual(row["time_appconnect_s"], 0.04)
+        self.assertAlmostEqual(row["ttfb_s"], 0.06)
+
+    def test_four_field_output_is_invalid(self):
+        """The pre-7-field curl line must be rejected, not silently accepted as rates."""
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        current = dict(TRANSFER)
+        current["side"] = "A"
+        row = prod_compare.run_request(selector, "A", current, 0, 0, "measure",
+                                       spawn=spawn_of(FakeProc(output="200 2621440 0 0.5")),
+                                       sleep=lambda _s: None, now=clock())
+        self.assertEqual(row["validity"], "invalid")
+        self.assertIn("curl_output_unparsable", row["reasons"])
+        self.assertIsNone(row["ttfb_s"])
+
+
+def probe_row(side, validity, ttfb, conn=0.01):
+    return {"phase": "probe", "side": side, "validity": validity,
+            "ttfb_s": ttfb, "time_connect_s": conn}
+
+
+class ProbeTest(unittest.TestCase):
+    def _probe(self, api, proc, side="A"):
+        selector = prod_compare.Selector(api, "MANUAL", "WORLD")
+        probe = {"proxy": "127.0.0.1:7890", "url": "https://probe.test/one-byte",
+                 "method": "get", "timeout": 60.0, "poll_interval": 0.0,
+                 "side": side, "block": 0}
+        return prod_compare.run_probe(selector, side, probe,
+                                      spawn=spawn_of(proc), now=clock())
+
+    def test_probe_records_ttfb(self):
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
+        row = self._probe(api, FakeProc(output="200 1 0 0.3 0.02 0.04 0.06"))
+        self.assertEqual(row["validity"], "valid", row["reasons"])
+        self.assertAlmostEqual(row["ttfb_s"], 0.06)
+        self.assertAlmostEqual(row["time_connect_s"], 0.02)
+        self.assertEqual(row["phase"], "probe")
+
+    def test_probe_bad_status_is_invalid(self):
+        api = FakeApi(chains=[["A", "MANUAL", "WORLD"]])
+        row = self._probe(api, FakeProc(output="503 0 0 0.3 0.02 0.04 0.06"))
+        self.assertEqual(row["validity"], "invalid")
+        self.assertIn("http_status_503", row["reasons"])
+
+    def test_probe_selector_drift_invalidates(self):
+        api = FakeApi(now_map={"WORLD": "AUTO", "MANUAL": "A", "GLOBAL": "A"},
+                      chains=[["A", "MANUAL", "WORLD"]])
+        original = api.get_proxy
+        reads = {"n": 0}
+
+        def drifting(name):
+            if name == "MANUAL":
+                reads["n"] += 1
+                if reads["n"] >= 2:
+                    return {"now": "B"}
+            return original(name)
+
+        api.get_proxy = drifting
+        row = self._probe(api, FakeProc(output="200 1 0 0.3 0.02 0.04 0.06"))
+        self.assertEqual(row["validity"], "invalid")
+        self.assertIn("selector_after_mismatch", row["reasons"])
+
+
+class LatencySummaryTest(unittest.TestCase):
+    def test_empty_percentiles(self):
+        stats = prod_compare.summarize([])
+        self.assertEqual(stats["latency"]["A"]["n"], 0)
+        self.assertIsNone(stats["latency"]["A"]["ttfb_p99"])
+        self.assertIsNone(stats["latency"]["ttfb_ratio_median"])
+
+    def test_percentile_interpolation(self):
+        self.assertAlmostEqual(prod_compare._percentile([1.0, 2.0, 3.0, 4.0], 0.5), 2.5)
+        self.assertAlmostEqual(prod_compare._percentile([1.0, 2.0, 3.0, 4.0], 0.99), 3.97)
+        self.assertEqual(prod_compare._percentile([5.0], 0.99), 5.0)
+        self.assertIsNone(prod_compare._percentile([], 0.5))
+
+    def test_ttfb_ratio_uses_success_samples(self):
+        rows = [probe_row("A", "valid", 0.2), probe_row("B", "valid", 0.1)]
+        stats = prod_compare.summarize(rows)
+        self.assertAlmostEqual(stats["latency"]["ttfb_ratio_median"], 2.0)
+        self.assertAlmostEqual(stats["latency"]["A"]["ttfb_p50"], 0.2)
+
+    def test_invalid_probes_excluded_from_percentiles(self):
+        rows = [probe_row("A", "valid", 0.2), probe_row("A", "invalid", 100.0)]
+        stats = prod_compare.summarize(rows)
+        self.assertEqual(stats["latency"]["A"]["n"], 1)
+        self.assertAlmostEqual(stats["latency"]["A"]["ttfb_p99"], 0.2)
 
 
 if __name__ == "__main__":

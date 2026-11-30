@@ -21,7 +21,9 @@ import prod_proxy_ctl as ctl
 from wan_compare import bootstrap_median, schedule
 
 DEFAULT_POLL_S = 0.2
-CURL_FIELDS = "%{http_code} %{size_download} %{size_upload} %{time_total}"
+CURL_FIELDS = ("%{http_code} %{size_download} %{size_upload} %{time_total} "
+               "%{time_connect} %{time_appconnect} %{time_starttransfer}")
+PROBE_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=1"
 MAX_TIME_S = 60.0
 
 
@@ -140,6 +142,7 @@ def run_request(selector, target, transfer, block, order, phase,
         "block": block, "order": order, "phase": phase,
         "direction": "up" if transfer["method"] == "post" else "down", "validity": "unknown", "reasons": [],
         "rate_mbit": None, "bytes": None, "elapsed_ns": None,
+        "time_connect_s": None, "time_appconnect_s": None, "ttfb_s": None,
         "selector_before": None, "selector_after": None,
         "route_proven": False, "chains": [],
     }
@@ -171,7 +174,7 @@ def run_request(selector, target, transfer, block, order, phase,
         row["chains"] = [list(chain) for chain in chains if target in chain][:5]
         row["route_proven"] = bool(row["chains"])
         fields = (out or "").strip().split()
-        if len(fields) != 4:
+        if len(fields) != 7:
             row["validity"] = "invalid"
             row["reasons"].append("curl_output_unparsable")
         else:
@@ -179,6 +182,9 @@ def run_request(selector, target, transfer, block, order, phase,
             downloaded = int(fields[1])
             uploaded = int(fields[2])
             seconds = float(fields[3])
+            row["time_connect_s"] = float(fields[4])
+            row["time_appconnect_s"] = float(fields[5])
+            row["ttfb_s"] = float(fields[6])
             row["bytes"] = uploaded if transfer["method"] == "post" else downloaded
             if proc.returncode == 28:
                 row["validity"] = "invalid"
@@ -229,6 +235,85 @@ def run_request(selector, target, transfer, block, order, phase,
     return row
 
 
+def _percentile(values, q):
+    """Linear-interpolated quantile; q in [0, 1]. None for an empty sample."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (len(ordered) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = pos - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def run_probe(selector, target, probe, spawn=_spawn, now=_now_ns):
+    """One tiny latency probe. No route proof: a byte-scale transfer is too short to sample."""
+    row = {
+        "phase": "probe", "side": probe.get("side"), "target": target, "block": probe.get("block"),
+        "validity": "unknown", "reasons": [],
+        "time_connect_s": None, "time_appconnect_s": None, "ttfb_s": None,
+        "selector_before": None, "selector_after": None,
+    }
+    try:
+        row["selector_before"] = selector.current()
+        selector.select(target)
+        proc = spawn(_curl_command(probe))
+        out, _err = proc.communicate()
+        fields = (out or "").strip().split()
+        if proc.returncode != 0:
+            row["validity"] = "invalid"
+            row["reasons"].append("curl_exit_%d" % proc.returncode)
+        elif len(fields) != 7:
+            row["validity"] = "invalid"
+            row["reasons"].append("curl_output_unparsable")
+        elif int(fields[0]) != 200:
+            row["validity"] = "invalid"
+            row["reasons"].append("http_status_%s" % fields[0])
+        else:
+            row["time_connect_s"] = float(fields[4])
+            row["time_appconnect_s"] = float(fields[5])
+            row["ttfb_s"] = float(fields[6])
+            row["validity"] = "valid"
+    except Exception as exc:  # noqa: BLE001 - a probe failure is a row, not a crash
+        row["validity"] = "invalid"
+        row["reasons"].append(type(exc).__name__)
+    finally:
+        try:
+            row["selector_after"] = selector.current()
+        except Exception:
+            pass
+        if row["validity"] == "valid" and row["selector_after"] != target:
+            row["validity"] = "invalid"
+            row["reasons"].append("selector_after_mismatch")
+    return row
+
+
+def _latency_summary(rows):
+    """TTFB percentiles per side from success probes only; invalid/timeout never enter a quantile."""
+    probes = [r for r in rows if isinstance(r, dict) and r.get("phase") == "probe"]
+    out = {}
+    for side in ("A", "B"):
+        valid = [r for r in probes
+                 if r.get("side") == side and r.get("validity") == "valid"]
+        ttfb = [float(r["ttfb_s"]) for r in valid if isinstance(r.get("ttfb_s"), (int, float))]
+        conn = [float(r["time_connect_s"]) for r in valid
+                if isinstance(r.get("time_connect_s"), (int, float))]
+        out[side] = {
+            "n": len(ttfb),
+            "ttfb_p50": _percentile(ttfb, 0.50),
+            "ttfb_p95": _percentile(ttfb, 0.95),
+            "ttfb_p99": _percentile(ttfb, 0.99),
+            "connect_p50": _percentile(conn, 0.50),
+        }
+    a50 = out["A"]["ttfb_p50"]
+    b50 = out["B"]["ttfb_p50"]
+    out["ttfb_ratio_median"] = (a50 / b50) if (a50 is not None and b50) else None
+    return out
+
+
 def summarize(rows):
     """Paired block statistics over measure rows only. Invalid rows are not zero."""
     measured = [r for r in rows if isinstance(r, dict) and r.get("phase") == "measure"]
@@ -277,6 +362,7 @@ def summarize(rows):
         "paired_blocks": len(ratios),
         "paired_ratio_median": statistics.median(ratios) if ratios else None,
         "paired_ratio_ci95": bootstrap_median(ratios) if len(ratios) >= 2 else None,
+        "latency": _latency_summary(rows),
         "status": "valid" if len(ratios) >= 2 else "insufficient",
         "warning": "every sample is gated by selector assertions and route proof; "
                    "fewer than eight paired blocks across two windows is insufficient "
@@ -317,6 +403,18 @@ def run(selector, nodes, transfer, blocks, emit,
         for block in range(blocks):
             for order, side in enumerate(schedule(block)):
                 one(side, "measure", block, order)
+            probe_url = transfer.get("latency_probe")
+            if probe_url:
+                for side in ("A", "B"):
+                    probe = {
+                        "proxy": transfer["proxy"], "url": probe_url, "method": "get",
+                        "timeout": transfer["timeout"],
+                        "poll_interval": transfer["poll_interval"],
+                        "side": side, "block": block,
+                    }
+                    row = run_probe(selector, nodes[side], probe, spawn=spawn, now=now)
+                    rows.append(row)
+                    emit(row)
     finally:
         if upload_path is not None:
             try:
@@ -350,6 +448,10 @@ def main(argv=None):
     parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_S)
     parser.add_argument("--quick-screen", action="store_true",
                         help="four blocks, one invocation under 60s")
+    parser.add_argument("--latency-probe", default="",
+                        help="opt-in: a tiny URL probed once per block per side in the same "
+                             "window (pass %r to use the default target); off by default so a "
+                             "throughput comparison sends exactly what it did before" % PROBE_DEFAULT_URL)
     args = parser.parse_args(argv)
     if not 1 <= args.blocks <= 100:
         parser.error("blocks out of range")
@@ -375,6 +477,7 @@ def main(argv=None):
         "poll_interval": args.poll_interval,
         "expect_bytes": args.expect_bytes,
         "upload_size": args.upload_size,
+        "latency_probe": args.latency_probe or None,
     }
     selector = Selector(api, args.group, args.world_group)
 
