@@ -128,6 +128,42 @@ let ``batch delivery defers reentrant advance until every slot is registered`` (
     Assert.True((rx :> ISourceStore).Source(0UL, 0).IsEmpty)
 
 [<Fact>]
+let ``batch discovers later sources added by callback and defers earlier sources`` () =
+    let rx = WindowCustody(32, 1, 10000L)
+    rx.NextGrant() |> ignore
+    let earlier = Array.create 32 1uy
+    let current = Array.create 32 2uy
+    let later = Array.create 32 3uy
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, rx.AddSource(1UL, 0, 1, current))
+    let seen = ResizeArray<struct(uint64 * int * byte[])>()
+    let deliver = Action<uint64, int>(fun step slot ->
+        let source = (rx :> ISourceStore).Source(step, slot)
+        seen.Add(struct(step, slot, source.ToArray()))
+        if step = 1UL then
+            Assert.Equal(WindowCodec.AddOutcome.Innovative, rx.AddSource(0UL, 0, 1, earlier))
+            Assert.Equal(WindowCodec.AddOutcome.Innovative, rx.AddSource(2UL, 0, 1, later))
+        rx.Advance()
+        Assert.False(source.IsEmpty))
+    Assert.Equal(2, rx.DeliverAvailable(0UL, deliver))
+    Assert.Equal(2, seen.Count)
+    let struct(firstStep, firstSlot, firstBytes) = seen.[0]
+    let struct(secondStep, secondSlot, secondBytes) = seen.[1]
+    Assert.Equal(1UL, firstStep)
+    Assert.Equal(0, firstSlot)
+    Assert.Equal<byte[]>(current, firstBytes)
+    Assert.Equal(2UL, secondStep)
+    Assert.Equal(0, secondSlot)
+    Assert.Equal<byte[]>(later, secondBytes)
+    Assert.Equal(1, rx.DeliverAvailable(0UL, deliver))
+    Assert.Equal(3, seen.Count)
+    let struct(thirdStep, thirdSlot, thirdBytes) = seen.[2]
+    Assert.Equal(0UL, thirdStep)
+    Assert.Equal(0, thirdSlot)
+    Assert.Equal<byte[]>(earlier, thirdBytes)
+    Assert.Equal(0, rx.DeliverAvailable(0UL, deliver))
+    Assert.Equal(3, seen.Count)
+
+[<Fact>]
 let ``callback failure retains source rather than silently releasing it`` () =
     let rx = WindowCustody(32, 1, 10000L)
     rx.NextGrant() |> ignore
@@ -140,6 +176,42 @@ let ``callback failure retains source rather than silently releasing it`` () =
     rx.Advance()
     Assert.Equal(3UL, rx.CustodyFrontier)
     Assert.False((rx :> ISourceStore).Source(3UL, 0).IsEmpty)
+
+[<Fact>]
+let ``failed before-release observer retains window and retry releases the same sources`` () =
+    let rx = WindowCustody(32, 1, 10000L)
+    rx.NextGrant() |> ignore
+    for step in 0UL .. 3UL do
+        Assert.Equal(WindowCodec.AddOutcome.Innovative, rx.AddSource(step, 0, 1, Array.create 32 (byte (step + 1UL))))
+        Assert.True(rx.TakeKnown(step, 0))
+    let observed = ResizeArray<uint64>()
+    let initialLimit = rx.PublishedLimit
+    let fail = Action<uint64>(fun floor ->
+        observed.Add floor
+        Assert.Throws<InvalidOperationException>(fun () -> rx.NextGrant() |> ignore) |> ignore
+        Assert.Throws<InvalidOperationException>(fun () -> rx.Advance()) |> ignore
+        Assert.Throws<InvalidOperationException>(fun () -> rx.StepUndelivered(0UL, 1)) |> ignore
+        Assert.Throws<InvalidOperationException>(fun () -> rx.AddSource(0UL, 0, 1, Array.zeroCreate 32) |> ignore) |> ignore
+        raise (InvalidOperationException("observer failed")))
+    Assert.Throws<InvalidOperationException>(fun () -> rx.Advance(beforeRelease = fail)) |> ignore
+    Assert.Equal<uint64[]>([| 4UL |], observed.ToArray())
+    Assert.Equal(0UL, rx.DecodedFrontier)
+    Assert.Equal(0UL, rx.CustodyFrontier)
+    Assert.Equal(initialLimit, rx.PublishedLimit)
+    Assert.Equal(1, rx.ActiveWindows)
+    for step in 0UL .. 3UL do
+        Assert.Equal(ValueSome 1, rx.TryStepUsed step)
+        Assert.True((rx :> ISourceStore).Source(step, 0).SequenceEqual(ReadOnlySpan(Array.create 32 (byte (step + 1UL)))))
+    let retry = Action<uint64>(fun floor ->
+        observed.Add floor
+        for step in 0UL .. 3UL do
+            Assert.True((rx :> ISourceStore).Source(step, 0).SequenceEqual(ReadOnlySpan(Array.create 32 (byte (step + 1UL))))) )
+    rx.Advance(beforeRelease = retry)
+    Assert.Equal<uint64[]>([| 4UL; 4UL |], observed.ToArray())
+    Assert.Equal(4UL, rx.CustodyFrontier)
+    Assert.Equal(0, rx.ActiveWindows)
+    for step in 0UL .. 3UL do
+        Assert.True((rx :> ISourceStore).Source(step, 0).IsEmpty)
 
 [<Fact>]
 let ``explicit matrix reserve is reused after complete custody release`` () =

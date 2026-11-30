@@ -14,7 +14,7 @@ open Tbt.Tests.SessionTestsC
 
 [<Fact>]
 let ``a growing NACK deficit does not skip the last-repair wait for that step`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -52,7 +52,7 @@ let ``a growing NACK deficit does not skip the last-repair wait for that step`` 
 
 [<Fact>]
 let ``seeing a later step does not make a not-yet-due hole eligible`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -90,7 +90,7 @@ let ``seeing a later step does not make a not-yet-due hole eligible`` () =
 
 [<Fact>]
 let ``a never-repaired tail step is eligible on its own timer after another step was repaired`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -126,7 +126,7 @@ let ``a never-repaired tail step is eligible on its own timer after another step
 
 [<Fact>]
 let ``Karn still samples a never-repaired step after a neighbour was repaired`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -139,6 +139,7 @@ let ``Karn still samples a never-repaired step after a neighbour was repaired`` 
         pair.Feed(c, slot, ReadOnlySpan chunk, false) |> ignore
         c.Tx.Flush()
         guard <- guard - 1
+    Assert.True(c.Tx.Head >= 5UL, sprintf "head %d" c.Tx.Head)
     let sealedAt = clock.Now
     clock.Now <- sealedAt + 400_000_000L
     c.Tx.OnPeerAck(1UL, 100us)
@@ -163,7 +164,7 @@ let ``Karn still samples a never-repaired step after a neighbour was repaired`` 
 
 [<Fact>]
 let ``a spurious repair widens the reorder window`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -177,6 +178,7 @@ let ``a spurious repair widens the reorder window`` () =
         pair.Feed(c, slot, ReadOnlySpan chunk, false) |> ignore
         c.Tx.Flush()
         guard <- guard - 1
+    Assert.True(c.Tx.Head >= 5UL, sprintf "head %d" c.Tx.Head)
     let sealedAt = clock.Now
     clock.Now <- sealedAt + 400_000_000L
     c.Tx.OnPeerAck(1UL, 100us)
@@ -195,7 +197,7 @@ let ``a spurious repair widens the reorder window`` () =
 
 [<Fact>]
 let ``an ack that arrives sooner than minRTT after a BOOSTER counts as a spurious repair`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -224,7 +226,7 @@ let ``an ack that arrives sooner than minRTT after a BOOSTER counts as a spuriou
 
 [<Fact>]
 let ``the grant limit is each report's own ack plus its grant: late, duplicate and reordered reports never amplify it`` () =
-    let pair = Pair(SessionConfig.defaults, 1, 0.0, 5)
+    let pair = Pair(presetRoomy, 1, 0.0, 5)
     let c = pair.Client
     let mutable b = -1
     Assert.True(c.TryOpenFlow(&b))
@@ -367,7 +369,7 @@ let ``unpaced repair slots do not preempt unsent originals, except a 1-in-4 shar
 
 [<Fact>]
 let ``allowRepair false sends unsent originals while a BOOSTER waits`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -402,7 +404,7 @@ let ``allowRepair false sends unsent originals while a BOOSTER waits`` () =
 
 [<Fact>]
 let ``UniqueArrived counts cells of a seen-but-unacked later step`` () =
-    let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNoCredit
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     c.Tx.InitialGrant 10_000UL
@@ -452,7 +454,7 @@ let ``a step queued before send is not counted as path RTT`` () =
     // sample must run from the first time the step went to a path socket, not from
     // its seal: a seal-to-ack sample grows with the queue, and the windowed minimum
     // then ratchets and drags the group's sample interval, cwnd and pacing down.
-    let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNoCredit
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock

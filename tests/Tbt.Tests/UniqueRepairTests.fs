@@ -463,11 +463,19 @@ let ``failed Seal does not record DATA as successfully rendered`` () =
     Assert.Throws<ArgumentException>(fun () -> f.Client.Tx.TryRenderNext(Span tooLong,0us,0UL,4096us,0us) |> ignore) |> ignore
     Assert.Equal(0L,f.Client.Tx.UniqueRendered)
     Assert.Equal(0L,f.Client.Tx.CellsSent)
-    // The existing dequeue-before-Seal exception behavior is not rolled back.
-    Assert.Equal(2,f.Drain().Length)
-    Assert.Equal(2L,f.Client.Tx.UniqueRendered)
+    // TryRenderNext seals into the caller's span before it dequeues, so a failed Seal
+    // leaves the candidate at the head of the queue. The later drain therefore emits the
+    // whole step and still starts with the DATA cell whose Seal failed, not with a parity
+    // that skipped it: the failure neither loses the frame nor books it as rendered.
+    let cells=f.Drain()
+    Assert.Equal(3,cells.Length)
+    Assert.All(cells,fun m -> Assert.Equal(0UL,m.StepId))
+    Assert.Equal(CellType.Data,cells.[0].Type)
+    Assert.Equal(0uy,cells.[0].Slot)
+    Assert.Equal(1,cells |> Array.filter(fun m -> m.Type=CellType.Data) |> Array.length)
+    Assert.Equal(3L,f.Client.Tx.UniqueRendered)
     f.Client.Tx.OnPeerAck(1UL,4096us)
-    Assert.Equal(2L,f.Client.Tx.UniqueAcked)
+    Assert.Equal(3L,f.Client.Tx.UniqueAcked)
 
 [<Fact>]
 let ``throwing CommitFrame does not book carrier submission counters`` () =

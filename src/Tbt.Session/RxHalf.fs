@@ -3,6 +3,8 @@
 namespace Tbt.Session
 
 open System
+open System.Collections.Generic
+open System.Security.Cryptography
 open Tbt.Contracts
 open Tbt.Codec
 open Tbt.Crypto
@@ -111,6 +113,10 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     /// Counted once each, at arrival, so a batch of steps that solve together is not judged
     /// against one shared "now".
     let timelyLateMark: int[] = Array.zeroCreate capacitySteps
+    // Window DATA arrivals and their late verdicts are keyed by source slot. A decoder
+    // can report known sources in a different order from their authenticated arrivals.
+    let timelyDataSeen: uint16[] = Array.zeroCreate capacitySteps
+    let timelyDataLate: uint16[] = Array.zeroCreate capacitySteps
     let timelyDone: bool[] = Array.zeroCreate capacitySteps
     /// This step's own cells spanned more than a second: the sender was starved, not the
     /// network. Such a step carries no timing evidence about loss (see noteTimelyArrival).
@@ -142,6 +148,11 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     let winOrdinal: int64[] = Array.create winSlots -1L
     let winDue: int[] = Array.zeroCreate winSlots
     let winErased: int[] = Array.zeroCreate winSlots
+    // Owner-local totals are valid until a window changes or the horizon advances.
+    let mutable totalsValid = false
+    let mutable totalsOrdinal = -1L
+    let mutable totalsDue = 0
+    let mutable totalsErased = 0
     let winScratch: float[] = Array.zeroCreate winSlots
     /// Carried through the SAME insertion sort as `winScratch`, so the diagnostics can name the
     /// window that actually landed at the p95 rank. Reporting the maximum-rate window instead
@@ -186,6 +197,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
             // successor: losing a stale sample is bounded and visible, whereas silently deleting
             // the newest sample feeds the controller a rate that never happened.
             if winOrdinal.[i] <= o then
+                totalsValid <- false
                 if winOrdinal.[i] < o then
                     winOrdinal.[i] <- o
                     winDue.[i] <- 0
@@ -205,6 +217,13 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     let pendingDeadline: int64[] = Array.zeroCreate capacitySteps
     let pendingStep: uint64[] = Array.create capacitySteps UInt64.MaxValue
     let mutable pendingScan = 0
+    // Number of ring slots with unsettled rebuilds, including cancelled rebuilds.
+    let mutable pendingSlots = 0
+    // Allocated only when a still-pending recovered source is about to leave custody.
+    // Each entry belongs to the tagged pending ring slot and contains no payload.
+    let retiredWitness: byte[] option[] option[] = Array.create capacitySteps None
+    // The owner compares one stale source at a time; no digest array is needed per arrival.
+    let witnessDigest = Array.zeroCreate<byte> 32
 
     /// Settle a bounded slice of pending rebuilds.
     ///
@@ -244,7 +263,9 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 if missing > 0 then counters.RebuildSettledMissing <- counters.RebuildSettledMissing + int64 missing
             pendingErased.[i] <- 0
             pendingCancelled.[i] <- 0
+            pendingSlots <- pendingSlots - 1
             pendingStep.[i] <- UInt64.MaxValue
+            retiredWitness.[i] <- None
 
     /// Settle a bounded slice of pending rebuilds.
     ///
@@ -256,16 +277,19 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     /// Each rebuild is now booked exactly once: cancelled if its own DATA cell arrives inside
     /// the deadline, or counted when the deadline passes without it.
     let settlePending (now: int64) =
-        let mutable n = 0
-        while n < 64 do
-            let i = pendingScan
-            pendingScan <- (pendingScan + 1) % capacitySteps
-            if pendingErased.[i] + pendingCancelled.[i] > 0 && now > pendingDeadline.[i] then
-                settlePendingSlot i now
-            n <- n + 1
+        if pendingSlots = 0 then
+            pendingScan <- int ((int64 pendingScan + 64L) % int64 capacitySteps)
+        else
+            let mutable n = 0
+            while n < 64 do
+                let i = pendingScan
+                pendingScan <- (pendingScan + 1) % capacitySteps
+                if pendingErased.[i] + pendingCancelled.[i] > 0 && now > pendingDeadline.[i] then
+                    settlePendingSlot i now
+                n <- n + 1
 
     /// Classify one newly known source of step t. Run exactly once per (step, slot).
-    let observeTimely (now: int64) (t: uint64) (recovered: bool) =
+    let observeTimely (now: int64) (t: uint64) (slot: int) (recovered: bool) =
         let i = index t
         if timelyStep.[i] = t && not timelyDone.[i] then
             let mutable target = int timelyTarget.[i]
@@ -283,9 +307,10 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 // A step of fewer than four sources is a trickle, not a burst that can lose a
                 // tail: its sources are spread by the application, so only FEC evidence speaks.
                 elif target < 4 || timelySlow.[i] then false
+                elif window.IsSome then
+                    timelyDataLate.[i] &&& (1us <<< slot) <> 0us
                 elif timelyLateMark.[i] > 0 then
-                    // Still past the adaptive deadline. Arrival alone does not prove the cell
-                    // was only queued; the 75k late count was not shown to be all false loss.
+                    // The legacy decoder keeps its existing aggregate accounting.
                     timelyLateMark.[i] <- timelyLateMark.[i] - 1
                     true
                 else false
@@ -305,6 +330,8 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 if pendingErased.[i] = 0 then
                     pendingDeadline.[i] <- anchor + deadlineNs ()
                     pendingStep.[i] <- t
+                if pendingErased.[i] + pendingCancelled.[i] = 0 then
+                    pendingSlots <- pendingSlots + 1
                 pendingErased.[i] <- pendingErased.[i] + 1
             else
                 // A refused write here means a direct source's evidence missed its window
@@ -320,6 +347,13 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 let anchor = if timelyMidNs.[i] > 0L then timelyMidNs.[i] else timelyFirstNs.[i]
                 let sample = max 0L (min 30_000_000L (now - anchor))
                 spreadNs <- spreadNs + (sample - spreadNs) / 32L
+                // Feed the learned cross-path reorder spread into the gap tracker: holes
+                // caused purely by reordering fill within roughly 2x the observed spread.
+                // Floor 5 ms keeps single-path behavior unchanged; cap 25 ms is far below
+                // any RTO, so true loss detection is not degraded.
+                match window with
+                | Some w -> w.SetReorderTolerance(min 25_000_000L (max 5_000_000L (2L * spreadNs + 5_000_000L)))
+                | None -> ()
             if target > 0 && timelyAccounted.[i] >= target then
                 timelyDone.[i] <- true
                 if timelyErased.[i] = 0 then
@@ -327,9 +361,12 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                     let anchor = if timelyMidNs.[i] > 0L then timelyMidNs.[i] else timelyFirstNs.[i]
                     let sample = max 0L (min 30_000_000L (timelyLastNs.[i] - anchor))
                     spreadNs <- spreadNs + (sample - spreadNs) / 8L
+                    match window with
+                    | Some w -> w.SetReorderTolerance(min 25_000_000L (max 5_000_000L (2L * spreadNs + 5_000_000L)))
+                    | None -> ()
 
     /// Note that a cell of step t arrived: this starts the step's ledger and its clock.
-    let noteTimelyArrival (now: int64) (m: Meta) =
+    let noteTimelyArrival (now: int64) (m: Meta) (synthetic: bool) =
         let i = index m.StepId
         if timelyStep.[i] <> m.StepId then
             timelyStep.[i] <- m.StepId
@@ -342,6 +379,8 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
             timelyMidNs.[i] <- 0L
             timelyArrivals.[i] <- 0
             timelyLateMark.[i] <- 0
+            timelyDataSeen.[i] <- 0us
+            timelyDataLate.[i] <- 0us
             timelyDone.[i] <- false
             timelySlow.[i] <- false
             // The ring slot now describes a different step. Settle whatever the previous one
@@ -374,23 +413,34 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
         if now - timelyFirstNs.[i] > 1_000_000_000L then timelySlow.[i] <- true
         if m.Type = CellType.Data && int timelyTarget.[i] >= 4 && not timelySlow.[i]
            && timelyMidNs.[i] > 0L && now - timelyMidNs.[i] > deadlineNs () then
-            timelyLateMark.[i] <- timelyLateMark.[i] + 1
+            if window.IsSome then
+                if not synthetic then timelyDataLate.[i] <- timelyDataLate.[i] ||| (1us <<< int m.Slot)
+            else timelyLateMark.[i] <- timelyLateMark.[i] + 1
+        if window.IsSome && m.Type = CellType.Data && not synthetic then
+            timelyDataSeen.[i] <- timelyDataSeen.[i] ||| (1us <<< int m.Slot)
 
     /// Due and erased source cells over the live 10 ms windows.
     let windowTotals () =
         // The timer counts as time: see `clockNs`. Reading only the last arrival froze the
         // horizon on a quiet link and kept an old burst's rate "current" for ever.
         let now = max lastCellNs clockNs
-        let mutable due = 0
-        let mutable erased = 0
-        if now > 0L then
-            let o = now / winNs
-            for i in 0 .. winSlots - 1 do
-                let w = winOrdinal.[i]
-                if w >= 0L && w <= o && o - w < int64 winSlots then
-                    due <- due + winDue.[i]
-                    erased <- erased + winErased.[i]
-        struct (due, erased)
+        let o = if now > 0L then now / winNs else -1L
+        if totalsValid && totalsOrdinal = o then
+            struct (totalsDue, totalsErased)
+        else
+            let mutable due = 0
+            let mutable erased = 0
+            if o >= 0L then
+                for i in 0 .. winSlots - 1 do
+                    let w = winOrdinal.[i]
+                    if w >= 0L && w <= o && o - w < int64 winSlots then
+                        due <- due + winDue.[i]
+                        erased <- erased + winErased.[i]
+            totalsOrdinal <- o
+            totalsDue <- due
+            totalsErased <- erased
+            totalsValid <- true
+            struct (due, erased)
 
     let noteHistory (t: uint64) (kHist: uint32) =
         for i in 0 .. 5 do
@@ -487,9 +537,9 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                             let synthetic = { Type = CellType.Data; Flags = MetaFlags.None; Slot = byte s; StepUsed = byte k
                                               Aux = 0us; RxWinGrant = 0us; StepId = t; AckStepLo = 0UL
                                               CarrierWm = 0UL; KHist = 0u; ErasureQ16 = 0us }
-                            noteTimelyArrival now synthetic
+                            noteTimelyArrival now synthetic true
                 if TraceGate.On then Trace.record Trace.Known t 0us (if recovered then 1 else 0)
-                observeTimely now t recovered
+                observeTimely now t s recovered
                 let symbol = source t s
                 if not (SourceEnvelope.tryRead symbol &e) then counters.EnvelopeErrors <- counters.EnvelopeErrors + 1L
                 elif e.Flags.HasFlag StreamFlags.Pad then ()
@@ -570,6 +620,30 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 hold.Drop()
             else
                 go <- false
+
+    do
+        match window with
+        | Some wd ->
+            wd.BeforeRecoveredRelease <- Action<uint64, int>(fun step slot ->
+                let i = index step
+                if slot >= 0 && slot < 16 && pendingStep.[i] = step
+                   && pendingErased.[i] > 0 && clockNs <= pendingDeadline.[i]
+                   && timelyStep.[i] = step && timelyDataSeen.[i] &&& (1us <<< slot) = 0us then
+                    match wd.StepUsed step with
+                    | ValueSome used when slot < used ->
+                        let data = wd.Source(step, slot)
+                        if data.Length = symbolSize then
+                            let digest = SHA256.HashData data
+                            let witnesses =
+                                match retiredWitness.[i] with
+                                | Some entries -> entries
+                                | None ->
+                                    let entries = Array.create used None
+                                    retiredWitness.[i] <- Some entries
+                                    entries
+                            witnesses.[slot] <- Some digest
+                    | _ -> ())
+        | None -> ()
 
     member _.Counters = counters
     member _.Decoder = decoder
@@ -823,7 +897,35 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
             // erasure ledger nor a conflict: the step numbers it carries are history.
             | Some WindowCodec.AddOutcome.Stale -> false
             | _ -> true
-        if not stale && accepted then noteTimelyArrival now m
+        // The retired decoder no longer has the symbol to compare. Only a matching
+        // authenticated source and full-symbol digest can vindicate its own debt.
+        if not stale && m.Type = CellType.Data && windowResult = Some WindowCodec.AddOutcome.Stale
+           && (match window with Some wd -> m.StepId < wd.CustodyFrontier - wd.CustodyFrontier % 4UL | None -> false)
+           && pendingStep.[si] = m.StepId && pendingErased.[si] > 0
+           && now <= pendingDeadline.[si] then
+            match retiredWitness.[si] with
+            | Some entries when entries.Length = int m.StepUsed && int m.Slot < entries.Length && symbol.Length = symbolSize ->
+                match entries.[int m.Slot] with
+                | Some digest ->
+                    SHA256.HashData(symbol, Span<byte>(witnessDigest)) |> ignore
+                    if CryptographicOperations.FixedTimeEquals(ReadOnlySpan<byte>(digest), ReadOnlySpan<byte>(witnessDigest)) then
+                        entries.[int m.Slot] <- None
+                        if entries |> Array.forall Option.isNone then retiredWitness.[si] <- None
+                        pendingErased.[si] <- pendingErased.[si] - 1
+                        pendingCancelled.[si] <- pendingCancelled.[si] + 1
+                        timelyErased.[si] <- max 0 (timelyErased.[si] - 1)
+                        counters.ErasureCancelled <- counters.ErasureCancelled + 1L
+                | None -> ()
+            | Some _ -> ()
+            | None -> ()
+        if not stale && accepted then
+            // A duplicate DATA frame is not another arrival. A source first delivered by FEC
+            // still has no real DATA bit, so its first authenticated copy can cancel pending
+            // recovery normally even when the decoder reports that copy as Duplicate.
+            let duplicateData =
+                window.IsSome && m.Type = CellType.Data && timelyStep.[si] = m.StepId
+                && timelyDataSeen.[si] &&& (1us <<< int m.Slot) <> 0us
+            if not duplicateData then noteTimelyArrival now m false
         // Every cell of a traced step, not only a booster or the end-of-burst marker. The
         // probe's own DATA cell is the one whose arrival time decides whether the delay is
         // in the carrier or in the decoder, and it used to be the one record missing.
@@ -875,6 +977,11 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 // DATA cell twice, and the second copy used to withdraw a second pending
                 // erasure while `WasRecovered` was still true.
                 acknowledgeRecovered m.StepId (int m.Slot)
+                // A failed retirement preparation may have staged a witness for this source.
+                // It must not survive a later successful retirement after DATA won the race.
+                match retiredWitness.[si] with
+                | Some entries when int m.Slot < entries.Length -> entries.[int m.Slot] <- None
+                | _ -> ()
                 counters.ErasureCancelled <- counters.ErasureCancelled + 1L
             if window.IsNone then decoder.OfferSource(m.StepId, int m.Slot, int m.StepUsed, symbol) |> ignore
         | CellType.Parity when window.IsSome ->

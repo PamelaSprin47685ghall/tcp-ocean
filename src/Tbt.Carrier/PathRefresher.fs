@@ -121,7 +121,7 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                 let rates = ResizeArray<int64>(paths.Length)
                 for i in 0 .. paths.Length - 1 do
                     let struct (_, h) = paths.[i]
-                    if h.Valid && h.DeliveryRate > 0L then rates.Add h.DeliveryRate
+                    if h.Valid && h.RateValid && h.DeliveryRate > 0L then rates.Add h.DeliveryRate
                 let medRate =
                     if rates.Count < 3 then 0L
                     else
@@ -157,14 +157,16 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                             // mid-transfer. The slow streak below still replaces a path that
                             // stays slow on repeated samples.
                             let clean = h.RetransRate < 0.05 && h.CaState < 4uy
+                            // Stale rate evidence cannot evict a path: a copied-forward
+                            // kernel value is not proof the path is slow now.
                             let collapsedRate =
-                                medRate > 0L && h.DeliveryRate > 0L
+                                medRate > 0L && h.RateValid && h.DeliveryRate > 0L
                                 && h.DeliveryRate * 4L < medRate && demand && not clean
                             // A carrier policer can hold a mature path at a low positive
                             // rate with no loss. Grace after repeated samples only; one
                             // transient jitter cannot evict a path.
                             let slowNow =
-                                h.Valid && medRate > 0L && h.DeliveryRate > 0L
+                                h.Valid && h.RateValid && medRate > 0L && h.DeliveryRate > 0L
                                 && h.DeliveryRate < medRate / 3L && demand && h.RttUs > 0u
                             // Only a newer sample is evidence: a cached snapshot repeated on
                             // a later tick must neither advance nor reset the streak.
@@ -230,7 +232,7 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
     /// variation of that path's own recent samples; a negative cv means "not enough
     /// samples", which is not a plateau.
     static member IsPlateau(h: PathHealth, cv: float) =
-        h.Valid && h.DeliveryRate > 0L && h.RetransRate < 0.05 && h.CaState < 4uy
+        h.Valid && h.RateValid && h.DeliveryRate > 0L && h.RetransRate < 0.05 && h.CaState < 4uy
         && h.RttUs > 0u && cv >= 0.0 && cv <= 0.25
         && (h.NotSentBytes > 0 || h.UnackedBytes > 0u)
 
@@ -238,9 +240,9 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
     /// A uniform policer never produces a median outlier, and a fresh 5-tuple often
     /// gets a short burst the old one has already lost. Idle sessions still return
     /// nothing: rotation is not a reason to churn a quiet session.
-    /// `plateau` ids are refreshed first; remaining room goes to the oldest due ids.
+    /// `plateau` ids are refreshed first. When allowed, remaining room goes to the oldest due ids.
     member this.DueRotation(nowNs: int64, paths: struct (uint16 * PathHealth)[], plateau: uint16[],
-                            ready: bool, idle: bool, rotateNs: int64) : uint16[] =
+                            ready: bool, idle: bool, rotateNs: int64, ?allowAgeFallback: bool) : uint16[] =
         if not this.Enabled || not ready || idle || rotateNs <= 0L then Array.empty
         elif nowNs - lastRotateNs < tickNs then Array.empty
         else
@@ -256,7 +258,7 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                         | (true, at), (true, due) when present && nowNs >= due && nowNs - at >= rotateNs ->
                             picked.Add id
                         | _ -> ()
-                if picked.Count < room then
+                if defaultArg allowAgeFallback true && picked.Count < room then
                     let oldest = ResizeArray<struct (int64 * uint16)>()
                     for i in 0 .. paths.Length - 1 do
                         let struct (id, _) = paths.[i]
@@ -396,7 +398,7 @@ type CcNudgePlan<'k when 'k: not struct and 'k: not null and 'k: equality>(perio
                     let struct (k, h) = items.[i]
                     present.Add k |> ignore
                     if not (last.ContainsKey k) then last.[k] <- nowNs
-                    if h.Valid && h.DeliveryRate > 0L then rates.Add h.DeliveryRate
+                    if h.Valid && h.RateValid && h.DeliveryRate > 0L then rates.Add h.DeliveryRate
                 for k in Seq.toArray last.Keys do
                     if not (present.Contains k) then last.Remove k |> ignore
                 let medRate =
@@ -412,7 +414,7 @@ type CcNudgePlan<'k when 'k: not struct and 'k: not null and 'k: equality>(perio
                     if nowNs - prev >= periodNs && h.Valid then
                         let degraded =
                             h.CaState >= 4uy
-                            || (medRate > 0L && h.DeliveryRate > 0L
+                            || (medRate > 0L && h.RateValid && h.DeliveryRate > 0L
                                 && h.DeliveryRate * 4L < medRate
                                 && (h.NotSentBytes > 0 || h.UnackedBytes > 0u))
                         if degraded then

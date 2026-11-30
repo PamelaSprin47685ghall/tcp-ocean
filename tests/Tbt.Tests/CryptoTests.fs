@@ -19,6 +19,38 @@ let ``ChaCha20 block matches RFC 8439 section 2.3.2`` () =
                  + "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e", toHex (ReadOnlySpan out))
 
 [<Fact>]
+let ``short ChaCha blocks and stream tails match independent reference`` () =
+    let key = Array.init 32 byte
+    let words = ChaCha20.keyWords (ReadOnlySpan key)
+    let nonce = hex "000000090000004a00000000"
+    let cases =
+        [| 4, "eead9dfbbc60443e9d6811bab8e60a3ac6001e0dfb985f65efcb0ea42454411c64747ef73d4766e0c20e19208e5cb11777d487263152e65dc5ff947fcab23b2b"
+           10, "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e" |]
+    for rounds, expectedHex in cases do
+        let expected = hex expectedHex
+        for len in [| 0; 8; 32; 63; 64 |] do
+            let output = Array.create (len + 2) 0xA5uy
+            ChaCha20.blockRounds rounds words 1u (ReadOnlySpan nonce) (Span(output, 1, len))
+            Assert.Equal<byte[]>(expected.[0 .. len - 1], output.[1 .. len])
+            Assert.Equal(0xA5uy, output.[0])
+            Assert.Equal(0xA5uy, output.[len + 1])
+        // The 65-byte case checks the first byte after a full-block boundary as well.
+        for len in [| 0; 8; 32; 63; 64; 65 |] do
+            let input = Array.init len (fun i -> byte (i % 256))
+            let output = Array.zeroCreate<byte> len
+            let scratch = Array.zeroCreate<uint32> 64
+            ChaCha20.xorStreamRounds rounds words 1u (ReadOnlySpan nonce) (ReadOnlySpan input) (Span output) (Span scratch)
+            for i in 0 .. min 63 (len - 1) do
+                Assert.Equal(input.[i] ^^^ expected.[i], output.[i])
+            if len = 65 then
+                let next = Array.zeroCreate<byte> 1
+                ChaCha20.blockRounds rounds words 2u (ReadOnlySpan nonce) (Span next)
+                Assert.Equal(input.[64] ^^^ next.[0], output.[64])
+            let inplace = Array.copy input
+            ChaCha20.xorStreamRounds rounds words 1u (ReadOnlySpan nonce) (ReadOnlySpan inplace) (Span inplace) (Span scratch)
+            Assert.Equal<byte[]>(output, inplace)
+
+[<Fact>]
 let ``ChaCha20 header mask matches RFC 9001 appendix A.5`` () =
     let m = ChaChaHeaderMask(ReadOnlySpan(hex "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")) :> IHeaderMask
     let out = Array.zeroCreate<byte> 8
@@ -293,6 +325,91 @@ let ``platform decrypt matches managed, including in place, and a bad tag writes
                 let tampered = Array.copy cipher
                 Assert.False(aead.TryDecrypt(ReadOnlySpan nonce, ReadOnlySpan cipher, ReadOnlySpan tag, Span cipher, ReadOnlySpan aad))
                 Assert.Equal<byte[]>(tampered, cipher)
+
+[<Fact>]
+let ``ChaCha AEAD decrypts overlapping buffers only after authentication`` () =
+    let key = Array.init 32 (fun i -> byte (i * 7 + 3))
+    let nonce = Array.init 12 (fun i -> byte (i * 11 + 1))
+    let aad = Array.init 18 (fun i -> byte (i * 5 + 2))
+    for rounds in [| 4; 10 |] do
+        for platform in [| false; true |] do
+            let aead = ChaCha20Poly1305Aead(ReadOnlySpan key, rounds, platform)
+            for len in [| 0; 1; 15; 16; 31; 32; 63; 64; 65; 255; 256; 511; 512; 513 |] do
+                let original = Array.init len (fun i -> byte (i * 13 + 17))
+                let cipher = Array.zeroCreate<byte> len
+                let tag = Array.zeroCreate<byte> 16
+                ChaCha20Poly1305Aead(ReadOnlySpan key, rounds, false).Encrypt(ReadOnlySpan nonce, ReadOnlySpan original, Span cipher, Span tag, ReadOnlySpan aad)
+                let separate = Array.create len 0xA5uy
+                Assert.True(aead.TryDecrypt(ReadOnlySpan nonce, ReadOnlySpan cipher, ReadOnlySpan tag, Span separate, ReadOnlySpan aad))
+                Assert.Equal<byte[]>(original, separate)
+                let forged = Array.copy tag
+                forged.[0] <- forged.[0] ^^^ 1uy
+                Array.Fill(separate, 0x5Auy)
+                Assert.False(aead.TryDecrypt(ReadOnlySpan nonce, ReadOnlySpan cipher, ReadOnlySpan forged, Span separate, ReadOnlySpan aad))
+                Assert.Equal<byte[]>(Array.create len 0x5Auy, separate)
+                for struct (srcOffset, dstOffset) in [| struct (1, 1); struct (0, 1); struct (1, 0) |] do
+                    let buffer = Array.create (len + 1) 0xA5uy
+                    Array.Copy(cipher, 0, buffer, srcOffset, len)
+                    Assert.True(aead.TryDecrypt(ReadOnlySpan nonce, ReadOnlySpan(buffer, srcOffset, len), ReadOnlySpan tag, Span(buffer, dstOffset, len), ReadOnlySpan aad))
+                    Assert.Equal<byte[]>(original, buffer.[dstOffset .. dstOffset + len - 1])
+                    for tamper in 0 .. 2 do
+                        let input = Array.create (len + 1) 0xA5uy
+                        Array.Copy(cipher, 0, input, srcOffset, len)
+                        let badTag = Array.copy tag
+                        let badAad = Array.copy aad
+                        if tamper = 0 then badTag.[0] <- badTag.[0] ^^^ 1uy
+                        elif tamper = 1 then badAad.[0] <- badAad.[0] ^^^ 1uy
+                        elif len > 0 then input.[srcOffset] <- input.[srcOffset] ^^^ 1uy
+                        else badTag.[0] <- badTag.[0] ^^^ 1uy
+                        let before = Array.copy input
+                        Assert.False(aead.TryDecrypt(ReadOnlySpan nonce, ReadOnlySpan(input, srcOffset, len), ReadOnlySpan badTag, Span(input, dstOffset, len), ReadOnlySpan badAad))
+                        Assert.Equal<byte[]>(before, input)
+
+[<Fact>]
+let ``ChaCha decrypt retains nonce when output overlaps it`` () =
+    let key = Array.init 32 (fun i -> byte (i * 7 + 3))
+    let aad = Array.init 18 byte
+    for rounds in [| 4; 10 |] do
+        for platform in [| false; true |] do
+            let aead = ChaCha20Poly1305Aead(ReadOnlySpan key, rounds, platform)
+            for len in [| 1; 63; 64; 65; 255; 256; 257; 511; 512; 513; 2049; 3000 |] do
+                for nonceOffset in [| 0; max 0 (len - 6) |] do
+                    let output = Array.init (max len (nonceOffset + 12)) (fun i -> byte (i * 13 + 9))
+                    let nonce = output.[nonceOffset .. nonceOffset + 11]
+                    let original = Array.init len (fun i -> byte (i * 3 + 1))
+                    let cipher = Array.zeroCreate<byte> len
+                    let tag = Array.zeroCreate<byte> 16
+                    aead.Encrypt(ReadOnlySpan nonce, ReadOnlySpan original, Span cipher, Span tag, ReadOnlySpan aad)
+                    let before = Array.copy output
+                    let badTag = Array.copy tag
+                    badTag.[0] <- badTag.[0] ^^^ 1uy
+                    Assert.False(aead.TryDecrypt(ReadOnlySpan(output, nonceOffset, 12), ReadOnlySpan cipher, ReadOnlySpan badTag, Span(output, 0, len), ReadOnlySpan aad))
+                    Assert.Equal<byte[]>(before, output)
+                    Assert.True(aead.TryDecrypt(ReadOnlySpan(output, nonceOffset, 12), ReadOnlySpan cipher, ReadOnlySpan tag, Span(output, 0, len), ReadOnlySpan aad))
+                    Assert.Equal<byte[]>(original, output.[0 .. len - 1])
+
+[<Fact>]
+let ``ChaCha encryption rejects unsafe overlaps before writing`` () =
+    let key = Array.init 32 byte
+    for rounds in [| 4; 10 |] do
+        for platform in [| false; true |] do
+            let aead = ChaCha20Poly1305Aead(ReadOnlySpan key, rounds, platform)
+            // Disjoint ranges in one array except for the overlap selected below.
+            for case in 0 .. 6 do
+                let buffer = Array.init 256 (fun i -> byte i)
+                let before = Array.copy buffer
+                let plainAt, cipherAt, tagAt, nonceAt, aadAt =
+                    match case with
+                    | 0 -> 0, 1, 128, 160, 192  // partial plain/cipher
+                    | 1 -> 0, 64, 128, 64, 192  // nonce/cipher
+                    | 2 -> 0, 64, 128, 160, 64  // AAD/cipher
+                    | 3 -> 0, 64, 64, 160, 192   // tag/cipher
+                    | 4 -> 0, 64, 0, 160, 192    // tag/plain
+                    | 5 -> 0, 64, 128, 128, 192  // tag/nonce
+                    | _ -> 0, 64, 128, 160, 128  // tag/AAD
+                Assert.Throws<ArgumentException>(fun () ->
+                    aead.Encrypt(ReadOnlySpan(buffer, nonceAt, 12), ReadOnlySpan(buffer, plainAt, 32), Span(buffer, cipherAt, 32), Span(buffer, tagAt, 16), ReadOnlySpan(buffer, aadAt, 18))) |> ignore
+                Assert.Equal<byte[]>(before, buffer)
 
 [<Fact>]
 let ``AEAD agrees with the platform implementation on random inputs`` () =

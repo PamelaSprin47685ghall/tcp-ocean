@@ -63,6 +63,7 @@ internal static class ClientHost
             d.MaxRows,
             d.MaxPaths,
             d.TxQueueCells,
+            d.OrdinaryQueueCells,
             d.Credit,
             false,
             // Adaptive FEC is on by default in the CLI; the native host follows it.

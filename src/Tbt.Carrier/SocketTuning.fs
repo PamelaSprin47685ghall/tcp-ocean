@@ -164,6 +164,16 @@ module SocketTuning =
             | :? ObjectDisposedException as e ->
                 { Requested = clamp; Applied = false; Supported = true; Error = e.Message }
 
+    /// Set the listener clamp before Listen so the handshake can select window scaling.
+    /// Do not set SO_RCVBUF: Linux receive-buffer autotuning must remain enabled.
+    let prepareListener (socket: Socket) (windowClamp: int) =
+        if windowClamp > 0 then
+            let result = applyWindowClamp(socket, windowClamp)
+            if not result.Applied && result.Supported then
+                Console.Error.WriteLine(
+                    "tbtun: listener TCP_WINDOW_CLAMP request " + string result.Requested
+                    + " failed (" + result.Error + ")")
+
     /// Linux SO_MARK from `TBTUN_SO_MARK` (decimal, or hex with a 0x prefix). 0 means unset.
     ///
     /// A host whose local proxy TUN claims every destination (`ip rule ... lookup 2022`) also captures
@@ -343,9 +353,23 @@ module WriteGate =
     /// 6 KiB (40 ms), not the 64 KiB floor that queued for 488 ms. A 1.3 MiB/s daytime
     /// path opens to its 40 ms budget, capped at 128 KiB. No sample uses a 16 KiB probe
     /// so the first measurement can complete without a one-second self-queue.
-    let rateAwareLimits (configuredMax: int) (valid: bool) (deliveryRateBps: int64) (caState: int) (cwndBytes: uint32) =
+    /// `rateValid` marks whether deliveryRateBps comes from a sample with real ACK
+    /// progress (PathHealth.RateValid). A stale sample — the kernel-held value copied
+    /// forward with no new ACKs — must not generate a low ceiling, because that ceiling
+    /// is exactly what starves the path into producing the same low sample again.
+    /// When rateValid is false the delivery-rate terms drop out and cwndFloor, which
+    /// the kernel maintains independent of our measurement, carries the gate.
+    let rateAwareLimits (configuredMax: int) (valid: bool) (rateValid: bool) (deliveryRateBps: int64) (caState: int) (cwndBytes: uint32) =
         let configured = max SocketTuning.GatePass1Limit configuredMax
-        if not valid || deliveryRateBps <= 0L then
+        if not valid then
+            struct (SocketTuning.GatePass1Limit, min configured 16384)
+        elif not rateValid then
+            // Stale rate evidence: trust only the kernel's own cwnd.
+            let cwndFloor = int (min cwndBytes 32768u)
+            let pass1 = min configured (max 4096 cwndFloor)
+            let pass2 = min configured (max 6144 cwndFloor)
+            struct (pass1, pass2)
+        elif deliveryRateBps <= 0L then
             struct (SocketTuning.GatePass1Limit, min configured 16384)
         else
             // The kernel's own in-flight size does not depend on our measurement, so flooring
@@ -355,9 +379,8 @@ module WriteGate =
             // socket's unsent bytes stayed above it, and 96.8 % of admissions were refused
             // (gate1 = 59 235 passed against 1 786 691 denied) while the uplink ran at
             // 5 Mbit/s. Pass 1 is the gate a path sees first, so it must break the loop too.
-            let cwndFloor =
-                if cwndBytes = 0u then 0 else min 32768 (int cwndBytes)
-            let pass1 = max (clamp 4096 16384 (bytesFor deliveryRateBps 12L)) cwndFloor
+            let cwndFloor = int (min cwndBytes 32768u)
+            let pass1 = min configured (max (clamp 4096 16384 (bytesFor deliveryRateBps 12L)) cwndFloor)
             let mutable pass2 = clamp 6144 131072 (bytesFor deliveryRateBps 40L)
             // The ceiling above is 40 ms at the path's *own* delivered rate, and that rate is
             // produced by the ceiling it sets: a path we starved measures slow, and the slow
@@ -370,8 +393,6 @@ module WriteGate =
             // No more than 32 KiB, and never more than the kernel itself holds. A larger floor
             // let the gate admit far more per path than one frame, so TryBeginFrame failed right
             // after admission: live, beginFail 1 940 193 against gate1Pass 2 053 378.
-            let cwndFloor =
-                if cwndBytes = 0u then 0 else min 32768 (int cwndBytes)
             // Recovery keeps its tightening, but only down to the floor: the old 8 KiB cap at
             // 435 ms RTT is 75 KiB/s, which is the starvation above wearing a different hat.
             let floorHere = if caState >= 3 then min cwndFloor 32768 else cwndFloor

@@ -113,6 +113,57 @@ let ``a wide parity reduced by a known high source resolves the low slot on the 
     Assert.Equal<byte[]>(src.[7], dst)
 
 [<Fact>]
+let ``sparse reduction matches a full scan across resets and contradictory rows`` () =
+    let count = 64
+    let size = 16
+    let src = sources count size 207
+    let rng = Random(18439)
+    let d = WindowCodec.Decoder(count, size, 1L <<< 20)
+    let masks = Array.zeroCreate<uint64> count
+    let rows = Array.init count (fun _ -> Array.zeroCreate<byte> size)
+    let mutable rank = 0
+    let addReference mask (data: byte[]) =
+        let mutable bits = mask
+        let reduced = Array.copy data
+        for i = 0 to count - 1 do
+            if bits &&& (1UL <<< i) <> 0UL && masks.[i] <> 0UL then
+                bits <- bits ^^^ masks.[i]
+                for j = 0 to size - 1 do reduced.[j] <- reduced.[j] ^^^ rows.[i].[j]
+        if bits = 0UL then
+            if Array.exists ((<>) 0uy) reduced then WindowCodec.AddOutcome.Invalid
+            else WindowCodec.AddOutcome.Duplicate
+        else
+            let pivot = int (System.Numerics.BitOperations.TrailingZeroCount bits)
+            masks.[pivot] <- bits
+            Array.Copy(reduced, rows.[pivot], size)
+            for i = 0 to count - 1 do
+                if i <> pivot && masks.[i] &&& (1UL <<< pivot) <> 0UL then
+                    masks.[i] <- masks.[i] ^^^ bits
+                    for j = 0 to size - 1 do rows.[i].[j] <- rows.[i].[j] ^^^ reduced.[j]
+            rank <- rank + 1
+            WindowCodec.AddOutcome.Innovative
+    for round = 0 to 3 do
+        if round > 0 then
+            d.Release()
+            Array.Clear masks
+            for row in rows do Array.Clear row
+            rank <- 0
+        for step = 0 to 159 do
+            let mutable mask = if step = 0 then (1UL <<< 63) ||| 1UL else 0UL
+            for _ = 0 to rng.Next(1, 9) do
+                mask <- mask ||| (1UL <<< rng.Next(count))
+            let data = xorSources src mask
+            if step % 11 = 0 then data.[size - 1] <- data.[size - 1] ^^^ 1uy
+            let expected = addReference mask data
+            let actual = d.TryAdd(mask, ReadOnlySpan data)
+            Assert.Equal(expected, actual)
+            Assert.Equal(rank, d.Rank)
+            for i = 0 to count - 1 do
+                let expectedKnown = masks.[i] = (1UL <<< i)
+                Assert.Equal(expectedKnown, not (d.Source(i).IsEmpty))
+                if expectedKnown then Assert.Equal<byte[]>(rows.[i], d.Source(i).ToArray())
+
+[<Fact>]
 let ``deterministic full rank burst recovery returns the original sources`` () =
     let src = sources 16 48 7
     let decoder = WindowCodec.Decoder(16, 48, 1L <<< 20)
@@ -435,3 +486,96 @@ let ``steady TryAdd and TryCopyKnown allocate zero bytes on the hot path`` () =
     let after = GC.GetAllocatedBytesForCurrentThread()
     Assert.Equal(WindowCodec.AddOutcome.Duplicate, outcome)
     Assert.Equal(0L, after - before)
+
+// Guards the index transition no single-row test reaches. A committed repair row keeps a
+// higher bit, later commits eliminate its columns one at a time, and the row becomes a
+// singleton only inside `Commit`'s back-elimination loop - at a pivot above its own index.
+// A row that must survive two such passes is what an off-by-one in `for i = 0 to pivot - 1`
+// breaks silently: the row keeps a stale bit, never reads as solved, and the symbol is lost
+// while every equation needed to recover it was on the wire.
+[<Fact>]
+let ``a repair row spanning two late pivots becomes a singleton only when the last one commits`` () =
+    let src = sources 64 16 143
+    let d = WindowCodec.Decoder(64, 16, 1L <<< 20)
+    let dst = Array.zeroCreate<byte> 16
+    // R1 = x5 ^ x62 commits at pivot 5 and stays unsolved.
+    let r1 = (1UL <<< 5) ||| (1UL <<< 62)
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(r1, ReadOnlySpan(xorSources src r1)))
+    Assert.Equal(1, d.Rank)
+    Assert.False(d.TryCopyKnown(5, Span dst))
+    Assert.False(d.TryCopyKnown(62, Span dst))
+    // R2 commits above R1's first column, so R1 gains the new tail instead of solving.
+    let r2 = (1UL <<< 62) ||| (1UL <<< 63)
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(r2, ReadOnlySpan(xorSources src r2)))
+    Assert.Equal(2, d.Rank)
+    Assert.False(d.TryCopyKnown(5, Span dst))
+    Assert.False(d.TryCopyKnown(62, Span dst))
+    Assert.False(d.TryCopyKnown(63, Span dst))
+    // R3 is the row that must survive both passes without being solved by either: its pivot
+    // is 0, so it keeps bits 1 and 2 after the tail clears.
+    let r3 = (1UL <<< 0) ||| (1UL <<< 1) ||| (1UL <<< 2) ||| (1UL <<< 63)
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(r3, ReadOnlySpan(xorSources src r3)))
+    Assert.Equal(3, d.Rank)
+    Assert.False(d.TryCopyKnown(0, Span dst))
+    // The late pivot. Committing slot 63 clears the tail of R1 and R2 in one pass; R1 only
+    // becomes a singleton here because the earlier pivot-62 pass already moved its bit.
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< 63, ReadOnlySpan src.[63]))
+    Assert.Equal(4, d.Rank)
+    for i in [| 5; 62; 63 |] do
+        Array.fill dst 0 16 0uy
+        Assert.True(d.TryCopyKnown(i, Span dst), sprintf "source %d stayed unsolved" i)
+        Assert.Equal<byte[]>(src.[i], dst)
+    // R3 was not touched by that pass: it loses its own columns one commit at a time.
+    Assert.False(d.TryCopyKnown(0, Span dst))
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< 1, ReadOnlySpan src.[1]))
+    Assert.False(d.TryCopyKnown(0, Span dst))
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< 2, ReadOnlySpan src.[2]))
+    Array.fill dst 0 16 0uy
+    Assert.True(d.TryCopyKnown(0, Span dst), "source 0 stayed unsolved after its last column")
+    Assert.Equal<byte[]>(src.[0], dst)
+    // The original equations still hold after all of that: a repeat is a duplicate and a drift
+    // is a conflict, and neither may move the rank or disturb a solved slot.
+    Assert.Equal(WindowCodec.AddOutcome.Duplicate, d.TryAdd(r1, ReadOnlySpan(xorSources src r1)))
+    Assert.Equal(6, d.Rank)
+    let drifted = Array.copy (xorSources src r1)
+    drifted.[15] <- drifted.[15] ^^^ 1uy
+    Assert.Equal(WindowCodec.AddOutcome.Invalid, d.TryAdd(r1, ReadOnlySpan drifted))
+    Assert.Equal(6, d.Rank)
+    Array.fill dst 0 16 0uy
+    Assert.True(d.TryCopyKnown(5, Span dst))
+    Assert.Equal<byte[]>(src.[5], dst)
+
+// The same transition through the pool's reserved matrix: a released decoder is handed back
+// for the next window, so `Release` must clear every mask and payload byte. A stale mask would
+// read as a solved source of the wrong window - bytes that were never on the wire.
+[<Fact>]
+let ``a reused reserved matrix reports no solved source from the window it held before`` () =
+    let size = 16
+    let one = 64L * 8L + 65L * int64 size
+    let pool = WindowCodec.WindowCodecPool(size, 2, one * 2L, reserveCount = 1)
+    let src = sources 64 size 151
+    Assert.True(pool.TryOpen(1UL, 64))
+    let d = pool.TryGet(1UL).Value
+    let dst = Array.zeroCreate<byte> size
+    let mask = (1UL <<< 5) ||| (1UL <<< 62)
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(mask, ReadOnlySpan(xorSources src mask)))
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, d.TryAdd(1UL <<< 62, ReadOnlySpan src.[62]))
+    Array.fill dst 0 size 0uy
+    Assert.True(d.TryCopyKnown(5, Span dst))
+    Assert.Equal<byte[]>(src.[5], dst)
+    Assert.True(pool.Remove(1UL))
+    Assert.Equal(1, pool.IdleReservedCount)
+    Assert.Equal(0L, pool.AllocatedBytes)
+    Assert.True(pool.TryOpen(3UL, 64))
+    Assert.Equal(0, pool.IdleReservedCount)
+    let next = pool.TryGet(3UL).Value
+    Assert.Equal(0, next.Rank)
+    Assert.False(next.TryCopyKnown(5, Span dst))
+    Assert.Equal(0, next.Source(5).Length)
+    // A fresh window decodes to its own bytes, never to the payload the decoder held before.
+    let other = sources 64 size 199
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, next.TryAdd(mask, ReadOnlySpan(xorSources other mask)))
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, next.TryAdd(1UL <<< 62, ReadOnlySpan other.[62]))
+    Array.fill dst 0 size 0uy
+    Assert.True(next.TryCopyKnown(5, Span dst))
+    Assert.Equal<byte[]>(other.[5], dst)

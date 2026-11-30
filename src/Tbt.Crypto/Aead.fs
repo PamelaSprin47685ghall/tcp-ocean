@@ -39,10 +39,9 @@ type ChaCha20Poly1305Aead(key: ReadOnlySpan<byte>, ?doubleRounds: int, ?platform
     // throws or allocates.
     let native: ChaCha20Poly1305 | null =
         if wantPlatform && rounds = 10 && ChaCha20Poly1305.IsSupported then new ChaCha20Poly1305(key) else null
-    // The platform Decrypt refuses overlapping buffers. In-place opens decrypt
-    // into this buffer and copy only after the tag matches. A mismatch throws
-    // before that API writes, so the caller's buffer stays unchanged.
-    let mutable decryptScratch: byte[] = Array.zeroCreate 2048
+    // Scratch is needed only when input and output partially overlap. Exact in-place
+    // and separate buffers can use the stream kernel directly.
+    let mutable decryptScratch: byte[] = Array.empty
 
     member private _.Authenticate(nonce: ReadOnlySpan<byte>, aad: ReadOnlySpan<byte>, cipher: ReadOnlySpan<byte>, tag: Span<byte>) =
         ChaCha20.blockRounds rounds words 0u nonce (Span polyKey)
@@ -60,9 +59,21 @@ type ChaCha20Poly1305Aead(key: ReadOnlySpan<byte>, ?doubleRounds: int, ?platform
         | null -> ()
         | n -> n.Dispose()
 
-    /// Encrypt plain into cipher (the same memory is allowed) and write the tag.
+    /// Encrypt into a separate or exactly in-place cipher. Other input/output overlaps
+    /// are rejected before either output is changed.
     member this.Encrypt(nonce: ReadOnlySpan<byte>, plain: ReadOnlySpan<byte>, cipher: Span<byte>, tag: Span<byte>, aad: ReadOnlySpan<byte>) =
         if nonce.Length <> 12 || tag.Length <> 16 || cipher.Length <> plain.Length then invalidArg "nonce" "bad nonce, tag or length"
+        let cipherRead = Span<byte>.op_Implicit cipher
+        let tagRead = Span<byte>.op_Implicit tag
+        let mutable offset = 0
+        if (MemoryExtensions.Overlaps<byte>(plain, cipherRead, &offset) && offset <> 0)
+           || MemoryExtensions.Overlaps<byte>(nonce, cipherRead)
+           || MemoryExtensions.Overlaps<byte>(aad, cipherRead)
+           || MemoryExtensions.Overlaps<byte>(tagRead, cipherRead)
+           || MemoryExtensions.Overlaps<byte>(tagRead, plain)
+           || MemoryExtensions.Overlaps<byte>(tagRead, nonce)
+           || MemoryExtensions.Overlaps<byte>(tagRead, aad) then
+            invalidArg "cipher" "unsupported input/output overlap"
         match native with
         | null ->
             ChaCha20.xorStreamRounds rounds words 1u nonce plain cipher (Span scratch)
@@ -79,27 +90,20 @@ type ChaCha20Poly1305Aead(key: ReadOnlySpan<byte>, ?doubleRounds: int, ?platform
     member this.TryDecrypt(nonce: ReadOnlySpan<byte>, cipher: ReadOnlySpan<byte>, tag: ReadOnlySpan<byte>, plain: Span<byte>, aad: ReadOnlySpan<byte>) =
         if nonce.Length <> 12 || tag.Length <> 16 || cipher.Length <> plain.Length then false
         else
-            match native with
-            | null ->
-                this.Authenticate(nonce, aad, cipher, Span expected)
-                if CryptographicOperations.FixedTimeEquals(ReadOnlySpan expected, tag) then
-                    ChaCha20.xorStreamRounds rounds words 1u nonce cipher plain (Span scratch)
-                    true
-                else false
-            | n ->
-                // Reject first on the allocation-free managed MAC. A bad frame never reaches
-                // the platform API, whose mismatch exception allocates. The platform call only
-                // decrypts an already-accepted tag.
-                this.Authenticate(nonce, aad, cipher, Span expected)
-                if not (CryptographicOperations.FixedTimeEquals(ReadOnlySpan expected, tag)) then false
+            this.Authenticate(nonce, aad, cipher, Span expected)
+            if not (CryptographicOperations.FixedTimeEquals(ReadOnlySpan expected, tag)) then false
+            else
+                // The kernel permits separate buffers and exact in-place operation. Partial
+                // overlap can overwrite unread input, so decrypt into private scratch first.
+                let mutable offset = 0
+                if MemoryExtensions.Overlaps<byte>(cipher, Span<byte>.op_Implicit plain, &offset) && offset <> 0 then
+                    this.EnsureScratch cipher.Length
+                    let dst = Span<byte>(decryptScratch, 0, cipher.Length)
+                    ChaCha20.xorStreamRounds rounds words 1u nonce cipher dst (Span scratch)
+                    dst.CopyTo plain
                 else
-                    try
-                        this.EnsureScratch cipher.Length
-                        let dst = Span<byte>(decryptScratch, 0, cipher.Length)
-                        n.Decrypt(nonce, cipher, tag, dst, aad)
-                        dst.CopyTo plain
-                        true
-                    with :? AuthenticationTagMismatchException -> false
+                    ChaCha20.xorStreamRounds rounds words 1u nonce cipher plain (Span scratch)
+                true
 
     interface IAead with
         member this.Encrypt(n, p, c, tg, a) = this.Encrypt(n, p, c, tg, a)

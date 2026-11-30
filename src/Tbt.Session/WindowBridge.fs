@@ -248,6 +248,14 @@ type WindowReceive(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserveCo
     member _.Count = pool.Count
     member _.AllocatedBytes = pool.AllocatedBytes
 
+    /// Raw solved columns in an active window, without filtering step lengths.
+    member _.SolvedMask(windowId: uint64) =
+        if windowId < releasedBefore then 0UL
+        else
+            match pool.TryGet windowId with
+            | ValueSome decoder -> decoder.SolvedMask
+            | ValueNone -> 0UL
+
     /// Length learned from accepted, already-authenticated DATA or PARITY metadata.
     /// The caller must authenticate frames before passing them to this receiver.
     member _.TryStepUsed(step: uint64) =
@@ -274,15 +282,18 @@ type WindowReceive(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserveCo
     member this.AddSource(step: uint64, slot: int, stepUsed: int, data: byte[]) =
         this.TryAddSource(step, slot, stepUsed, data) = WindowCodec.AddOutcome.Innovative
 
-    member _.TryAddParity(meta: Meta, data: ReadOnlySpan<byte>) =
+    /// The caller must validate the snapshot and derive its mask from the same metadata.
+    member internal _.TryAddValidatedParity(meta: Meta, data: ReadOnlySpan<byte>, mask: uint64) =
+        let id = WindowBridge.windowId meta.StepId
+        let count = (int meta.Aux - 1) / 16 + 1
+        match WindowSnapshotState.tryAdvanceSnapshot (current id) (byte ((1 <<< count) - 1)) (uint16 meta.KHist) with
+        | ValueSome candidate -> add id data candidate mask
+        | ValueNone -> WindowCodec.AddOutcome.Invalid
+
+    member this.TryAddParity(meta: Meta, data: ReadOnlySpan<byte>) =
         match WindowBridge.trySnapshotParityMask meta with
         | ValueNone -> WindowCodec.AddOutcome.Invalid
-        | ValueSome mask ->
-            let id = WindowBridge.windowId meta.StepId
-            let count = (int meta.Aux - 1) / 16 + 1
-            match WindowSnapshotState.tryAdvanceSnapshot (current id) (byte ((1 <<< count) - 1)) (uint16 meta.KHist) with
-            | ValueSome candidate -> add id data candidate mask
-            | ValueNone -> WindowCodec.AddOutcome.Invalid
+        | ValueSome mask -> this.TryAddValidatedParity(meta, data, mask)
 
     member this.TryAddParity(meta: Meta, data: byte[]) =
         if isNull (box data) then WindowCodec.AddOutcome.Invalid

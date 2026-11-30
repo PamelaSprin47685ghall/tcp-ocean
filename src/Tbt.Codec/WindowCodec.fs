@@ -94,18 +94,28 @@ type AddOutcome =
     /// retransmission, never a contradiction: the caller must drop it silently.
     | Stale
 
+/// Payload bytes of the row masks, matrix and scratch row.
+let decoderPayloadBytes (count: int) (symbolSize: int) =
+    validMask count |> ignore
+    if symbolSize < 1 then invalidArg (nameof symbolSize) "must be positive"
+    int64 count * 8L + (int64 count + 1L) * int64 symbolSize
+
 /// Fixed-size reduced echelon matrix. AllocatedBytes counts array payloads,
 /// not CLR object headers, transient output copies, or caller-owned sources.
 [<Sealed>]
 type Decoder(count: int, symbolSize: int, maxBytes: int64) =
     let allowed = validMask count
     do if symbolSize < 1 then invalidArg "symbolSize" "must be positive"
-    let bytes = int64 count * 8L + (int64 count + 1L) * int64 symbolSize
+    let bytes = decoderPayloadBytes count symbolSize
     do if maxBytes < bytes || int64 count * int64 symbolSize > int64 Int32.MaxValue then invalidArg "maxBytes" "matrix exceeds budget"
     let masks = Array.zeroCreate<uint64> count
     let payload = Array.zeroCreate<byte> (count * symbolSize)
     let scratch = Array.zeroCreate<byte> symbolSize
     let mutable rank = 0
+    // One bit for each row whose complete payload is a solved unit row.
+    let mutable solvedMask = 0UL
+    // One bit for each occupied row that has coefficients beyond its pivot.
+    let mutable nonSingletonRows = 0UL
     let xorRow (dst: byte[]) dstOffset srcOffset =
         xorInto (ReadOnlySpan(payload, srcOffset, symbolSize)) (Span(dst, dstOffset, symbolSize))
     let checkIndex index =
@@ -132,10 +142,25 @@ type Decoder(count: int, symbolSize: int, maxBytes: int64) =
         // the pivot never match and the `i <> pivot` guard is unreachable. `pivot` 0 does no
         // work at all.
         let pivotBit = 1UL <<< pivot
-        for i = 0 to pivot - 1 do
+        // Only lower, non-singleton rows can contain the new pivot. Iterate in
+        // increasing index order, as in the full scan. Subtraction handles pivot 0
+        // and pivot 63 without a shift by 64.
+        let mutable candidates = nonSingletonRows &&& (pivotBit - 1UL)
+        while candidates <> 0UL do
+            let i = int (BitOperations.TrailingZeroCount candidates)
+            let rowBit = 1UL <<< i
+            candidates <- candidates &&& (candidates - 1UL)
             if masks.[i] &&& pivotBit <> 0UL then
-                masks.[i] <- masks.[i] ^^^ rowMask
+                let next = masks.[i] ^^^ rowMask
+                masks.[i] <- next
                 xorRow payload (i * symbolSize) (pivot * symbolSize)
+                if next = rowBit then
+                    nonSingletonRows <- nonSingletonRows &&& ~~~rowBit
+                    solvedMask <- solvedMask ||| rowBit
+        if rowMask <> pivotBit then
+            nonSingletonRows <- nonSingletonRows ||| pivotBit
+        else
+            solvedMask <- solvedMask ||| pivotBit
         rank <- rank + 1
         Innovative
     /// Structural, atomic add. Scratch is the only line touched before the row
@@ -162,10 +187,15 @@ type Decoder(count: int, symbolSize: int, maxBytes: int64) =
             else
                 data.CopyTo(Span scratch)
                 let mutable bits = mask
-                for i = 0 to count - 1 do
-                    if bits &&& (1UL <<< i) <> 0UL && masks.[i] <> 0UL then
-                        bits <- bits ^^^ masks.[i]
-                        xorRow scratch 0 (i * symbolSize)
+                // Each occupied row has no other occupied pivot column. Eliminating
+                // one pivot therefore cannot change the remaining pivot candidates.
+                // Visit them in the same increasing order as the full column scan.
+                let mutable candidates = bits &&& (solvedMask ||| nonSingletonRows)
+                while candidates <> 0UL do
+                    let i = int (BitOperations.TrailingZeroCount candidates)
+                    candidates <- candidates &&& (candidates - 1UL)
+                    bits <- bits ^^^ masks.[i]
+                    xorRow scratch 0 (i * symbolSize)
                 if bits = 0UL then
                     // A dependent row is either a repeat or a contradiction. The framework search
                     // is vectorised, allocates nothing and reports -1 only when every byte of the
@@ -211,6 +241,8 @@ type Decoder(count: int, symbolSize: int, maxBytes: int64) =
             Array.Copy(payload, index * symbolSize, result, 0, symbolSize)
             Some result
         else None
+    /// Bits for rows whose coefficients and payload are fully solved.
+    member _.SolvedMask = solvedMask
     member _.Rank = rank
     member _.AllocatedBytes = bytes
     /// Reset the complete window. The caller must have delivered all needed data.
@@ -218,6 +250,8 @@ type Decoder(count: int, symbolSize: int, maxBytes: int64) =
         Array.Clear(masks)
         Array.Clear(payload)
         Array.Clear(scratch)
+        nonSingletonRows <- 0UL
+        solvedMask <- 0UL
         rank <- 0
 
 /// A sealed tail is a window whose last k sources (1..64) are known. Parity masks
@@ -280,7 +314,7 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
         if maxBytes < 1L || maxBytes > WindowSessionCodec.MaxDecoderBytes then
             invalidArg (nameof maxBytes) "must be in 1..16MiB"
 
-    let decoderBytes k = int64 k * 8L + (int64 k + 1L) * int64 symbolSize
+    let decoderBytes k = decoderPayloadBytes k symbolSize
     let reservedBytes = int64 reservedCount * decoderBytes 64
     do
         if reservedCount < 0 || reservedCount > maxWindows then invalidArg (nameof reserveCount) "outside window capacity"

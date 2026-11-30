@@ -59,7 +59,7 @@ public static class ChaCha
         while (at < src.Length)
         {
             int n = Math.Min(64, src.Length - at);
-            BlockCore(doubleRounds, mix: true, key, ctr, nonce, dst.Slice(at, n));
+            BlockCore(doubleRounds, mix: true, key, ctr, n0, n1, n2, dst.Slice(at, n));
             at += n;
             ctr += 1;
         }
@@ -107,9 +107,29 @@ public static class ChaCha
         uint n0 = BinaryPrimitives.ReadUInt32LittleEndian(nonce);
         uint n1 = BinaryPrimitives.ReadUInt32LittleEndian(nonce.Slice(4));
         uint n2 = BinaryPrimitives.ReadUInt32LittleEndian(nonce.Slice(8));
-        if (Vector128.IsHardwareAccelerated && output.Length == 64)
+        BlockCore(doubleRounds, mix, key, counter, n0, n1, n2, output);
+    }
+
+    private static void BlockCore(int doubleRounds, bool mix, uint[] key, uint counter,
+        uint n0, uint n1, uint n2, Span<byte> output)
+    {
+        if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
         {
-            SingleWrite(doubleRounds, mix, key, counter, n0, n1, n2, output);
+            if (output.Length == 64)
+            {
+                SingleWrite(doubleRounds, mix, key, counter, n0, n1, n2, output);
+            }
+            else if (!output.IsEmpty)
+            {
+                Span<byte> block = stackalloc byte[64];
+                SingleWrite(doubleRounds, false, key, counter, n0, n1, n2, block);
+                if (mix)
+                {
+                    for (int i = 0; i < output.Length; i++) output[i] ^= block[i];
+                }
+                else block.Slice(0, output.Length).CopyTo(output);
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(block);
+            }
             return;
         }
         uint x0 = 0x61707865u, x1 = 0x3320646eu, x2 = 0x79622d32u, x3 = 0x6b206574u;

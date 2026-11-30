@@ -14,7 +14,7 @@ type private Clock() =
         member x.NowNs() = x.Time
         member x.FreshNs() = x.Time
 
-let private makeWithClock () =
+let private makeWithCapacity capacity =
     let key = Array.init 32 byte
     let send = KeyTable()
     let recv = KeyTable()
@@ -23,10 +23,12 @@ let private makeWithClock () =
     let sealer = CellSealer(Direction.Up, 1024, send, NoHeaderMask())
     let opener = CellOpener(Direction.Up, 1024, recv, NoHeaderMask())
     let clock = Clock()
-    let enc = WindowStepEncoder(1024, 16)
+    let enc = WindowStepEncoder(1024, capacity)
     let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, enc :> ICodecEncoder, sealer, 0.5, false, 0.0, 1.0, 0.0, 1.0, 64, 4, 128, clock, useWindowCodec = true)
-    tx.InitialGrant 16UL
+    tx.InitialGrant (uint64 capacity)
     tx, opener, clock
+
+let private makeWithClock () = makeWithCapacity 16
 
 let private make () =
     let tx, opener, _ = makeWithClock ()
@@ -45,20 +47,45 @@ let private openFrame (opener: CellOpener) (frame: byte[]) =
     Assert.True(Meta.tryRead (ReadOnlySpan(frame, Layout.MetaOffset, Layout.MetaLength)) &meta)
     meta, counter
 
-/// The peer's selective ack (spec 6.10) is an irrevocable statement about what it holds:
-/// bit j names step TLo + 1 + j as decoded on its own, and `OnPeerDecodedBitmap`'s own
-/// contract is to "never repair a step the peer already has". The same bitmap reaches the
-/// sender in the WIN_ACK that carries the NACK, so a repair run must not spend cells on a
-/// step the peer has proved complete, while a step it still lacks must still be repaired.
-///
-/// Wire shape used here, all of it legal: lane 0 for step 1 in the missing bitmap is
-/// `MissingKnown = ValueSome 0ul` - the peer has no missing slot in that step (unknown
-/// steps are the ones the code maps to 0xFFFF). So the run names step 0 and steps 2..3
-/// as fully missing and step 1 as complete.
-///
-/// Fixed by consulting `peerDecoded` in the window NACK arm: a proved step is not
-/// requested, while a zero lane without that proof keeps the conservative full-step
-/// mask. The assertion below pins the promised outcome only.
+[<Fact>]
+let ``a queued tail repair does not invalidate a clean RTT sample`` () =
+    let tx, _, clock = makeWithClock ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    add tx 7uy
+    tx.Flush()
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    clock.Time <- 1_200_000_000L
+    tx.Prepare()
+    Assert.True(tx.RepairWaiting, "tail timeout must enqueue repair")
+    Assert.Equal(0L, tx.WindowRepairFrames)
+    // The original arrives before the queued repair is rendered.
+    clock.Time <- 1_210_000_000L
+    tx.OnPeerAck(1UL, 16us)
+    Assert.Equal(0L, tx.RttSkipped)
+    Assert.Equal(210_000_000L, tx.MinRttNs)
+    Assert.False(tx.RepairWaiting)
+
+[<Fact>]
+let ``new repair sampling skips an ancient clean step beyond sixteen repaired steps`` () =
+    let tx, _, clock = makeWithCapacity 32
+    tx.NewRepair <- true
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    for step in 0 .. 16 do
+        add tx (byte step)
+        tx.Flush()
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 32us, 0us))
+    // Leave step 0 clean, and render a repair for each of the sixteen newer steps.
+    for step in 1 .. 16 do
+        tx.OnNack(uint64 step, 1, 1, 1UL)
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 32us, 0us))
+        Assert.True(tx.LastRenderedWasRepair)
+    clock.Time <- 1_100_000_000L
+    tx.OnPeerAck(17UL, 32us)
+    Assert.Equal(1L, tx.RttSkipped)
+    Assert.Equal(Int64.MaxValue, tx.MinRttNs)
+
 [<Fact>]
 let ``a step the peer proved decoded is not repaired while a real hole still is`` () =
     let tx, opener, _ = makeWithClock ()
@@ -335,13 +362,6 @@ let ``a rendered window repair is recorded, and draining the initial step is not
         try IO.File.Delete tmp with _ -> ()
 
 [<Fact>]
-let ``unpaced repair credit resets only for a rendered repair`` () =
-    let advance = Tbt.Carrier.SessionCarrierInternals.advanceRepairCredit
-    Assert.Equal(0, advance 2 true false)
-    Assert.Equal(3, advance 2 false true)
-    Assert.Equal(2, advance 2 false false)
-
-[<Fact>]
 let ``fill scans to the next live window when the frontier parity is exhausted`` () =
     let key = Array.init 32 byte
     let send = KeyTable()
@@ -422,6 +442,401 @@ let ``encrypted window frames recover a missing whole step`` () =
         decoder.FinishKnown(step)
         count <- count + 1
     Assert.Equal(21, count)
+
+[<Fact>]
+let ``new precise feedback withdraws unsent repairs for sources already held`` () =
+    let tx, opener = make ()
+    let decoder = WindowSnapshotDecoder(1024, 4, 1L <<< 20)
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let originals = Array.zeroCreate<byte[]> 4
+    for i in 0 .. 3 do add tx (byte (40 + i))
+    tx.Flush()
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        let meta, _ = openFrame opener frame
+        if meta.Type = CellType.Data then
+            let slot = int meta.Slot
+            Assert.InRange(slot, 0, 3)
+            let symbol = frame.[Layout.SymbolOffset .. Layout.SymbolOffset + 1023]
+            originals.[slot] <- symbol
+            if slot <> 2 then
+                decoder.OfferSource(meta.StepId, slot, int meta.StepUsed, ReadOnlySpan<byte> symbol) |> ignore
+        else
+            Assert.Equal(CellType.Parity, meta.Type)
+    Assert.Equal(ValueSome 4us, decoder.Missing 0UL)
+    // An older report with no lane asks conservatively for the entire step.
+    tx.OnNack(0UL, 1, 1, 0UL)
+    Assert.True(tx.RepairWaiting)
+    // The decoder's newer precise lane proves that only slot 2 is still missing.
+    let missing =
+        match decoder.Missing 0UL with
+        | ValueSome bits -> bits
+        | ValueNone -> failwith "decoder did not know the step"
+    tx.OnNack(0UL, 1, 1, uint64 missing)
+    let mutable repaired = 0
+    while tx.HasCandidate && repaired < 16 do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        Assert.True(tx.LastRenderedWasRepair)
+        let meta, _ = openFrame opener frame
+        Assert.Equal(CellType.Data, meta.Type)
+        Assert.Equal(0UL, meta.StepId)
+        Assert.Equal(2uy, meta.Slot)
+        let symbol = frame.[Layout.SymbolOffset .. Layout.SymbolOffset + 1023]
+        Assert.Equal<byte[]>(originals.[2], symbol)
+        decoder.OfferSource(meta.StepId, int meta.Slot, int meta.StepUsed, ReadOnlySpan<byte> symbol) |> ignore
+        repaired <- repaired + 1
+    Assert.False(tx.HasCandidate)
+    Assert.Equal(1, repaired)
+    Assert.True(decoder.IsStepComplete 0UL)
+    let mutable step = 0UL
+    let mutable slot = 0
+    let mutable recovered = false
+    let mutable count = 0
+    while decoder.TryTakeKnown(&step, &slot, &recovered) do
+        Assert.Equal(0UL, step)
+        Assert.Equal<byte[]>(originals.[slot], decoder.Source(step, slot).ToArray())
+        decoder.FinishKnown(step)
+        count <- count + 1
+    Assert.Equal(4, count)
+
+[<Fact>]
+let ``an older broad report cannot restore repairs ruled out by precise feedback`` () =
+    let tx, opener = make ()
+    let decoder = WindowSnapshotDecoder(1024, 4, 1L <<< 20)
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let originals = Array.zeroCreate<byte[]> 4
+    for i in 0 .. 3 do add tx (byte (40 + i))
+    tx.Flush()
+    let mutable previousCounter = 0UL
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        let meta, counter = openFrame opener frame
+        previousCounter <- counter
+        if meta.Type = CellType.Data then
+            let slot = int meta.Slot
+            Assert.InRange(slot, 0, 3)
+            let symbol = frame.[Layout.SymbolOffset .. Layout.SymbolOffset + 1023]
+            originals.[slot] <- symbol
+            if slot <> 2 then
+                decoder.OfferSource(meta.StepId, slot, int meta.StepUsed, ReadOnlySpan<byte> symbol) |> ignore
+        else
+            Assert.Equal(CellType.Parity, meta.Type)
+    // Drop parity so the receiver's missing lane describes the three received originals.
+    let missing =
+        match decoder.Missing 0UL with
+        | ValueSome bits -> bits
+        | ValueNone -> failwith "decoder did not know the step"
+    Assert.Equal(4us, missing)
+    tx.OnNack(0UL, 1, 1, uint64 missing)
+    // An older report without a lane arrives later. It cannot make the three positively
+    // known sources missing again, but must leave the real hole eligible for repair.
+    tx.OnNack(0UL, 1, 1, 0UL)
+    let mutable repaired = 0
+    while tx.HasCandidate && repaired < 16 do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        Assert.True(tx.LastRenderedWasRepair)
+        let meta, counter = openFrame opener frame
+        Assert.True(counter > previousCounter)
+        previousCounter <- counter
+        Assert.Equal(CellType.Data, meta.Type)
+        Assert.Equal(0UL, meta.StepId)
+        Assert.Equal(2uy, meta.Slot)
+        let symbol = frame.[Layout.SymbolOffset .. Layout.SymbolOffset + 1023]
+        Assert.Equal<byte[]>(originals.[2], symbol)
+        decoder.OfferSource(meta.StepId, int meta.Slot, int meta.StepUsed, ReadOnlySpan<byte> symbol) |> ignore
+        repaired <- repaired + 1
+    Assert.False(tx.HasCandidate)
+    Assert.Equal(1, repaired)
+    Assert.True(decoder.IsStepComplete 0UL)
+    let mutable step = 0UL
+    let mutable slot = 0
+    let mutable recovered = false
+    let mutable count = 0
+    while decoder.TryTakeKnown(&step, &slot, &recovered) do
+        Assert.Equal(0UL, step)
+        Assert.Equal<byte[]>(originals.[slot], decoder.Source(step, slot).ToArray())
+        decoder.FinishKnown(step)
+        count <- count + 1
+    Assert.Equal(4, count)
+
+let private makeAdaptiveForDecay rho floor =
+    let key = Array.init 32 byte
+    let send = KeyTable()
+    send.Install(0u, ReadOnlySpan key, 0UL)
+    let sealer = CellSealer(Direction.Up, 1024, send, NoHeaderMask())
+    let clock = Clock()
+    let encoder = WindowStepEncoder(1024, 16)
+    let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, encoder :> ICodecEncoder, sealer, rho, true, 0.0, 1.0, floor, 1.0, 1, 4, 128, clock, useWindowCodec = true)
+    tx.InitialGrant 16UL
+    for i in 0 .. 15 do add tx (byte i)
+    tx.Flush()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    tx
+
+[<Fact>]
+let ``transient hole evidence decays after the floor falls`` () =
+    for bitmap, lifted in [ 15UL, 0.12; 255UL, 0.24 ] do
+        let tx = makeAdaptiveForDecay 0.02 0.02
+        tx.OnNack(0UL, 1, 1, bitmap)
+        tx.OnPeerErasure 0us
+        Assert.InRange(tx.Rho, lifted - 1e-9, lifted + 1e-9)
+        let mutable previous = tx.Rho
+        for round in 1 .. 128 do
+            tx.OnPeerErasure 0us
+            Assert.True(tx.Rho >= 0.02 - 1e-9 && tx.Rho <= previous + 1e-9,
+                        sprintf "round %d: rho %f after %f" round tx.Rho previous)
+            if round = 1 then
+                Assert.True(tx.Rho < previous - 1e-9, "rho must leave the feedback dead zone")
+            previous <- tx.Rho
+        Assert.InRange(tx.Rho, 0.02 - 1e-9, 0.02 + 1e-9)
+
+[<Fact>]
+let ``sparse bitmap-less reports allow bounded decay until evidence accumulates`` () =
+    let tx = makeAdaptiveForDecay 0.2 0.0
+    for expected in [ 0.195; 0.190; 0.190 ] do
+        tx.OnNack(0UL, 1, 1, 0UL)
+        tx.OnPeerErasure 0us
+        Assert.InRange(tx.Rho, expected - 1e-9, expected + 1e-9)
+
+[<Fact>]
+let ``older precise feedback does not inflate redundancy for sources already held`` () =
+    let makeAdaptive () =
+        let key = Array.init 32 byte
+        let send = KeyTable()
+        send.Install(0u, ReadOnlySpan key, 0UL)
+        let sealer = CellSealer(Direction.Up, 1024, send, NoHeaderMask())
+        let clock = Clock()
+        let encoder = WindowStepEncoder(1024, 16)
+        let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, encoder :> ICodecEncoder, sealer, 0.2, true, 0.0, 1.0, 0.0, 1.0, 64, 4, 128, clock, useWindowCodec = true)
+        tx.InitialGrant 16UL
+        for i in 0 .. 15 do add tx (byte i)
+        tx.Flush()
+        let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        tx
+
+    let reordered = makeAdaptive ()
+    let equivalent = makeAdaptive ()
+    // The newer observation has only slots 0 and 1 missing. The older observation
+    // was made before slots 2 and 3 arrived, so its missing set is a strict superset.
+    reordered.OnNack(0UL, 1, 1, 3UL)
+    equivalent.OnNack(0UL, 1, 1, 3UL)
+    reordered.OnNack(0UL, 1, 1, 15UL)
+    equivalent.OnNack(0UL, 1, 1, 3UL)
+    reordered.OnPeerErasure(0us)
+    equivalent.OnPeerErasure(0us)
+    Assert.Equal(equivalent.Rho, reordered.Rho)
+
+    // Repeated unresolved holes remain evidence even if repairs are queued.
+    let unresolved = makeAdaptive ()
+    let idle = makeAdaptive ()
+    unresolved.OnNack(0UL, 1, 1, 15UL)
+    unresolved.OnNack(0UL, 1, 1, 15UL)
+    unresolved.OnPeerErasure(0us)
+    idle.OnPeerErasure(0us)
+    Assert.True(unresolved.Rho > idle.Rho, "repeated unresolved holes must affect redundancy")
+
+    // A zero lane means unknown, not an exact empty bitmap.
+    let unknown = makeAdaptive ()
+    unknown.OnNack(0UL, 1, 1, 0UL)
+    unknown.OnNack(0UL, 1, 1, 0UL)
+    unknown.OnPeerErasure(0us)
+    Assert.True(unknown.Rho > idle.Rho, "bitmap-less reports must still affect redundancy")
+
+[<Fact>]
+let ``cause snapshot identifies bounded active generations and positive peer evidence`` () =
+    let tx, _, _ = makeWithClock ()
+    for i = 0 to 2 do add tx (byte i)
+    tx.Flush()
+    add tx 10uy
+    tx.Flush()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    tx.OnNack(0UL, 1, 1, 1UL)
+    let struct (one, truncated) = tx.CauseSteps 1
+    Assert.True(truncated)
+    Assert.Single(one) |> ignore
+    Assert.Equal(0UL, one.[0].Step)
+    Assert.Equal(3, one.[0].Used)
+    Assert.Equal(7us, one.[0].FirstDataMask)
+    Assert.Equal(6us, one.[0].PeerKnownMask)
+    let struct (both, complete) = tx.CauseSteps 2
+    Assert.False(complete)
+    Assert.Equal<uint64[]>([| 0UL; 1UL |], both |> Array.map (fun entry -> entry.Step))
+    tx.OnPeerAck(1UL, 16us)
+    let struct (remaining, _) = tx.CauseSteps 2
+    Assert.Single(remaining) |> ignore
+    Assert.Equal(1UL, remaining.[0].Step)
+
+[<Fact>]
+let ``a repair sent before its queued original replaces only that first copy`` () =
+    let tx, opener, clock = makeWithClock ()
+    let decoder = WindowSnapshotDecoder(1024, 4, 1L <<< 20)
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    for i = 0 to 2 do add tx (byte (40 + i))
+    tx.Flush()
+    // The step is sealed, but no ordinary DATA or parity has been rendered.
+    tx.OnNack(0UL, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    Assert.Equal(1L, tx.WindowRepairFrames)
+    Assert.Equal(0L, tx.WindowRepairRepeatFrames)
+    Assert.Equal(0L, tx.WindowParityFrames)
+    Assert.Equal(1L, tx.DataFirst)
+    Assert.Equal(0L, tx.DataRetry)
+    Assert.Equal(1L, tx.RepairFirst)
+    Assert.Equal(0L, tx.RepairRepeat)
+    Assert.Equal(1L, tx.RepairFirstWasDataFirst)
+    let struct (entries, truncated) = tx.CauseSteps 1
+    Assert.False(truncated)
+    Assert.Single(entries) |> ignore
+    Assert.Equal(0UL, entries.[0].Step)
+    Assert.Equal(3, entries.[0].Used)
+    Assert.Equal(1us, entries.[0].FirstDataMask)
+    Assert.Equal(1us, entries.[0].RepairEverMask)
+    // The exact NACK says slot 0 is missing, so slots 1 and 2 are peer-known.
+    Assert.Equal(6us, entries.[0].PeerKnownMask)
+    let first, firstCounter = openFrame opener frame
+    Assert.Equal(CellType.Data, first.Type)
+    Assert.Equal(0UL, first.StepId)
+    Assert.Equal(0uy, first.Slot)
+    Assert.Equal(40uy, frame.[Layout.SymbolOffset + Layout.EnvelopeLength])
+    decoder.OfferSource(first.StepId, int first.Slot, int first.StepUsed, ReadOnlySpan<byte>(frame, Layout.SymbolOffset, 1024)) |> ignore
+    let seen = Array.zeroCreate<int> 3
+    seen.[0] <- 1
+    let mutable parity = 0
+    let mutable count = 0
+    while tx.HasCandidate && count < 128 do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        let meta, _ = openFrame opener frame
+        let symbol = ReadOnlySpan<byte>(frame, Layout.SymbolOffset, 1024)
+        match meta.Type with
+        | CellType.Data ->
+            Assert.Equal(0UL, meta.StepId)
+            let slot = int meta.Slot
+            Assert.InRange(slot, 0, 2)
+            seen.[slot] <- seen.[slot] + 1
+            Assert.Equal(byte (40 + slot), symbol.[Layout.EnvelopeLength])
+            decoder.OfferSource(meta.StepId, slot, int meta.StepUsed, symbol) |> ignore
+        | CellType.Parity ->
+            parity <- parity + 1
+            decoder.OfferWindowParity(meta, symbol) |> ignore
+        | _ -> failwith "unexpected window frame"
+        count <- count + 1
+    Assert.False(tx.HasCandidate)
+    Assert.Equal<int[]>([| 1; 1; 1 |], seen)
+    Assert.True(parity > 0)
+    Assert.Equal(int64 parity, tx.WindowParityFrames)
+    Assert.Equal(1L, tx.WindowRepairFrames)
+    Assert.Equal(0L, tx.WindowRepairRepeatFrames)
+    let mutable step = 0UL
+    let mutable slot = 0
+    let mutable recovered = false
+    let mutable decoded = 0
+    while decoder.TryTakeKnown(&step, &slot, &recovered) do
+        Assert.Equal(0UL, step)
+        Assert.Equal(byte (40 + slot), decoder.Source(step, slot).[Layout.EnvelopeLength])
+        decoder.FinishKnown(step)
+        decoded <- decoded + 1
+    Assert.Equal(3, decoded)
+    // A repeated request coalesces until the first repair's cooldown expires.
+    tx.OnNack(0UL, 1, 1, 1UL)
+    let due = tx.NextRepairNs
+    Assert.True(due < Int64.MaxValue)
+    clock.Time <- due
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    Assert.Equal(2L, tx.WindowRepairFrames)
+    Assert.Equal(1L, tx.WindowRepairRepeatFrames)
+    Assert.Equal(int64 parity, tx.WindowParityFrames)
+    Assert.Equal(3L, tx.DataFirst)
+    Assert.Equal(1L, tx.DataRetry)
+    Assert.Equal(1L, tx.RepairFirst)
+    Assert.Equal(1L, tx.RepairRepeat)
+    Assert.Equal(1L, tx.RepairFirstWasDataFirst)
+    Assert.Equal(int64 parity, tx.ParityInitial)
+    Assert.Equal(3L, decoder.KnownDirect + decoder.KnownRecovered)
+    let repeated, repeatCounter = openFrame opener frame
+    Assert.Equal(CellType.Data, repeated.Type)
+    Assert.Equal(0UL, repeated.StepId)
+    Assert.Equal(0uy, repeated.Slot)
+    Assert.Equal(40uy, frame.[Layout.SymbolOffset + Layout.EnvelopeLength])
+    Assert.True(repeatCounter > firstCounter)
+
+[<Fact>]
+let ``lost repair first copy is recovered by the window tail timeout`` () =
+    let tx, opener, clock = makeWithClock ()
+    let decoder = WindowSnapshotDecoder(1024, 4, 1L <<< 20)
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    for i in 0 .. 15 do add tx (byte (40 + i))
+    tx.Flush()
+    // The original for slot 0 is still queued when a repair of the same slot wins.
+    tx.OnNack(0UL, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    let first, firstCounter = openFrame opener frame
+    Assert.Equal(CellType.Data, first.Type)
+    Assert.Equal(0UL, first.StepId)
+    Assert.Equal(0uy, first.Slot)
+    let lostSymbol = frame.[Layout.SymbolOffset .. Layout.SymbolOffset + 1023]
+    Assert.Equal(40uy, lostSymbol.[Layout.EnvelopeLength])
+    // Simulate loss after authenticated rendering. Drop proactive parity too: it must
+    // not repair the hole before the timeout under test.
+    let seen = Array.zeroCreate<int> 16
+    let mutable rendered = 0
+    while tx.HasCandidate && rendered < 128 do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        let meta, _ = openFrame opener frame
+        match meta.Type with
+        | CellType.Data ->
+            Assert.Equal(0UL, meta.StepId)
+            let slot = int meta.Slot
+            Assert.InRange(slot, 0, 15)
+            seen.[slot] <- seen.[slot] + 1
+            Assert.Equal(byte (40 + slot), frame.[Layout.SymbolOffset + Layout.EnvelopeLength])
+            decoder.OfferSource(meta.StepId, slot, int meta.StepUsed, ReadOnlySpan<byte>(frame, Layout.SymbolOffset, 1024)) |> ignore
+        | CellType.Parity -> ()
+        | _ -> failwith "unexpected window frame"
+        rendered <- rendered + 1
+    Assert.False(tx.HasCandidate)
+    Assert.Equal(0, seen.[0])
+    for slot in 1 .. 15 do Assert.Equal(1, seen.[slot])
+    Assert.Equal(ValueSome 1us, decoder.Missing 0UL)
+    Assert.False(decoder.IsStepComplete 0UL)
+    // No ACK or further NACK: only the existing no-RTT-sample RTO can recover it.
+    clock.Time <- 1_199_999_999L
+    tx.Prepare()
+    Assert.False(tx.RepairWaiting)
+    clock.Time <- 1_200_000_000L
+    tx.Prepare()
+    Assert.True(tx.RepairWaiting)
+    Assert.True(tx.TryRenderNext(Span frame, 1us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    let mutable retryCounter = 0UL
+    Assert.True(opener.TryOpen(Span frame, 1us, &retryCounter))
+    let mutable retry = Unchecked.defaultof<Meta>
+    Assert.True(Meta.tryRead (ReadOnlySpan(frame, Layout.MetaOffset, Layout.MetaLength)) &retry)
+    Assert.Equal(CellType.Data, retry.Type)
+    Assert.Equal(0UL, retry.StepId)
+    Assert.Equal(0uy, retry.Slot)
+    Assert.True(retryCounter > firstCounter)
+    Assert.Equal<byte[]>(lostSymbol, frame.[Layout.SymbolOffset .. Layout.SymbolOffset + 1023])
+    decoder.OfferSource(retry.StepId, int retry.Slot, int retry.StepUsed, ReadOnlySpan<byte>(frame, Layout.SymbolOffset, 1024)) |> ignore
+    Assert.True(decoder.IsStepComplete 0UL)
+    let mutable step = 0UL
+    let mutable slot = 0
+    let mutable recovered = false
+    let mutable count = 0
+    while decoder.TryTakeKnown(&step, &slot, &recovered) do
+        Assert.Equal(0UL, step)
+        Assert.Equal(byte (40 + slot), decoder.Source(step, slot).[Layout.EnvelopeLength])
+        decoder.FinishKnown(step)
+        count <- count + 1
+    Assert.Equal(16, count)
 
 [<Fact>]
 let ``window parity carries snapshot and authenticated counters advance`` () =
@@ -558,3 +973,142 @@ let ``exhausted window parity falls back to authenticated data repair`` () =
     Assert.Equal(0UL, repaired.StepId)
     Assert.Equal(0uy, repaired.Slot)
     Assert.Equal(73uy, frame.[Layout.SymbolOffset + Layout.EnvelopeLength])
+
+[<Fact>]
+let ``window parity uses the candidate step prefix and keeps refused render`` () =
+    let enc = WindowStepEncoder(64, 16)
+    for s in 0 .. 2 do
+        let mutable dst = Span<byte>.Empty
+        Assert.True(enc.TryGetFillSlot(0, &dst))
+        dst.Fill(byte (s + 1))
+        enc.Seal 1 |> ignore
+    let first = Array.zeroCreate<byte> 64
+    let retry = Array.zeroCreate<byte> 64
+    let mutable meta = Unchecked.defaultof<Meta>
+    let mutable retryMeta = Unchecked.defaultof<Meta>
+    Assert.True(enc.TryRenderWindowParityForStep(0UL, 0, Span first, &meta))
+    Assert.Equal(1us, meta.Aux)
+    Assert.False(enc.TryRenderWindowParityForStep(1UL, 0, Span retry, &retryMeta))
+    Assert.True(enc.TryRenderWindowParityForStep(0UL, 0, Span retry, &retryMeta))
+    Assert.Equal<byte[]>(first, retry)
+    Assert.Equal(meta.Aux, retryMeta.Aux)
+    enc.CommitParityIndex 0UL
+    Assert.True(enc.TryRenderWindowParityForStep(1UL, 1, Span retry, &retryMeta))
+    Assert.Equal(17us, retryMeta.Aux)
+
+[<Fact>]
+let ``cooling repair yields to new data and heartbeat then wakes on deadline`` () =
+    let tx, opener, clock = makeWithClock ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    add tx 40uy
+    tx.Flush()
+    tx.OnNack(0UL, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    openFrame opener frame |> ignore
+    let due = tx.NextRepairNs
+    Assert.True(due > clock.Time && due < Int64.MaxValue)
+    add tx 41uy
+    add tx 42uy
+    tx.Flush()
+    tx.OnNack(1UL, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    let newer, _ = openFrame opener frame
+    Assert.Equal(1UL, newer.StepId)
+    let mutable sawOrdinary = false
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        let meta, _ = openFrame opener frame
+        if meta.Type = CellType.Data && meta.StepId = 1UL && meta.Slot = 1uy then
+            sawOrdinary <- true
+            Assert.False(tx.LastRenderedWasRepair)
+    Assert.True(sawOrdinary)
+    clock.Time <- 1_050_000_000L
+    Assert.True(tx.HeartbeatDue)
+    Assert.True(tx.NextRepairNs <= due)
+    clock.Time <- due
+    tx.Prepare()
+    Assert.True(tx.RepairWaiting)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    let retry, _ = openFrame opener frame
+    Assert.Equal(0UL, retry.StepId)
+
+[<Fact>]
+let ``exhausted known parity skips a repaired original in the same render`` () =
+    let tx, opener = make ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    add tx 10uy
+    add tx 11uy
+    tx.Flush()
+    add tx 20uy
+    add tx 21uy
+    tx.Flush()
+    // Exhaust the one window's parity indices without consuming ordinary candidates.
+    let mutable exhausted = false
+    let mutable count = 0
+    while not exhausted && count < 49 do
+        exhausted <- tx.RenderFill(Span frame, 0us, 0UL, 16us, 0us) = CellType.Pad
+        openFrame opener frame |> ignore
+        count <- count + 1
+    Assert.True(exhausted)
+    // Complementary exact reports prove both slots of step 0 are in custody.
+    tx.OnNack(0UL, 1, 1, 1UL)
+    tx.OnNack(0UL, 1, 1, 2UL)
+    // A repair sends step 1 slot 0 before its queued original.
+    tx.OnNack(1UL, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    let repaired, _ = openFrame opener frame
+    Assert.Equal(1UL, repaired.StepId)
+    Assert.Equal(0uy, repaired.Slot)
+    for expected in 0 .. 1 do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        let meta, _ = openFrame opener frame
+        Assert.Equal(0UL, meta.StepId)
+        Assert.Equal(byte expected, meta.Slot)
+    // The exhausted parity has no missing slot; the following original is already
+    // repaired. One call must skip both and return the next useful original.
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    let next, _ = openFrame opener frame
+    Assert.Equal(CellType.Data, next.Type)
+    Assert.Equal(1UL, next.StepId)
+    Assert.Equal(1uy, next.Slot)
+
+[<Fact>]
+let ``window adaptive loss floor never exceeds configured rho maximum`` () =
+    let key = Array.init 32 byte
+    let send = KeyTable()
+    send.Install(0u, ReadOnlySpan key, 0UL)
+    let sealer = CellSealer(Direction.Up, 1024, send, NoHeaderMask())
+    let clock = Clock()
+    let encoder = WindowStepEncoder(1024, 16)
+    let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, encoder :> ICodecEncoder, sealer, 0.05, true, 0.0, 0.10, 0.0, 1.0, 1, 4, 128, clock, useWindowCodec = true)
+    tx.InitialGrant 16UL
+    add tx 7uy
+    tx.Flush()
+    tx.OnPeerErasure 32768us
+    Assert.InRange(tx.Rho, 0.0, 0.10)
+
+[<Fact>]
+let ``window rho descends above ceiling even with repeated nacks and respects sudden loss floor`` () =
+    let key = Array.init 32 byte
+    let send = KeyTable()
+    send.Install(0u, ReadOnlySpan key, 0UL)
+    let sealer = CellSealer(Direction.Up, 1024, send, NoHeaderMask())
+    let clock = Clock()
+    let encoder = WindowStepEncoder(1024, 16)
+    let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, encoder :> ICodecEncoder, sealer, 0.53, true, 0.0, 1.0, 0.0, 1.0, 1, 4, 128, clock, useWindowCodec = true)
+    tx.InitialGrant 16UL
+    add tx 7uy
+    tx.Flush()
+    let mutable prior = tx.Rho
+    for _ in 1 .. 13 do
+        tx.OnNack(0UL, 1, 1, 1UL)
+        tx.OnNack(0UL, 1, 1, 1UL)
+        tx.OnPeerErasure 0us
+        Assert.True(tx.Rho < prior, sprintf "rho did not decrease: %f -> %f" prior tx.Rho)
+        prior <- tx.Rho
+    Assert.InRange(tx.Rho, 0.279999, 0.280001)
+    tx.OnPeerErasure 32768us
+    Assert.True(tx.Rho >= 0.30, sprintf "loss floor not applied: %f" tx.Rho)

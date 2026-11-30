@@ -191,10 +191,10 @@ let ``no Collection attribute sits on a class that owns no tests`` () =
 
 [<Fact>]
 let ``the modules that drive the process-wide trace are in the serial collection`` () =
-    // Pin the three owners that touch the process-global trace. If a new module starts using it,
+    // Pin the owners that touch the process-global trace. If a new module starts using it,
     // adding it here is the deliberate step that keeps it out of parallel execution.
     let asm = System.Reflection.Assembly.GetExecutingAssembly()
-    for name in [ "Tbt.Tests.BridgeTests"; "Tbt.Tests.FlowReportLifecycleTests"; "Tbt.Tests.TraceLifecycleTests" ] do
+    for name in [ "Tbt.Tests.TraceBridgeTests"; "Tbt.Tests.FlowReportLifecycleTests"; "Tbt.Tests.TraceLifecycleTests"; "Tbt.Tests.UniqueRepairTests" ] do
         let t = asm.GetType name
         Assert.NotNull t
         let attrs = t.GetCustomAttributes(typeof<Xunit.CollectionAttribute>, false)

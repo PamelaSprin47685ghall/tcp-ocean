@@ -579,7 +579,7 @@ let ``X25519 and AEGIS-128L together still let client and server exchange a cell
 
 // ---- Microbenchmark (hot path: per-cell AEAD) ------------------------------
 
-[<Fact>]
+[<Fact(Explicit = true)>]
 let ``microbench: ChaCha8 vs ChaCha20 AEAD on a data-cell body`` () =
     let key = Array.init 32 (fun i -> byte (i * 5 + 1))
     let nonce = Array.init 12 (fun i -> byte i)

@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Tbt.Async/Tbt.Async.fsproj" />
     <Project Path="src/Tbt.Carrier/Tbt.Carrier.fsproj" />
+      <Project Path="src/Tbt.Carrier.Core/Tbt.Carrier.Core.fsproj" />
     <Project Path="src/Tbt.Cli/Tbt.Cli.fsproj" />
     <Project Path="src/Tbt.Codec/Tbt.Codec.fsproj" />
     <Project Path="src/Tbt.Contracts/Tbt.Contracts.fsproj" />
@@ -13,6 +14,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Tbt.Async.Tests/Tbt.Async.Tests.fsproj" />
+    <Project Path="tests/Tbt.Carrier.Tests/Tbt.Carrier.Tests.fsproj" />
     <Project Path="tests/Tbt.Tests/Tbt.Tests.fsproj" />
     <Project Path="tests/Tbt.Session.Tests/Tbt.Session.Tests.fsproj" />
   </Folder>

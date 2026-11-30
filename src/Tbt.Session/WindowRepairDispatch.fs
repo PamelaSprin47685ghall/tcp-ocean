@@ -1,34 +1,137 @@
 namespace Tbt.Session
 
 open System
+open System.Collections.Generic
+open System.Numerics
 
-/// Owner-thread repair dispatch. A candidate is removed only after the transport
-/// accepts it; a failed send leaves the exact same source pending for retry.
-/// Authentication and ACK validation are the caller's responsibility.
+/// Owner-thread repair scheduler. Each cooling slot has exactly one heap entry.
 [<Sealed>]
 type WindowRepairDispatch(maxSteps: int) =
-    let ledger = WindowRepairLedger(maxSteps)
+    let ready = WindowRepairLedger(maxSteps)
+    let tracked = Dictionary<uint64, uint16>(maxSteps)
+    let cooling = Dictionary<uint64, uint16>(maxSteps)
+    let cursors = Dictionary<uint64, int>(maxSteps)
+    let heap = ResizeArray<struct (int64 * uint64 * int)>()
+    let indices = Dictionary<struct (uint64 * int), int>()
     let mutable active = false
     let mutable activeStep = 0UL
     let mutable activeSlot = 0
     let mutable repeated = false
+    let mutable ack = 0UL
 
-    member _.Count = ledger.Count
-    member _.AckFloor = ledger.AckFloor
+    let key (struct (_, step, slot)) = struct (step, slot)
+    let swap a b =
+        let x = heap.[a]
+        let y = heap.[b]
+        heap.[a] <- y
+        heap.[b] <- x
+        indices.[key x] <- b
+        indices.[key y] <- a
+    let less a b =
+        let struct (da, sa, ia) = heap.[a]
+        let struct (db, sb, ib) = heap.[b]
+        da < db || (da = db && (sa < sb || (sa = sb && ia < ib)))
+    let up start =
+        let mutable i = start
+        let mutable moving = true
+        while i > 0 && moving do
+            let p = (i - 1) / 2
+            if less i p then
+                swap i p
+                i <- p
+            else moving <- false
+    let down start =
+        let mutable i = start
+        let mutable moving = true
+        while moving do
+            let l = i * 2 + 1
+            if l >= heap.Count then moving <- false
+            else
+                let r = l + 1
+                let child = if r < heap.Count && less r l then r else l
+                if less child i then
+                    swap child i
+                    i <- child
+                else moving <- false
+    let removeHeap index =
+        let last = heap.Count - 1
+        let removed = heap.[index]
+        indices.Remove(key removed) |> ignore
+        if index <> last then
+            let item = heap.[last]
+            heap.[index] <- item
+            indices.[key item] <- index
+        heap.RemoveAt last
+        if index < heap.Count then
+            if index > 0 && less index ((index - 1) / 2) then up index else down index
+    let addHeap due step slot =
+        let item = struct (due, step, slot)
+        let i = heap.Count
+        heap.Add item
+        indices.Add(struct (step, slot), i)
+        up i
+    let maskOf (table: Dictionary<uint64, uint16>) step =
+        match table.TryGetValue step with
+        | true, mask -> mask
+        | _ -> 0us
+    let setMask (table: Dictionary<uint64, uint16>) step mask =
+        if mask = 0us then table.Remove step |> ignore else table.[step] <- mask
+    let removeBits step bits =
+        ready.RemoveKnown(step, bits)
+        let old = maskOf cooling step
+        let removed = old &&& bits
+        for slot in 0 .. 15 do
+            if removed &&& (1us <<< slot) <> 0us then
+                let k = struct (step, slot)
+                match indices.TryGetValue k with
+                | true, i -> removeHeap i
+                | _ -> invalidOp "cooling heap invariant violated"
+        setMask cooling step (old &&& ~~~bits)
+        let remaining = maskOf tracked step &&& ~~~bits
+        setMask tracked step remaining
+        if remaining = 0us then cursors.Remove step |> ignore
+        if active && activeStep = step && bits &&& (1us <<< activeSlot) <> 0us then
+            active <- false
+            repeated <- false
 
-    /// False requires the caller to retain and retry the request.
+    member _.Count = tracked.Count
+    member _.TrackedCount = tracked.Count
+    member _.PendingCount =
+        let mutable n = 0
+        for mask in tracked.Values do n <- n + BitOperations.PopCount(uint32 mask)
+        n
+    member _.AckFloor = ack
+    member _.HasReady = ready.Count > 0
+    member _.HasHeld = active
+    member _.NextDeadlineNs =
+        if heap.Count = 0 then ValueNone
+        else
+            let struct (due, _, _) = heap.[0]
+            ValueSome due
+
+    /// Requests already cooling remain coalesced until their existing deadline.
     member _.TryRequest(step: uint64, missing: uint16) =
-        let accepted = ledger.TryRequest(step, missing)
-        if accepted && active && step = activeStep && missing &&& (1us <<< activeSlot) <> 0us then
-            repeated <- true
-        accepted
+        if step < ack || missing = 0us then false
+        elif not (tracked.ContainsKey step) && tracked.Count >= maxSteps then false
+        else
+            let fresh = missing &&& ~~~(maskOf cooling step)
+            if fresh <> 0us && not (ready.TryRequest(step, fresh)) then
+                invalidOp "ready capacity invariant violated"
+            tracked.[step] <- maskOf tracked step ||| missing
+            if active && activeStep = step && missing &&& (1us <<< activeSlot) <> 0us then
+                repeated <- true
+            true
 
-    /// Repeated calls before completion return the same candidate.
+    member _.RemoveKnown(step: uint64, known: uint16) = removeBits step known
+
     member _.TryBegin(step: byref<uint64>, slot: byref<int>) =
         if not active then
             let mutable s = 0UL
-            let mutable i = 0
-            if ledger.TryPeek(&s, &i) then
+            let mutable mask = 0us
+            if ready.TryPeekStepAndMask(&s, &mask) then
+                let cursor = match cursors.TryGetValue s with true, i -> i | _ -> 0
+                let shifted = uint32 mask >>> cursor
+                let i = if shifted <> 0u then cursor + BitOperations.TrailingZeroCount shifted else BitOperations.TrailingZeroCount(uint32 mask)
                 activeStep <- s
                 activeSlot <- i
                 active <- true
@@ -37,39 +140,65 @@ type WindowRepairDispatch(maxSteps: int) =
             slot <- activeSlot
         active
 
-    /// A failed submission does not consume the candidate. The caller must
-    /// rebuild and reseal any retried frame with a fresh transport counter.
-    member _.Complete(accepted: bool) =
+    /// An accepted repair cools; a refused repair retains the exact held candidate.
+    member _.Complete(accepted: bool, nowNs: int64, cooldownNs: int64) =
         if not active then false
         elif not accepted then true
         else
-            let removed =
-                if repeated then
-                    repeated <- false
-                    true
-                else ledger.Sent(activeStep, activeSlot)
+            let step = activeStep
+            let slot = activeSlot
+            let bit = 1us <<< slot
+            if not (ready.Sent(step, slot)) then invalidOp "held repair invariant violated"
+            cursors.[step] <- (slot + 1) % 16
             active <- false
-            removed
-
-    /// The peer proved this step decoded, so it is no longer a repair target. Dropping a
-    /// held candidate here keeps an already-delivered step from occupying the single slot
-    /// while a real hole at a later step waits.
-    member _.CancelStep(step: uint64) =
-        ledger.RemoveStep step
-        if active && activeStep = step then
-            active <- false
+            let retry = repeated
             repeated <- false
-
-    /// ACK is exclusive, authenticated and bounded by the sender's frontier.
-    /// An ACK invalidates a held candidate if the peer already has that step.
-    member _.AdvanceAck(exclusiveStep: uint64) =
-        if not (ledger.AdvanceAck exclusiveStep) then false
-        else
-            if active && activeStep < exclusiveStep then
-                active <- false
-                repeated <- false
+            if cooldownNs > 0L then
+                let due = if nowNs > Int64.MaxValue - cooldownNs then Int64.MaxValue else nowNs + cooldownNs
+                cooling.[step] <- maskOf cooling step ||| bit
+                addHeap due step slot
+            elif retry then
+                if not (ready.TryRequest(step, bit)) then invalidOp "ready capacity invariant violated"
+            else
+                let remaining = maskOf tracked step &&& ~~~bit
+                setMask tracked step remaining
+                if remaining = 0us then cursors.Remove step |> ignore
             true
 
+    member this.Complete(accepted: bool) = this.Complete(accepted, 0L, 0L)
+
+    member _.PromoteDue(nowNs: int64) =
+        let mutable go = true
+        while go && heap.Count > 0 do
+            let struct (due, step, slot) = heap.[0]
+            if due > nowNs then go <- false
+            else
+                removeHeap 0
+                let bit = 1us <<< slot
+                setMask cooling step (maskOf cooling step &&& ~~~bit)
+                if not (ready.TryRequest(step, bit)) then invalidOp "ready capacity invariant violated"
+
+    member _.CancelStep(step: uint64) = removeBits step UInt16.MaxValue
+
+    member _.AdvanceAck(exclusiveStep: uint64) =
+        if exclusiveStep < ack then false
+        else
+            let old = ResizeArray<uint64>()
+            for step in tracked.Keys do
+                if step < exclusiveStep then old.Add step
+            for step in old do removeBits step UInt16.MaxValue
+            ack <- exclusiveStep
+            ready.AdvanceAck exclusiveStep
+
+    member _.Clear() =
+        let old = ResizeArray<uint64>(tracked.Keys)
+        for step in old do removeBits step UInt16.MaxValue
+
     member _.CanReleaseThrough(exclusiveStep: uint64) =
-        ledger.CanReleaseThrough exclusiveStep
-        && (not active || activeStep >= exclusiveStep / 4UL * 4UL)
+        if exclusiveStep > ack then false
+        else
+            let boundary = exclusiveStep / 4UL * 4UL
+            let mutable safe = true
+            for step in tracked.Keys do
+                if step < boundary then safe <- false
+            safe

@@ -42,7 +42,16 @@ let private admission (maxPaths: int) =
 
 let private decide (adm: JoinAdmission) (frame: byte[]) (closing: bool) =
     match tryJoin clientParams.Keys.PathKey (ReadOnlySpan frame) with
-    | ValueSome r -> adm.Decide(ReadOnlySpan frame, r, 0, false, closing)
+    | ValueSome r ->
+        let before = Array.copy frame
+        try adm.Decide(ReadOnlySpan frame, r, 0, false, closing)
+        with ex ->
+            raise (InvalidOperationException(
+                sprintf "JOIN decision failed: frame length=%d; unchanged=%b; header=%s; trailer=%s; wrapper lengths=%d/%d"
+                    frame.Length (before = frame)
+                    (Convert.ToHexString(frame.AsSpan(0, min 5 frame.Length)))
+                    (Convert.ToHexString(frame.AsSpan(max 0 (frame.Length - 2))))
+                    Bootstrap.Header.Length Bootstrap.Trailer.Length, ex))
     | ValueNone -> failwith "the test frame must authenticate against these keys"
 
 [<Fact>]

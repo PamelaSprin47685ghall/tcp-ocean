@@ -695,6 +695,8 @@ type private HealthStubPath(id: uint16, initialUnsent: int, initialHealth: PathH
     member val Unsent = initialUnsent with get, set
     member val HealthState = initialHealth with get, set
     member val Frames = 0 with get, set
+    member val Block = false with get, set
+    member val RefuseBegin = false with get, set
     interface IPath with
         member _.PathId with get () = pathId and set v = pathId <- v
         member _.FrameLength with get () = frameLength and set v = frameLength <- v
@@ -704,15 +706,115 @@ type private HealthStubPath(id: uint16, initialUnsent: int, initialHealth: PathH
         member _.Watch(_, _) = ()
         member _.Receive(_) = ()
         member p.UnsentBytes = p.Unsent
-        member _.CanBeginFrame = true
+        member p.CanBeginFrame = not p.Block
         member p.TryBeginFrame(frame: byref<Span<byte>>) =
-            frame <- Span(buf, 0, frameLength)
-            true
+            if p.Block || p.RefuseBegin then false
+            else
+                frame <- Span(buf, 0, frameLength)
+                true
         member p.CommitFrame() = p.Frames <- p.Frames + 1
         member _.Close() = ()
     interface IPathHealth with
         member p.Health = p.HealthState
         member _.RefreshHealth(_, _) = ()
+
+let private classVerdict (carrier: SessionCarrier) id =
+    carrier.SnapshotClass()
+    |> Array.find (fun struct (pathId, _) -> pathId = id)
+    |> fun struct (_, verdict) -> verdict
+
+let private sampledHealth timestamp rate =
+    { PathHealth.unknown with
+        SampledNs = timestamp; DeliveryRate = rate; Valid = true; RateValid = true }
+
+[<Fact>]
+let ``path classification counts only increasing nonzero observations independently`` () =
+    let pair = Pair(SessionConfig.defaults, 2, 0.0, 91)
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone))
+    let a = HealthStubPath(0us, 0, sampledHealth 10L 100_000L)
+    let b = HealthStubPath(1us, 0, sampledHealth 10L 100_000L)
+    carrier.AddPath a
+    carrier.AddPath b
+    for timestamp in [| 10L; 9L; 0L; 10L |] do
+        a.HealthState <- sampledHealth timestamp 900_000L
+        carrier.RefreshHealthNow()
+    Assert.Equal(PathKind.Unknown, (classVerdict carrier 0us).Kind)
+    Assert.Equal(PathKind.Unknown, (classVerdict carrier 1us).Kind)
+    for timestamp in [| 11L; 12L; 13L |] do
+        a.HealthState <- sampledHealth timestamp 100_000L
+        carrier.RefreshHealthNow()
+    let verdict = classVerdict carrier 0us
+    Assert.Equal(PathKind.Policed, verdict.Kind)
+    Assert.Equal(100_000L, verdict.CapBps)
+    Assert.Equal(PathKind.Unknown, (classVerdict carrier 1us).Kind)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``path replacement starts fresh and a refused replacement preserves incumbent evidence`` () =
+    let pair = Pair(SessionConfig.defaults, 2, 0.0, 92)
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone))
+    let original = HealthStubPath(1us, 0, sampledHealth 10L 100_000L)
+    carrier.AddPath original
+    for timestamp in [| 11L; 12L; 13L |] do
+        original.HealthState <- sampledHealth timestamp 100_000L
+        carrier.RefreshHealthNow()
+    Assert.Equal(PathKind.Policed, (classVerdict carrier 1us).Kind)
+    let replacement = HealthStubPath(1us, 0, sampledHealth 14L 100_000L)
+    Assert.True(carrier.ReplacePathOnOwner replacement)
+    Assert.Equal(PathKind.Unknown, (classVerdict carrier 1us).Kind)
+    for timestamp in [| 15L; 16L; 17L |] do
+        replacement.HealthState <- sampledHealth timestamp 100_000L
+        carrier.RefreshHealthNow()
+    Assert.Equal(PathKind.Policed, (classVerdict carrier 1us).Kind)
+    Assert.True(pair.Client.BeginPathClose(1us, 1uy))
+    let refused = HealthStubPath(1us, 0, sampledHealth 18L 100_000L)
+    Assert.False(carrier.ReplacePathOnOwner refused)
+    carrier.RefreshHealthNow()
+    Assert.Equal(PathKind.Policed, (classVerdict carrier 1us).Kind)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``removed path observations do not survive readdition or carrier close`` () =
+    let pair = Pair(SessionConfig.defaults, 1, 0.0, 93)
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone))
+    let path = HealthStubPath(0us, 0, sampledHealth 10L 100_000L)
+    carrier.AddPath path
+    for timestamp in [| 11L; 12L; 13L |] do
+        path.HealthState <- sampledHealth timestamp 100_000L
+        carrier.RefreshHealthNow()
+    Assert.Equal(PathKind.Policed, (classVerdict carrier 0us).Kind)
+    carrier.RemovePath 0us
+    Assert.Empty(carrier.SnapshotClass())
+    path.HealthState <- sampledHealth 14L 100_000L
+    carrier.AddPath path
+    Assert.Equal(PathKind.Unknown, (classVerdict carrier 0us).Kind)
+    carrier.CloseNow()
+    Assert.Empty(carrier.SnapshotClass())
+
+[<Fact>]
+let ``weighted credit survives a temporarily blocked path`` () =
+    let pair = Pair(SessionConfig.defaults, 2, 0.0, 81)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 40_000 5uy), false) |> ignore
+    pair.Client.Flush()
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone))
+    let health =
+        { PathHealth.unknown with
+            SampledNs = 1L; CaState = 0uy; RttUs = 114_000u; MinRttUs = 113_000u
+            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; Valid = true; RateValid = true }
+    let fast = HealthStubPath(0us, 1_000_000, health)
+    let slow = HealthStubPath(1us, 0, { health with DeliveryRate = 100_000L })
+    slow.Block <- true
+    carrier.AddPath fast
+    carrier.AddPath slow
+    carrier.RefreshHealthNow()
+    for _ in 1 .. 4 do
+        Assert.Equal(0, carrier.WriteBatch 1)
+    Assert.Equal(0, slow.Frames)
+    slow.Block <- false
+    Assert.Equal(1, carrier.WriteBatch 1)
+    Assert.Equal(1, slow.Frames)
 
 [<Fact>]
 let ``health-aware writeBatch skips TCP_CA_Loss paths even at unsent=0 and falls back when all are degraded`` () =
@@ -726,11 +828,11 @@ let ``health-aware writeBatch skips TCP_CA_Loss paths even at unsent=0 and falls
     let lossHealth =
         { PathHealth.unknown with
             SampledNs = 1L; CaState = 4uy; RttUs = 250_000u; MinRttUs = 113_000u
-            CwndBytes = 14480u; DeliveryRate = 100_000L; RetransRate = 0.30; Valid = true }
+            CwndBytes = 14480u; DeliveryRate = 100_000L; RetransRate = 0.30; Valid = true; RateValid = true }
     let goodHealth =
         { PathHealth.unknown with
             SampledNs = 1L; CaState = 0uy; RttUs = 114_000u; MinRttUs = 113_000u
-            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; RetransRate = 0.01; Valid = true }
+            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; RetransRate = 0.01; Valid = true; RateValid = true }
     // Path 0 is stuck in TCP_CA_Loss with SIOCOUTQNSD=0 (the classic RTO trap).
     let rtoPath = HealthStubPath(0us, 0, lossHealth)
     let okPath = HealthStubPath(1us, 0, goodHealth)
@@ -766,7 +868,7 @@ let ``a round with nothing sent asks for a bounded backoff instead of spinning``
     let healthy =
         { PathHealth.unknown with
             SampledNs = 1L; CaState = 0uy; RttUs = 113_000u; MinRttUs = 113_000u
-            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; Valid = true }
+            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; Valid = true; RateValid = true }
     // Unsent far above both write gates: WriteGate admits nothing on either path.
     let a = HealthStubPath(0us, 1_000_000, healthy)
     let b = HealthStubPath(1us, 1_000_000, healthy)
@@ -796,7 +898,7 @@ let ``health-aware writeBatch never starves SACK Recovery paths and never freeze
     let recoveryHealth =
         { PathHealth.unknown with
             SampledNs = 1L; CaState = 3uy; RttUs = 180_000u; MinRttUs = 113_000u
-            CwndBytes = 29_000u; DeliveryRate = 1_500_000L; RetransRate = 0.24; Valid = true }
+            CwndBytes = 29_000u; DeliveryRate = 1_500_000L; RetransRate = 0.24; Valid = true; RateValid = true }
     let a = HealthStubPath(0us, 0, recoveryHealth)
     let b = HealthStubPath(1us, 0, recoveryHealth)
     carrier.AddPath a
@@ -817,6 +919,157 @@ let ``health-aware writeBatch never starves SACK Recovery paths and never freeze
     Assert.True(a.Frames + b.Frames > before, "an all-RTO link must still make progress")
 
 [<Fact>]
+let ``cached begin refusals do not bypass health skips in later rounds`` () =
+    let pair = Pair(SessionConfig.defaults, 6, 0.0, 95)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 40_000 7uy), false) |> ignore
+    pair.Client.Flush()
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone), minActivePaths = 4)
+    let healthy =
+        { PathHealth.unknown with
+            SampledNs = 1L; CaState = 0uy; RttUs = 113_000u; MinRttUs = 113_000u
+            CwndBytes = 131_072u; Valid = true; RateValid = false }
+    let degraded = { healthy with CaState = 4uy }
+    let paths = Array.init 6 (fun i -> HealthStubPath(uint16 i, 0, if i = 0 then healthy else degraded))
+    // Nonzero unsent enables pass 2. It exhausts the health-skip budget and causes
+    // fresh refusals on degraded paths, which remain cached into the next round.
+    paths.[0].Unsent <- 1
+    for i in 1 .. 5 do paths.[i].Block <- true
+    for path in paths do carrier.AddPath path
+    carrier.RefreshHealthNow()
+    Assert.True(carrier.WriteBatch 16 > 0)
+    Assert.True(paths.[0].Frames > 1, "the healthy path must keep making progress")
+    Assert.Equal(4, carrier.ActivePathTarget)
+    let healthSkips =
+        carrier.Describe().Split(' ')
+        |> Array.find (fun part -> part.StartsWith("hskip="))
+        |> fun part -> Int64.Parse(part.Substring("hskip=".Length))
+    Assert.True(healthSkips >= 12L, sprintf "later rounds bypassed health skips: %d" healthSkips)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``full active rings expand to writable spare paths`` () =
+    let pair = Pair(SessionConfig.defaults, 4, 0.0, 86)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 40_000 7uy), false) |> ignore
+    pair.Client.Flush()
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone), minActivePaths = 2)
+    let paths = Array.init 4 (fun i -> HealthStubPath(uint16 i, 0, PathHealth.unknown))
+    paths.[0].Block <- true
+    paths.[1].Block <- true
+    for path in paths do carrier.AddPath path
+    Assert.True(carrier.WriteBatch 8 > 0)
+    Assert.True(carrier.ActivePathTarget > 2)
+    Assert.True(paths.[2].Frames + paths.[3].Frames > 0)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``begin refusal after admission expands a fully blocked active set`` () =
+    let pair = Pair(SessionConfig.defaults, 4, 0.0, 87)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 40_000 7uy), false) |> ignore
+    pair.Client.Flush()
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone), minActivePaths = 2)
+    let paths = Array.init 4 (fun i -> HealthStubPath(uint16 i, 0, PathHealth.unknown))
+    paths.[0].RefuseBegin <- true
+    paths.[1].RefuseBegin <- true
+    for path in paths do carrier.AddPath path
+    Assert.True(carrier.WriteBatch 8 > 0)
+    Assert.True(carrier.ActivePathTarget > 2)
+    Assert.True(paths.[2].Frames + paths.[3].Frames > 0)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``one full active ring does not expand when another can send`` () =
+    let pair = Pair(SessionConfig.defaults, 4, 0.0, 88)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 40_000 7uy), false) |> ignore
+    pair.Client.Flush()
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone), minActivePaths = 2)
+    let paths = Array.init 4 (fun i -> HealthStubPath(uint16 i, 0, PathHealth.unknown))
+    paths.[0].Block <- true
+    for path in paths do carrier.AddPath path
+    Assert.True(carrier.WriteBatch 1 > 0)
+    Assert.Equal(2, carrier.ActivePathTarget)
+    Assert.Equal(0, paths.[2].Frames + paths.[3].Frames)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``all full rings yield with bounded backoff after expansion`` () =
+    let pair = Pair(SessionConfig.defaults, 4, 0.0, 89)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 40_000 7uy), false) |> ignore
+    pair.Client.Flush()
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone), minActivePaths = 2)
+    let paths = Array.init 4 (fun i -> HealthStubPath(uint16 i, 0, PathHealth.unknown))
+    for path in paths do
+        path.Block <- true
+        carrier.AddPath path
+    Assert.Equal(0, carrier.WriteBatch 8)
+    Assert.True(carrier.ActivePathTarget > 2)
+    let delay = carrier.WaitUs()
+    Assert.True(delay > 0 && delay <= 5_000, sprintf "WaitUs %d" delay)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``idle session does not expand full rings`` () =
+    let pair = Pair(SessionConfig.defaults, 4, 0.0, 90)
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone), minActivePaths = 2)
+    let paths = Array.init 4 (fun i -> HealthStubPath(uint16 i, 0, PathHealth.unknown))
+    for path in paths do
+        path.Block <- true
+        carrier.AddPath path
+    Assert.Equal(0, carrier.WriteBatch 8)
+    Assert.Equal(2, carrier.ActivePathTarget)
+    carrier.CloseNow()
+
+[<Fact>]
+let ``credit ineligible path is not evidence that all active rings are full`` () =
+    let pair = Pair(SessionConfig.defaults, 4, 0.0, 94)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 40_000 7uy), false) |> ignore
+    pair.Client.Flush()
+    let carrier = SessionCarrier(pair.Client, FlowBridge(ValueNone), minActivePaths = 2)
+    let health =
+        { PathHealth.unknown with
+            SampledNs = 1L; CaState = 0uy; RttUs = 113_000u; MinRttUs = 113_000u
+            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; Valid = true; RateValid = true }
+    let paths = Array.init 4 (fun i -> HealthStubPath(uint16 i, 0, health))
+    paths.[0].Block <- true
+    paths.[1].Block <- true
+    // Ranking uses RTT as well as rate. Keep the slow-credit path ahead of the
+    // writable spares, while path 0 supplies the maximum rate for weighting.
+    paths.[1].HealthState <- { health with RttUs = 100_000u; DeliveryRate = 100_000L }
+    paths.[2].HealthState <- { health with RttUs = 200_000u }
+    paths.[3].HealthState <- { health with RttUs = 200_000u }
+    for path in paths do carrier.AddPath path
+    carrier.RefreshHealthNow()
+    for _ in 1 .. 3 do
+        Assert.Equal(0, carrier.WriteBatch 1)
+        Assert.Equal(2, carrier.ActivePathTarget)
+        Assert.Equal(0, paths.[2].Frames + paths.[3].Frames)
+    // Three quarter-frame quanta cannot cover a frame. Unblock the slow
+    // active path before its fourth quantum; integer rounding may require a
+    // fifth pass before it has enough credit to send.
+    paths.[1].Block <- false
+    let fourth = carrier.WriteBatch 1
+    let expectedFourth = if pair.Client.FrameLength % 4 = 0 then 1 else 0
+    Assert.Equal(expectedFourth, fourth)
+    Assert.Equal(2, carrier.ActivePathTarget)
+    Assert.Equal(0, paths.[2].Frames + paths.[3].Frames)
+    if expectedFourth = 0 then Assert.Equal(1, carrier.WriteBatch 1)
+    Assert.Equal(1, paths.[1].Frames)
+    Assert.Equal(2, carrier.ActivePathTarget)
+    Assert.Equal(0, paths.[2].Frames + paths.[3].Frames)
+    carrier.CloseNow()
+
+[<Fact>]
 let ``elastic active working set holds at 32 when healthy and expands when pass 1 saturates`` () =
     let pair = Pair(SessionConfig.defaults, 48, 0.0, 82)
     let mutable slot1 = -1
@@ -831,7 +1084,7 @@ let ``elastic active working set holds at 32 when healthy and expands when pass 
     let goodHealth =
         { PathHealth.unknown with
             SampledNs = 1L; CaState = 0uy; RttUs = 113_000u; MinRttUs = 112_000u
-            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; RetransRate = 0.01; Valid = true }
+            CwndBytes = 131_072u; DeliveryRate = 2_000_000L; RetransRate = 0.01; Valid = true; RateValid = true }
     let stubs = Array.init 48 (fun i -> HealthStubPath(uint16 i, 0, goodHealth))
     for st in stubs do carrier.AddPath st
     carrier.RefreshHealthNow()

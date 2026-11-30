@@ -30,6 +30,7 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
     let mutable healthSampled = false
     let mutable previousSegsOut = -1L
     let mutable previousRetrans = -1L
+    let mutable previousBytesAcked = -1L
 
     let returnBuffers (returnRx: bool) =
         if returnRx then
@@ -71,9 +72,22 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
                         let retransmitted = float (max 0L (info.TotalRetrans - previousRetrans))
                         min 1.0 (max 0.0 (retransmitted / sent))
                     else 0.0
+                // RateValid: distinguish fresh rate evidence from the kernel's
+                // held DeliveryRate copied into a stale sample. The first sample
+                // counts as valid so cold-start paths can measure; after that,
+                // BytesAcked must have advanced and the interval must not be
+                // application-limited. Kernels without BytesAcked (-1) fall back
+                // to requiring non-app-limited and a positive rate.
+                let ackedAdvanced = previousBytesAcked >= 0L && info.BytesAcked > previousBytesAcked
+                let firstSample = previousBytesAcked < 0L
+                let notAppLimited = info.AppLimited = 0L
+                let rateValid =
+                    if info.BytesAcked < 0L then notAppLimited && info.DeliveryRate > 0L
+                    else (ackedAdvanced || firstSample) && notAppLimited
                 previousSegsOut <- info.SegsOut
                 previousRetrans <- info.TotalRetrans
-                health <- PathHealth.ofInfo nowNs info rate
+                previousBytesAcked <- info.BytesAcked
+                health <- PathHealth.ofInfo nowNs info rate rateValid
                 healthSampled <- true
             | ValueNone -> ()
 

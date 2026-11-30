@@ -11,6 +11,14 @@ type WindowRxGapTracker() =
     let mutable since = 0L
     let mutable lastNow = 0L
     let mutable timing = false
+    /// Adaptive reorder tolerance in nanoseconds. Injected by RxHalf from the learned
+    /// cross-path arrival spread; defaults to the historical fixed 5 ms debounce so an
+    /// unset instance behaves exactly as before.
+    let mutable reoTolNs = 5_000_000L
+
+    /// Set the reorder tolerance used by TryRange. Clamped to [1ms, 50ms] so a broken
+    /// estimate cannot freeze loss detection or disable the debounce entirely.
+    member _.ReorderToleranceNs with set v = reoTolNs <- max 1_000_000L (min 50_000_000L v)
 
     member _.SeenEnd = seenEnd
     member _.Frontier = frontier
@@ -65,7 +73,7 @@ type WindowRxGapTracker() =
             // gap only delayed the repair until data ran out. A 4-step cap held repair
             // throughput to ~200 steps/s (4 steps / 20 ms), i.e. ~37 Mbit/s on a single
             // flow regardless of RTT, which is exactly the plateau seen on lossy links.
-            elif seenEnd - frontier < 66UL && nowNs - since < 5_000_000L then false
+            elif seenEnd - frontier < 66UL && nowNs - since < reoTolNs then false
             else
                 span <- int (min (uint64 Tbt.Wire.WinAck.NackSpanWindow) (seenEnd - frontier))
                 true

@@ -30,6 +30,7 @@
     <Compile Include="../Tbt.Tests/ControlTests.fs" Link="ControlTests.fs" />
     <Compile Include="../Tbt.Tests/CliTests.fs" Link="CliTests.fs" />
     <Compile Include="../Tbt.Tests/BridgeTests.fs" Link="BridgeTests.fs" />
+    <Compile Include="../Tbt.Tests/TraceBridgeTests.fs" Link="TraceBridgeTests.fs" />
     <Compile Include="../Tbt.Tests/FlowReportLifecycleTests.fs" Link="FlowReportLifecycleTests.fs" />
     <Compile Include="../Tbt.Tests/TraceLogTests.fs" Link="TraceLogTests.fs" />
     <Compile Include="../Tbt.Tests/TraceLifecycleTests.fs" Link="TraceLifecycleTests.fs" />
@@ -61,6 +62,7 @@
     <ProjectReference Include="../../src/Tbt.Crypto/Tbt.Crypto.fsproj" />
     <ProjectReference Include="../../src/Tbt.Session/Tbt.Session.fsproj" />
     <ProjectReference Include="../../src/Tbt.Carrier/Tbt.Carrier.fsproj" />
+      <ProjectReference Include="../../src/Tbt.Carrier.Core/Tbt.Carrier.Core.fsproj" />
     <ProjectReference Include="../../src/Tbt.Cli/Tbt.Cli.fsproj" />
     <ProjectReference Include="../../src/Tbt.Async/Tbt.Async.fsproj" />
   </ItemGroup>

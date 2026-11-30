@@ -112,12 +112,19 @@ let ``window geometry stays inside the receiver budget and never feeds a legacy 
     // 1448-byte symbols: 128 windows (512 steps) fit in 16 MiB, so the configured 1024 is capped.
     Assert.Equal(512, WindowGeometry.stepsFor 1448 1024)
     // A large MSS shrinks the window instead of allocating past the budget.
-    Assert.Equal(116, WindowGeometry.stepsFor 9000 1024)
-    Assert.True(int64 (WindowGeometry.stepsFor 9000 1024) / 4L * 64L * 9000L <= (16L <<< 20))
-    // The configured span still binds when it is smaller.
+    Assert.Equal(112, WindowGeometry.stepsFor 9000 1024)
+    let reserved s = int64 (WindowGeometry.stepsFor s 1024 / 4) * (512L + 65L * int64 s)
+    Assert.True(reserved 9000 <= (16L <<< 20))
+    // The configured span still binds when it is smaller, rounded down to whole windows.
     Assert.Equal(64, WindowGeometry.stepsFor 1448 64)
-    // Symbols that cannot hold four windows are refused, not silently over-allocated.
-    Assert.Throws<ArgumentException>(fun () -> WindowGeometry.stepsFor 200_000 1024 |> ignore) |> ignore
+    Assert.Equal(64, WindowGeometry.stepsFor 1448 65)
+    Assert.Equal(16, WindowGeometry.stepsFor 1448 0)
+    Assert.Equal(16, WindowGeometry.stepsFor 64519 1024)
+    Assert.True(reserved 64519 <= (16L <<< 20))
+    // Four windows just exceed the cap at this size; non-positive sizes are invalid too.
+    Assert.Throws<ArgumentException>(fun () -> WindowGeometry.stepsFor 64520 1024 |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> WindowGeometry.stepsFor 0 1024 |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> WindowGeometry.stepsFor -1 1024 |> ignore) |> ignore
 
 [<Fact>]
 let ``bounded options reject values outside the declared range`` () =
@@ -345,18 +352,18 @@ let ``server exits promptly on SIGTERM and logs graceful shutdown`` () =
         // Consume both streams on their own readers; a full pipe would block the child
         // before it ever reached the shutdown path we are measuring.
         let lines = ConcurrentQueue<string>()
-        p.OutputDataReceived.Add(fun e -> if not (isNull e.Data) then lines.Enqueue e.Data)
-        p.ErrorDataReceived.Add(fun e -> if not (isNull e.Data) then lines.Enqueue e.Data)
+        use ready = new ManualResetEventSlim(false)
+        let recordLine (line: string) =
+            if not (isNull line) then
+                lines.Enqueue line
+                if line.Contains "server on" then ready.Set()
+        p.OutputDataReceived.Add(fun e -> recordLine e.Data)
+        p.ErrorDataReceived.Add(fun e -> recordLine e.Data)
         p.BeginOutputReadLine()
         p.BeginErrorReadLine()
         let logText () = String.concat "\n" (lines.ToArray())
-        let sawServerOn = ref false
-        let ready = Stopwatch.StartNew()
-        while not sawServerOn.Value && ready.Elapsed.TotalMilliseconds < 10_000.0 do
-            if lines |> Seq.exists (fun l -> l.Contains "server on") then sawServerOn.Value <- true
-            else Thread.Sleep 20
         try
-            Assert.True(sawServerOn.Value, "server never printed 'server on': " + logText ())
+            Assert.True(ready.Wait(10_000), "server never printed 'server on': " + logText ())
             // SIGTERM, not Kill(): the whole point is the cooperative, wake-driven drain.
             use killer = Process.Start(ProcessStartInfo("/bin/kill", sprintf "-TERM %d" p.Id))
             Assert.True(killer.WaitForExit(5000), "kill -TERM did not return")

@@ -57,16 +57,27 @@ type WindowRxProgress(maxSteps: int) =
 
     /// Invoke after the owner has delivered all newly decoded sources to FlowTable.
     /// Only contiguous complete steps advance; custody waits for references to clear.
-    member _.Advance() =
+    member internal _.PreviewAdvance() =
+        let mutable nextDecoded = decoded
+        let mutable nextCustody = custody
         let mutable advancing = true
-        while advancing && decoded <> UInt64.MaxValue do
-            match steps.TryGetValue decoded with
-            | true, struct (used, known, _) when uint32 known = (1u <<< used) - 1u -> decoded <- decoded + 1UL
+        while advancing && nextDecoded <> UInt64.MaxValue do
+            match steps.TryGetValue nextDecoded with
+            | true, struct (used, known, _) when uint32 known = (1u <<< used) - 1u -> nextDecoded <- nextDecoded + 1UL
             | _ -> advancing <- false
         advancing <- true
-        while advancing && custody < decoded do
-            match steps.TryGetValue custody with
-            | true, struct (_, _, 0) ->
-                steps.Remove custody |> ignore
-                custody <- custody + 1UL
+        while advancing && nextCustody < nextDecoded do
+            match steps.TryGetValue nextCustody with
+            | true, struct (_, _, 0) -> nextCustody <- nextCustody + 1UL
             | _ -> advancing <- false
+        struct (nextDecoded, nextCustody)
+
+    member internal _.CommitAdvance(nextDecoded: uint64, nextCustody: uint64) =
+        while custody < nextCustody do
+            steps.Remove custody |> ignore
+            custody <- custody + 1UL
+        decoded <- nextDecoded
+
+    member this.Advance() =
+        let struct (nextDecoded, nextCustody) = this.PreviewAdvance()
+        this.CommitAdvance(nextDecoded, nextCustody)

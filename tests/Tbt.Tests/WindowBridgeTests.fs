@@ -355,22 +355,59 @@ let ``window xor encode is cheaper and smaller than a dense gf16 row for the sam
     let count = 64
     let src = Array.init count (fun i -> fill size (i + 1))
     let mask = WindowCodec.coefficients count 4 99UL
-    let rounds = 40
-    let watch = Stopwatch.StartNew()
+    
+    // Warmup: eliminate JIT compilation cost from measurement
+    let warmupRounds = 5
     let mutable acc = 0
-    for _ = 1 to rounds do
+    for _ = 1 to warmupRounds do
         let encoded = WindowCodec.encode src mask
         acc <- acc + int encoded.[0]
-    let windowTicks = watch.ElapsedTicks
-    watch.Restart()
-    let dst = Array.zeroCreate size
-    for _ = 1 to rounds do
-        Array.Clear dst
+        let dst = Array.zeroCreate size
         for i = 0 to count - 1 do
             Gf16.mulAddInto 7uy (ReadOnlySpan src.[i]) (Span dst)
         acc <- acc + int dst.[0]
-    let gf16Ticks = watch.ElapsedTicks
-    Assert.True(windowTicks * 2L < gf16Ticks, sprintf "window %d gf16 %d" windowTicks gf16Ticks)
+    
+    // Measurement: use enough rounds that JIT/alloc noise becomes negligible
+    let rounds = 2000
+    let repetitions = 3
+    let windowResults = ResizeArray<int64>()
+    let gf16Results = ResizeArray<int64>()
+    
+    // Interleave measurements to reduce systematic bias
+    for rep = 1 to repetitions do
+        // Measure window path
+        let watch = Stopwatch.StartNew()
+        for _ = 1 to rounds do
+            let encoded = WindowCodec.encode src mask
+            acc <- acc + int encoded.[0]
+        watch.Stop()
+        windowResults.Add(watch.ElapsedTicks)
+        
+        // Measure gf16 path
+        watch.Restart()
+        let dst = Array.zeroCreate size
+        for _ = 1 to rounds do
+            Array.Clear dst
+            for i = 0 to count - 1 do
+                Gf16.mulAddInto 7uy (ReadOnlySpan src.[i]) (Span dst)
+            acc <- acc + int dst.[0]
+        watch.Stop()
+        gf16Results.Add(watch.ElapsedTicks)
+    
+    // Use median to reduce noise sensitivity
+    let median (arr: ResizeArray<int64>) = 
+        let sorted = arr |> Seq.sort |> Seq.toArray
+        sorted.[sorted.Length / 2]
+    
+    let windowMedian = median windowResults
+    let gf16Median = median gf16Results
+    
+    // Per-byte throughput assertion: window should be significantly cheaper
+    // With proper warmup and enough rounds, the ratio should be stable
+    Assert.True(windowMedian * 2L < gf16Median, 
+        sprintf "window %d gf16 %d (medians of %d reps x %d rounds)" windowMedian gf16Median repetitions rounds)
+    
+    // Memory bounds remain unchanged
     let pool = WindowCodec.WindowCodecPool(size, 4, WindowCodec.WindowSessionCodec.MaxDecoderBytes)
     Assert.True(pool.TryOpen(0UL, count))
     Assert.True(pool.AllocatedBytes < (16L <<< 20))

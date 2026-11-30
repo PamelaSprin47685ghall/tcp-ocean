@@ -4,11 +4,44 @@ open System
 open Tbt.Contracts
 open Tbt.Wire
 
+/// Immutable, bounded owner-thread diagnostic for one active step generation.
+[<Struct>]
+type TxCauseStep =
+    { Step: uint64
+      Used: int
+      FirstDataMask: uint16
+      RepairEverMask: uint16
+      PeerKnownMask: uint16 }
+
+/// Latest window-control input and session-cumulative decision counts, read on the owner thread.
+[<Struct>]
+type RhoControlSnapshot =
+    { Rounds: int64
+      Mean: float
+      P95: float
+      PeerErasure: float
+      LossBase: float
+      Holes: float
+      Reports: float
+      Floor: float
+      Limit: float
+      LastBranch: int
+      BranchCounts: int64[]
+      PreciseLanes: int64
+      OtherLanes: int64
+      UnknownLanes: int64
+      /// Sustained-queueing discriminator: 0.0 = no queueing evidence, 1.0 = full queueing.
+      /// Computed from consecutive rounds of elevated rttRatio; bursty repair-driven
+      /// inflation does not trigger it. Used to dampen the erasure-driven rho floor.
+      QueueingIndicator: float }
+
 /// Contract of the sending half; implementations retain ownership of their state.
 type ITxHalf =
     abstract Rho: float
     abstract CellLoss: float
+    abstract RhoControl: RhoControlSnapshot
     abstract QueueMemoryBytes: int64
+    abstract QueuedBytes: int64
     abstract PeerAck: uint64
     abstract GrantLimit: uint64
     abstract Head: uint64
@@ -18,6 +51,21 @@ type ITxHalf =
     abstract UrgentSteps: int64
     abstract UrgentSources: int64
     abstract CellsSent: int64
+    abstract WindowParityFrames: int64
+    abstract WindowRepairFrames: int64
+    abstract WindowRepairRepeatFrames: int64
+    /// Successful DATA seals partitioned by whether this identity was sealed before.
+    abstract DataFirst: int64
+    abstract DataRetry: int64
+    /// Window-repair seals partitioned by the first repair of each identity.
+    abstract RepairFirst: int64
+    abstract RepairRepeat: int64
+    /// Subset of RepairFirst that was also the first DATA seal for the identity.
+    abstract RepairFirstWasDataFirst: int64
+    /// Queued initial parity seals; a parity equation is not a per-slot event.
+    abstract ParityInitial: int64
+    /// Copy at most maxEntries active step generations on the owner thread.
+    abstract CauseSteps: maxEntries: int -> struct (TxCauseStep[] * bool)
     abstract SealedCells: int64
     abstract DroppedAcked: int64
     abstract QueueHigh: int
@@ -61,6 +109,7 @@ type ITxHalf =
     abstract OnNack: tLo: uint64 * span: int * deficit: int * missingMasks: uint64 -> unit
     abstract HeartbeatDue: bool
     abstract NextHeartbeatNs: int64
+    abstract NextRepairNs: int64
     abstract RenderHeartbeat: Span<byte> * uint16 * uint64 * uint16 * uint16 -> unit
     abstract Prepare: unit -> unit
     abstract RepairWaiting: bool

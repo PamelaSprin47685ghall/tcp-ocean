@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="../Tbt.Carrier/Native.fs" Link="Native.fs" />
+    <Compile Include="../Tbt.Carrier/Platform.fs" Link="Platform.fs" />
+    <Compile Include="../Tbt.Carrier/KernelTcpInfo.fs" Link="KernelTcpInfo.fs" />
+    <Compile Include="../Tbt.Carrier/PathClass.fs" Link="PathClass.fs" />
+    <Compile Include="../Tbt.Carrier/SocketTuning.fs" Link="SocketTuning.fs" />
+    <Compile Include="../Tbt.Carrier/Poller.fs" Link="Poller.fs" />
+    <Compile Include="../Tbt.Carrier/Path.fs" Link="Path.fs" />
+    <Compile Include="../Tbt.Carrier/Packet.fs" Link="Packet.fs" />
+    <Compile Include="../Tbt.Carrier/RateGroup.fs" Link="RateGroup.fs" />
+    <Compile Include="../Tbt.Carrier/PathPool.fs" Link="PathPool.fs" />
+    <Compile Include="../Tbt.Carrier/PathRefresher.fs" Link="PathRefresher.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Tbt.Contracts/Tbt.Contracts.fsproj" />
+  </ItemGroup>
+</Project>

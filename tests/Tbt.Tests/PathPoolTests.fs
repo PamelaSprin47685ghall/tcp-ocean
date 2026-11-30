@@ -292,6 +292,7 @@ let private mkHealth (caState: byte) (deliveryRate: int64) (retransRate: float) 
         MinRttUs = 112_000u
         CwndBytes = 65536u
         DeliveryRate = deliveryRate
+        RateValid = deliveryRate > 0L
         NotSentBytes = notSent
         RetransRate = retransRate
         Valid = true }

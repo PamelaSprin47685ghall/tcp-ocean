@@ -246,6 +246,18 @@ type PathHealth =
       BytesSent: uint64
       BytesRetrans: uint64
       NotSentBytes: int
+      /// tcpi_bytes_acked: payload the peer has cumulatively ACKed, or -1 when
+      /// the kernel does not supply it. Used to detect real ACK progress.
+      BytesAcked: int64
+      /// True when the kernel reports the connection was application-limited
+      /// during the sampling interval.
+      AppLimited: bool
+      /// True only when this sample carries fresh rate evidence: either the
+      /// first sample on this path, or BytesAcked advanced since the previous
+      /// sample and the interval was not application-limited. A stale sample
+      /// copies the kernel's held DeliveryRate unchanged and must not steer
+      /// rate-aware gating or ranking.
+      RateValid: bool
       /// Retransmitted segments divided by sent segments between two samples,
       /// clamped to [0, 1]. Zero until a second sample exists.
       RetransRate: float
@@ -267,6 +279,9 @@ module PathHealth =
           BytesSent = 0UL
           BytesRetrans = 0UL
           NotSentBytes = 0
+          BytesAcked = -1L
+          AppLimited = false
+          RateValid = false
           RetransRate = 0.0
           Valid = false }
 
@@ -278,7 +293,7 @@ module PathHealth =
     let private u64 (value: int64) =
         if value <= 0L then 0UL else uint64 value
 
-    let ofInfo (sampledNs: int64) (info: KernelTcpInfo) (retransRate: float) =
+    let ofInfo (sampledNs: int64) (info: KernelTcpInfo) (retransRate: float) (rateValid: bool) =
         { SampledNs = sampledNs
           CaState = byte (max 0 (min 255 info.CaState))
           RttUs = u32 info.RttUs
@@ -293,5 +308,10 @@ module PathHealth =
           BytesSent = u64 info.BytesSent
           BytesRetrans = u64 info.BytesRetrans
           NotSentBytes = int (max 0L (min (int64 Int32.MaxValue) info.NotSentBytes))
+          BytesAcked = info.BytesAcked
+          AppLimited = info.AppLimited = 1L
+          RateValid = rateValid
           RetransRate = retransRate
           Valid = info.CwndBytes >= 0L && info.MinRttUs >= 0L && info.SegsOut >= 0L }
+
+

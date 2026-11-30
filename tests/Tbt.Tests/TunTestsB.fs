@@ -370,17 +370,22 @@ let blackoutRunWith (sack: bool) (paths: int) (lossP: float) (seed: int) (lost: 
     let seen = [| for _ in fs -> fs.[0].Out.Packets.Count |]
     for i in 0 .. fs.Length - 1 do seen.[i] <- fs.[i].Out.Packets.Count
     let got = [| for _ in fs -> Dictionary<uint32, int>() |]
+    let gotKeys = [| for _ in fs -> SortedSet<uint32>() |]
     let cum = Array.zeroCreate<uint32> paths
     let acks = [| for _ in fs -> Queue<struct (int64 * uint32 * byte[])>() |]
     let be (v: uint32) = [| byte (v >>> 24); byte (v >>> 16); byte (v >>> 8); byte v |]
     // SACK blocks as Linux sends them: up to 3 received ranges above the cumulative ACK.
     let sackOf (k: int) =
         let ranges = List<struct (uint32 * uint32)>()
-        for kv in got.[k] |> Seq.filter (fun kv -> kv.Key > cum.[k]) |> Seq.sortBy (fun kv -> kv.Key) do
-            if ranges.Count > 0 && (let struct (_, r) = ranges.[ranges.Count - 1] in r = kv.Key) then
-                let struct (l, _) = ranges.[ranges.Count - 1]
-                ranges.[ranges.Count - 1] <- struct (l, kv.Key + uint32 kv.Value)
-            else ranges.Add(struct (kv.Key, kv.Key + uint32 kv.Value))
+        // Keep the complete history for cumulative ACK lookup, including wraparound.
+        // Enumerate only keys above cum in unsigned order for SACK generation.
+        if cum.[k] < UInt32.MaxValue then
+            for key in gotKeys.[k].GetViewBetween(cum.[k] + 1u, UInt32.MaxValue) do
+                let right = key + uint32 got.[k].[key]
+                if ranges.Count > 0 && (let struct (_, r) = ranges.[ranges.Count - 1] in r = key) then
+                    let struct (l, _) = ranges.[ranges.Count - 1]
+                    ranges.[ranges.Count - 1] <- struct (l, right)
+                else ranges.Add(struct (key, right))
         let top = ranges |> Seq.rev |> Seq.truncate 3 |> Seq.toArray
         if top.Length = 0 then [||]
         else Array.concat [ yield [| 1uy; 1uy; 5uy; byte (2 + 8 * top.Length) |]
@@ -407,6 +412,7 @@ let blackoutRunWith (sack: bool) (paths: int) (lossP: float) (seed: int) (lost: 
                     elif now - t0 >= 1_800_000_000L then sentAfter.[k] <- sentAfter.[k] + 1
                     if not (lost now) && rnd.NextDouble() >= lossP then
                         got.[k].[q.Seq] <- q.PayloadLength
+                        gotKeys.[k].Add q.Seq |> ignore
                         let mutable l = 0
                         while got.[k].TryGetValue(cum.[k], &l) do
                             cum.[k] <- cum.[k] + uint32 l

@@ -29,6 +29,11 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
     // until CommitWrite or CancelWrite; it must not escape that interval.
     let mutable reservedStep = 0UL
     let mutable reservedSlot = -1
+    // An open step is private until its complete prefix is sealed.
+    let mutable stepOpen = false
+    let mutable openStep = 0UL
+    let mutable openWindow = Unchecked.defaultof<TxWindow>
+    let mutable openSlots = 0us
     do
         if symbolSize <= 0 || symbolSize > Int32.MaxValue / 64 then invalidArg (nameof symbolSize) "invalid symbol size"
         if maxWindows <= 0 then invalidArg (nameof maxWindows) "must be positive"
@@ -42,13 +47,56 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
             ValueSome w.Lengths.[int (step % 4UL)]
         | _ -> ValueNone
 
+    /// Borrow a slot in one private open step. Repeated requests return the same bytes.
+    member internal _.TryGetOpenSlot(step: uint64, slot: int, target: byref<Span<byte>>) =
+        target <- Span<byte>.Empty
+        match WindowBridge.tryIndex (step, slot) with
+        | ValueNone -> false
+        | ValueSome index ->
+            let id = WindowBridge.windowId step
+            if reservedSlot >= 0 || id < releasedBefore || (stepOpen && openStep <> step) then false
+            else
+                let mutable w = Unchecked.defaultof<TxWindow>
+                let found = windows.TryGetValue(id, &w)
+                if not found && windows.Count >= maxWindows then false
+                elif found && (w.SealedCount <> int (step % 4UL) || ((w.Present >>> ((int (step % 4UL)) * 16)) &&& 0xFFFFUL) <> 0UL) then false
+                elif not found && step % 4UL <> 0UL then false
+                else
+                    if not found then
+                        w <- TxWindow(symbolSize)
+                        windows.Add(id, w)
+                    stepOpen <- true
+                    openStep <- step
+                    openWindow <- w
+                    openSlots <- openSlots ||| (1us <<< slot)
+                    target <- Span(w.Bytes, index * symbolSize, symbolSize)
+                    true
+
+    /// Publish the complete prefix in one owner-thread operation.
+    member internal _.SealOpenStep(step: uint64, used: int) =
+        if not stepOpen || openStep <> step || used < 1 || used > 16 then false
+        else
+            let prefix = uint16 ((1u <<< used) - 1u)
+            let offset = int (step % 4UL)
+            if openSlots &&& prefix <> prefix || openWindow.SealedCount <> offset
+               || ((openWindow.Present >>> (offset * 16)) &&& 0xFFFFUL) <> 0UL then false
+            else
+                // Slots outside the prefix may contain abandoned writes. They are not published.
+                openWindow.Present <- openWindow.Present ||| (uint64 prefix <<< (offset * 16))
+                openWindow.Lengths.[offset] <- used
+                openWindow.SealedCount <- offset + 1
+                stepOpen <- false
+                openWindow <- Unchecked.defaultof<TxWindow>
+                openSlots <- 0us
+                true
+
     /// Reserves one writable slot; it is invisible to readers until committed.
     member _.TryBeginWrite(step: uint64, slot: int, target: byref<Span<byte>>) =
         target <- Span<byte>.Empty
         let id = WindowBridge.windowId step
         match WindowBridge.tryIndex (step, slot) with
         | ValueNone -> false
-        | ValueSome _ when reservedSlot >= 0 || id < releasedBefore -> false
+        | ValueSome _ when stepOpen || reservedSlot >= 0 || id < releasedBefore -> false
         | ValueSome index ->
             let mutable w = Unchecked.defaultof<TxWindow>
             let found = windows.TryGetValue(id, &w)
@@ -87,7 +135,7 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
         let id = WindowBridge.windowId step
         match WindowBridge.tryIndex (step, slot) with
         | ValueNone -> false
-        | ValueSome _ when reservedSlot >= 0 || id < releasedBefore || data.Length <> symbolSize -> false
+        | ValueSome _ when stepOpen || reservedSlot >= 0 || id < releasedBefore || data.Length <> symbolSize -> false
         | ValueSome index ->
             let mutable w = Unchecked.defaultof<TxWindow>
             let found = windows.TryGetValue(id, &w)
@@ -110,7 +158,7 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
         | false, _ -> false
         | true, w ->
             let offset = int (step % 4UL)
-            if reservedSlot >= 0 && reservedStep = step then false
+            if stepOpen || (reservedSlot >= 0 && reservedStep = step) then false
             elif stepUsed < 1 || stepUsed > 16 || offset <> w.SealedCount then false
             else
                 let actual = (w.Present >>> (offset * 16)) &&& 0xFFFFUL
@@ -121,40 +169,55 @@ type WindowTxStore(symbolSize: int, maxWindows: int) =
                     w.SealedCount <- offset + 1
                     true
 
-    /// Returns metadata only after rendering succeeds. Indices never repeat within a window.
-    member _.TryRenderParity(windowId: uint64, parityIdx: int, dst: Span<byte>) : Meta voption =
+    member private _.RenderParity(windowId: uint64, count: int, parityIdx: int, dst: Span<byte>) : Meta voption =
         match windows.TryGetValue windowId with
         | false, _ -> ValueNone
-        | true, w when windowId > UInt64.MaxValue / 4UL || dst.Length <> symbolSize || parityIdx <> w.NextParity || parityIdx >= 48 || w.SealedCount = 0 -> ValueNone
+        | true, w when windowId > UInt64.MaxValue / 4UL || dst.Length <> symbolSize || parityIdx <> w.NextParity || parityIdx >= 48 || count < 1 || count > w.SealedCount -> ValueNone
         | true, w ->
             let mutable history = 0u
-            for i = 0 to w.SealedCount - 1 do
+            for i = 0 to count - 1 do
                 history <- history ||| (uint32 (w.Lengths.[i] - 1) <<< (i * 4))
-            let tail = (w.SealedCount - 1) * 16 + w.Lengths.[w.SealedCount - 1]
+            let tail = (count - 1) * 16 + w.Lengths.[count - 1]
             let meta = WindowBridge.parityMeta { WindowId = windowId; FirstStep = WindowBridge.firstStep windowId; ParityIdx = parityIdx; Tail = tail }
             let meta = { meta with KHist = history }
             let mask = (WindowBridge.trySnapshotParityMask meta).Value
             dst.Clear()
-            for i = 0 to 63 do
+            for i = 0 to tail - 1 do
                 if mask &&& (1UL <<< i) <> 0UL then
                     WindowCodec.xorInto (ReadOnlySpan(w.Bytes, i * symbolSize, symbolSize)) dst
             w.NextParity <- parityIdx + 1
             ValueSome meta
 
+    /// Render the current full sealed prefix. Indices never repeat within a window.
+    member this.TryRenderParity(windowId: uint64, parityIdx: int, dst: Span<byte>) : Meta voption =
+        match windows.TryGetValue windowId with
+        | true, w -> this.RenderParity(windowId, w.SealedCount, parityIdx, dst)
+        | _ -> ValueNone
+
+    /// Render the sealed prefix ending at inclusiveStep, never later steps.
+    member this.TryRenderParityAtStep(windowId: uint64, inclusiveStep: uint64, parityIdx: int, dst: Span<byte>) : Meta voption =
+        if WindowBridge.windowId inclusiveStep <> windowId then ValueNone
+        else this.RenderParity(windowId, int (inclusiveStep % 4UL) + 1, parityIdx, dst)
+
     /// Caller must establish absence of outstanding source references before release.
     ///
-    /// One pass: the acknowledged windows are removed while the dictionary is enumerated.
-    /// .NET Core 3.0+ makes `Remove` of the current key a documented exception to "no mutation
-    /// during enumeration", and the enumerator is a struct, so this allocates no key
-    /// accumulator and holds none resident (verified on net10.0.14, same premise as the window
-    /// codec pool). Nothing in the loop touches `windows` other than that removal, and both
-    /// fences still short-circuit before any enumeration.
+    /// Short frontier advances remove by id; sparse or large advances scan resident windows.
+    /// Both paths allocate no scratch collection. Removing the current dictionary key during
+    /// enumeration is supported on .NET Core 3.0 and later.
     member _.ReleaseThrough(peerAck: uint64, noPendingReferences: bool) =
         if noPendingReferences && reservedSlot < 0 then
-            let before = peerAck / 4UL
-            for KeyValue(id, _) in windows do
-                if id < before then windows.Remove id |> ignore
-            releasedBefore <- max releasedBefore before
+            let before = if stepOpen then min (peerAck / 4UL) (WindowBridge.windowId openStep) else peerAck / 4UL
+            if before > releasedBefore then
+                let distance = before - releasedBefore
+                if distance <= uint64 windows.Count then
+                    let mutable id = releasedBefore
+                    while id < before do
+                        windows.Remove id |> ignore
+                        id <- id + 1UL
+                else
+                    for KeyValue(id, _) in windows do
+                        if id < before then windows.Remove id |> ignore
+                releasedBefore <- before
 
     interface ISourceStore with
         member _.Source(step, slot) =

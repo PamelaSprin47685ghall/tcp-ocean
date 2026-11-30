@@ -34,6 +34,17 @@ type WindowRepairLedger(maxSteps: int) =
                 steps.Add step |> ignore
                 true
 
+    /// Remove only slots the authenticated peer reports as already known.
+    member _.RemoveKnown(step: uint64, known: uint16) =
+        match pending.TryGetValue step with
+        | true, bits ->
+            let remaining = bits &&& ~~~known
+            if remaining = 0us then
+                pending.Remove step |> ignore
+                steps.Remove step |> ignore
+            else pending.[step] <- remaining
+        | false, _ -> ()
+
     /// Peek without consuming. A failed or blocked send leaves the candidate live.
     member _.TryPeek(step: byref<uint64>, slot: byref<int>) =
         if steps.Count = 0 then false
@@ -41,6 +52,15 @@ type WindowRepairLedger(maxSteps: int) =
             let s = steps.Min
             step <- s
             slot <- System.Numerics.BitOperations.TrailingZeroCount(uint32 pending.[s])
+            true
+
+    /// Peek the oldest step and its ready mask without consuming either.
+    member _.TryPeekStepAndMask(step: byref<uint64>, mask: byref<uint16>) =
+        if steps.Count = 0 then false
+        else
+            let first = steps.Min
+            step <- first
+            mask <- pending.[first]
             true
 
     /// Only call after the transport accepted this candidate for transmission.

@@ -25,6 +25,10 @@ type private PathEvent =
     | PathRefreshed of uint16 * PathLink
     | PathRefreshFailed of uint16 * string
 
+type private TimerEvent =
+    | RefreshWake
+    | NoPathWake
+
 let private queueBootstrap (link: PathLink) (host: string) (boot: byte[]) =
     link.Queue(ReadOnlySpan(requestHead host))
     link.Queue(ReadOnlySpan boot)
@@ -207,7 +211,21 @@ let private runCore (o: Options) =
             log ("note: requested --paths " + string pathCount + " exceeds server --max-paths "
                  + string maxPaths + "; aligned to " + string targetPaths)
         let concurrency = JoinBootstrap.clampConcurrency (o.Int("join-concurrency", JoinBootstrap.DefaultConcurrency))
-        let mutable stopAt = 0L
+        // Cross-thread shutdown deadline (TickCount64 ms, 0 = not requested). The interrupt
+        // callback runs on the signal thread while the session loop waits on this one, so the
+        // word is published with a CAS and read through Volatile: a plain `int64` local may be
+        // hoisted or read torn across threads. A one-element array gives Interlocked/Volatile a
+        // stable address without capturing a mutable local by reference.
+        let stopAt = [| 0L |]
+        let stopDeadline () = System.Threading.Volatile.Read(&stopAt.[0])
+        // Publish the deadline once. A repeated interrupt must not push it out, or a signal
+        // storm could keep the process alive past the 2 s close budget.
+        let requestStop () =
+            System.Threading.Interlocked.CompareExchange(&stopAt.[0], Environment.TickCount64 + 2000L, 0L)
+            |> ignore
+        let stopExpired () =
+            let deadline = stopDeadline ()
+            deadline > 0L && Environment.TickCount64 > deadline
         let pool = PathPool(targetPaths, concurrency, 100_000_000L, 2_000_000_000L, max 1 attempts)
         poolRef <- pool
         // Health-targeted refresh (default "degraded"): zero idle churn/allocation, never kills
@@ -223,6 +241,8 @@ let private runCore (o: Options) =
                           10_000_000_000L)
         refresher.Jitter <- float (max 0 (min 90 (o.Int("path-refresh-jitter-pct", 0)))) / 100.0
         let events = ConcurrentQueue<PathEvent>()
+        // Timer notifications do not count as in-flight JOINs for NoPathWatch.
+        let timerEvents = ConcurrentQueue<TimerEvent>()
         let pending = ResizeArray<PathLink>()
         let applying = HashSet<uint16>()
         let mutable readyLogged = false
@@ -287,10 +307,13 @@ let private runCore (o: Options) =
                 wakeCoordinator ()
             }
         let refreshStart = Dictionary<uint16, int64>()
-        let mutable lastFramesIn = 0L
+        let mutable lastReadBytes = bridge.ReadBytes
+        let lastRxGeneration = Array.zeroCreate<uint32> session.Flows.SlotCount
+        let lastRxDelivered = Array.zeroCreate<uint64> session.Flows.SlotCount
         let mutable lastIdleCheckNs = 0L
         let mutable sessionIdle = false
         let mutable refreshWakePending = false
+        let mutable noPathWakePending = false
         let mutable refreshMsSum = 0L
         let mutable refreshMsMax = 0L
         let refreshDone (id: uint16) =
@@ -308,7 +331,7 @@ let private runCore (o: Options) =
                 | PathJoined(id, link) ->
                     pool.Joined id
                     refresher.NoteJoined(id, clock.FreshNs())
-                    if session.Closed || stopAt > 0L then link.Close()
+                    if session.Closed || stopDeadline () > 0L then link.Close()
                     else pending.Add link
                 | PathFailed(id, msg) ->
                     pool.Failed(id, clock.FreshNs())
@@ -317,12 +340,17 @@ let private runCore (o: Options) =
                     pool.Joined id
                     refreshDone id
                     refresher.OnReplaced(id, clock.FreshNs())
-                    if session.Closed || stopAt > 0L then link.Close()
+                    if session.Closed || stopDeadline () > 0L then link.Close()
                     else pending.Add link
                 | PathRefreshFailed(id, _) ->
                     pool.Joined id
                     refreshDone id
                     refresher.OnFailed(id, clock.FreshNs())
+            let mutable timer = Unchecked.defaultof<TimerEvent>
+            while timerEvents.TryDequeue(&timer) do
+                match timer with
+                | RefreshWake -> refreshWakePending <- false
+                | NoPathWake -> noPathWakePending <- false
         let attachJoined () =
             if pending.Count > 0 then
                 for link in pending do
@@ -357,18 +385,27 @@ let private runCore (o: Options) =
             for id in applying do s.Add id |> ignore
             s
         let plan () =
-            if not session.Closed && stopAt = 0L then
+            if not session.Closed && stopDeadline () = 0L then
                 let work = pool.Request(clock.FreshNs(), presentIds ())
                 for i in 0 .. work.Length - 1 do
                     let struct (id, baseInc) = work.[i]
                     joinOneAsync id baseInc |> ignore
                 if readyLogged then
-                    // Idle: fewer than ~100 cells arrived since the last look.
+                    // Compare application progress, not carrier frames: ACKs and keepalives
+                    // do not make an idle session busy, and uploads need no inbound DATA.
                     let now = clock.FreshNs()
                     if now - lastIdleCheckNs >= 1_000_000_000L then
-                        let fin = carrier.FramesIn
-                        sessionIdle <- fin - lastFramesIn < 100L
-                        lastFramesIn <- fin
+                        let readBytes = bridge.ReadBytes
+                        let mutable busy = readBytes <> lastReadBytes || session.Tx.QueuedBytes > 0L || session.Tx.FillStepOpen
+                        lastReadBytes <- readBytes
+                        for i in 0 .. session.Flows.SlotCount - 1 do
+                            let flow = session.Flows.Item i
+                            if flow.Gen <> lastRxGeneration.[i] || flow.RxDelivered <> lastRxDelivered.[i]
+                               || (flow.Active && (flow.Pending.Count > 0 || flow.Reserve.Count > 0)) then
+                                busy <- true
+                            lastRxGeneration.[i] <- flow.Gen
+                            lastRxDelivered.[i] <- flow.RxDelivered
+                        sessionIdle <- not busy
                         lastIdleCheckNs <- now
                     // Only blind-mode refresh needs an idle 1 s timer; degraded mode does zero work when idle.
                     if refreshBlind && refresher.Enabled && not refreshWakePending then
@@ -377,7 +414,7 @@ let private runCore (o: Options) =
                             refreshWakePending <- true
                             task {
                                 do! Task.Delay 1000
-                                refreshWakePending <- false
+                                timerEvents.Enqueue RefreshWake
                                 ch.Wake()
                             } |> ignore
                         | None -> ()
@@ -390,7 +427,8 @@ let private runCore (o: Options) =
                             else
                                 let rotated =
                                     refresher.DueRotation(now, carrier.SnapshotPathHealth(), carrier.PlateauIds(),
-                                                          true, sessionIdle, int64 rotateS * 1_000_000_000L)
+                                                          true, sessionIdle, int64 rotateS * 1_000_000_000L,
+                                                          allowAgeFallback = o.Has("path-rotate-s"))
                                 if rotated.Length > 0 then rotated else degraded
                     for id in due do
                         match pool.Reserve id with
@@ -418,7 +456,7 @@ let private runCore (o: Options) =
         // no path ignored SIGTERM until kill -9).
         use interrupted = new ManualResetEventSlim(false)
         use _interrupt = onInterrupt (fun () ->
-            if stopAt = 0L then stopAt <- Environment.TickCount64 + 2000L
+            requestStop ()
             interrupted.Set()
             // The sync fallback waits in poller.Wait, not WaitAny: wake it too.
             poller.Wake())
@@ -428,7 +466,6 @@ let private runCore (o: Options) =
         let watchListener (pl: Poller) = pl.WatchRead listener
         let noPathExitMs = int64 (max 0 (o.Int("no-path-exit-ms", 3000)))
         let noPathWatch = NoPathWatch(noPathExitMs * 1_000_000L, int64 (max 0 (o.Int("no-path-cap-s", 30))) * 1_000_000_000L)
-        let mutable noPathWakePending = false
         let housekeeping () =
             drainEvents ()
             attachJoined ()
@@ -449,16 +486,17 @@ let private runCore (o: Options) =
                 match rxChannel with
                 | Some ch ->
                     noPathWakePending <- true
-                    Task.Run(fun () ->
-                        Thread.Sleep 250
-                        noPathWakePending <- false
-                        ch.Wake()) |> ignore
+                    task {
+                        do! Task.Delay 250
+                        timerEvents.Enqueue NoPathWake
+                        ch.Wake()
+                    } |> ignore
                 | None -> ()
-            if stopAt = 0L && not session.Closed && pool.Target > 0 && exitNow then
+            if stopDeadline () = 0L && not session.Closed && pool.Target > 0 && exitNow then
                 log ("session lost: no path remains, exiting for restart exit_reason="
                      + (if pathExit = NoPathExitReason.AbsoluteCapReached then "cap" else "idle"))
                 Environment.Exit 75
-            if stopAt > 0L && session.CloseState = CloseState.Open then
+            if stopDeadline () > 0L && session.CloseState = CloseState.Open then
                 log "closing the session"
                 session.Close 0uy |> ignore
             // In async mode the coordinator emits the stats line on its own
@@ -502,21 +540,27 @@ let private runCore (o: Options) =
                          + coordinator.Stats.DescribeWindow() + statsTag)
                     Tbt.Contracts.Trace.flush ())
             coordinator.Start()
-            // Block on the coordinator's completion signal. The only timed part
-            // is an explicit stop deadline, which is a single wait, not a poll.
+            // Wait on the coordinator's own signals. `carrier.Alive` reads owner-thread state
+            // (the path set, pending ops, the session clock) from this thread; the coordinator
+            // closes the carrier and publishes `Stopped` after releasing its descriptors, so that
+            // is the only completion fact this thread needs. Each iteration takes one deadline
+            // snapshot, so the wait and the loop condition cannot disagree.
             let mutable go = true
-            while go && carrier.Alive
-                  && not (stopAt > 0L && Environment.TickCount64 > stopAt) do
-                let waitMs =
-                    if stopAt <= 0L then Timeout.Infinite
-                    else max 1 (int (stopAt - Environment.TickCount64))
-                if stopAt <= 0L then
-                    let i = WaitHandle.WaitAny([| coordinator.Stopped.WaitHandle; interrupted.WaitHandle |], waitMs)
-                    go <- i <> 0
-                else go <- not (coordinator.Stopped.Wait waitMs)
+            while go do
+                if stopExpired () then go <- false
+                else
+                    let deadline = stopDeadline ()
+                    let waitMs =
+                        if deadline <= 0L then Timeout.Infinite
+                        else max 1 (int (deadline - Environment.TickCount64))
+                    if deadline <= 0L then
+                        let i = WaitHandle.WaitAny([| coordinator.Stopped.WaitHandle; interrupted.WaitHandle |], waitMs)
+                        go <- i <> 0
+                    else go <- not (coordinator.Stopped.Wait waitMs)
             coordinator.Stop()
         else
-            while carrier.Alive && not (stopAt > 0L && Environment.TickCount64 > stopAt) do
+            // This thread owns the carrier: `carrier.Alive` is a local-owned read here.
+            while carrier.Alive && not (stopExpired ()) do
                 beforeWait poller
                 carrier.Watch poller
                 // WaitMs() is milliseconds; Poller.Wait takes microseconds.
@@ -548,6 +592,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,64)] [--window 1024] [--join-concurrency 32] [--path-refresh-s 60] [--path-rotate-s 60] [--path-refresh-mode degraded|blind] [--stats-s 0]"
+        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,64)] [--window 1024] [--join-concurrency 32] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0]"
         0
     else runCore o

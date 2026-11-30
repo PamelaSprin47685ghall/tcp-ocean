@@ -15,7 +15,7 @@ type private Clock() =
         member x.NowNs() = x.Time
         member x.FreshNs() = x.Time
 
-let private setup () =
+let private setupWithCapacity capacity =
     let key = Array.init 32 byte
     let send, recv = KeyTable(), KeyTable()
     send.Install(0u, ReadOnlySpan key, 0UL)
@@ -27,7 +27,7 @@ let private setup () =
     let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, enc :> ICodecEncoder, sealer, 0.5, false, 0.0, 1.0, 0.0, 1.0, 64, 4, 128, clock, useWindowCodec = true)
     tx.InitialGrant 16UL
     let wd = WindowSnapshotDecoder(1024, 4, 1L <<< 20)
-    let rx = RxHalf(1024, opener, 16, 4, wd)
+    let rx = RxHalf(1024, opener, capacity, 4, wd)
     let received = ResizeArray<byte>()
     let port =
         { new IFlowPort with
@@ -42,6 +42,8 @@ let private setup () =
     let flows = FlowTable(port, rx :> ISourceStore, Action<uint64,int>(fun t d -> rx.StepUndelivered(t,d)), CreditPolicy.defaults)
     rx.Attach flows
     tx, rx, wd, flows, received
+
+let private setup () = setupWithCapacity 16
 
 let private append (tx: TxHalf) (offset: int) (flags: StreamFlags) value =
     let mutable dst = Span<byte>.Empty
@@ -131,6 +133,323 @@ let ``entirely lost step recovered by parity contributes to deadline erasure`` (
     Assert.True(rx.ErasureQ16 > 0us, "recovered sources must contribute to deadline erasure")
     Assert.True(wd.PublishedLimit > 0UL)
     Assert.True(received.Count > 0)
+
+[<Fact>]
+let ``erasure feedback tracks new cells and window expiry without changing delivery`` () =
+    let _, rx, _, flows, received = setup ()
+    let payload = Array.zeroCreate<byte> 1024
+    let feed step slot at =
+        let offset = step * 4 + slot
+        let flags = if offset = 0 then StreamFlags.Open else StreamFlags.None
+        SourceEnvelope.write
+            { RealLength = 1; FlowSlot = 1uy; Flags = flags; FlowGeneration = 1u; StreamOffset = uint64 offset }
+            (Span payload)
+        payload.[Layout.EnvelopeLength] <- byte offset
+        let meta = WindowBridge.sourceMeta (uint64 step) slot 4
+        rx.OnCoded(meta, ReadOnlySpan payload, 0us, at)
+    // Nineteen on-time cells occupy ordinal 10; the twentieth is late in ordinal 20.
+    for step in 0 .. 3 do
+        for slot in 0 .. 3 do feed step slot 100_000_000L
+    for slot in 0 .. 2 do feed 4 slot 101_000_000L
+    Assert.Equal(0us, rx.ErasureQ16)
+    Assert.Equal(0us, rx.ErasureQ16)
+    feed 4 3 202_000_000L
+    Assert.Equal(uint16 (65536 / 20), rx.ErasureQ16)
+    Assert.Equal(uint16 (65536 / 20), rx.ErasureQ16)
+    // Add twelve clean cells without leaving the same 10 ms window or exceeding decoder capacity.
+    for step in 5 .. 7 do
+        for slot in 0 .. 3 do feed step slot 203_000_000L
+    Assert.Equal(uint16 (65536 / 32), rx.ErasureQ16)
+    Assert.Equal(uint16 (65536 / 32), rx.ErasureQ16)
+    flows.Pump 1
+    Assert.Equal<byte[]>([| for i in 0 .. 31 -> byte i |], received.ToArray())
+    // A 64-window horizon includes ordinal 10 at 739 ms, but not at 740 ms.
+    rx.Service 739_000_000L
+    Assert.Equal(uint16 (65536 / 32), rx.ErasureQ16)
+    rx.Service 740_000_000L
+    // Thirteen recent samples blend with the zero permanent-loss estimate over 16.
+    Assert.Equal(uint16 (65536 / 16), rx.ErasureQ16)
+    Assert.Equal(uint16 (65536 / 16), rx.ErasureQ16)
+    rx.Service 840_000_000L
+    Assert.Equal(0us, rx.ErasureQ16)
+
+[<Fact>]
+let ``a late duplicate cannot make a different timely source look erased`` () =
+    let run duplicate =
+        let _, rx, wd, flows, received = setup ()
+        let keys = KeyTable()
+        keys.Install(0u, ReadOnlySpan(Array.init 32 byte), 0UL)
+        let sealer = CellSealer(Direction.Up, 1024, keys, NoHeaderMask())
+        let mutable counter = 0UL
+        let send step slot at =
+            let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+            let offset = step * 4 + slot
+            let flags = if offset = 0 then StreamFlags.Open else StreamFlags.None
+            FrameMath.writeChunkHeader 1024 (Span frame)
+            Meta.write (WindowBridge.sourceMeta (uint64 step) slot 4) (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+            SourceEnvelope.write
+                { RealLength = 1; FlowSlot = 1uy; Flags = flags; FlowGeneration = 1u; StreamOffset = uint64 offset }
+                (Span(frame, Layout.SymbolOffset, 1024))
+            frame.[Layout.SymbolOffset + Layout.EnvelopeLength] <- byte offset
+            frame.[frame.Length - 2] <- 13uy
+            frame.[frame.Length - 1] <- 10uy
+            sealer.Seal(Span frame, counter, 0us)
+            counter <- counter + 1UL
+            match rx.Open(Span frame, 0us) with
+            | ValueSome meta -> rx.OnCoded(meta, ReadOnlySpan(frame, Layout.SymbolOffset, 1024), 0us, at)
+            | ValueNone -> failwith "authenticated frame rejected"
+        let start = 1_000_000_000L
+        send 0 0 start
+        send 0 1 start
+        // Keep step zero open, and teach the deadline from other complete steps.
+        for step in 1 .. 7 do
+            for slot in 0 .. 2 do send step slot (start + 70_000_000L)
+        for step in 1 .. 3 do send step 3 (start + 95_000_000L)
+        Assert.True(wd.PublishedLimit > 7UL)
+        Assert.Equal(ValueSome 0xCus, wd.Missing 0UL)
+        if duplicate then
+            let cells = rx.Counters.Cells
+            let conflicts = wd.Conflicts
+            // Same plaintext, independently sealed under the next nonce, while its window is live.
+            send 0 0 (start + 100_000_000L)
+            Assert.Equal(cells + 1L, rx.Counters.Cells)
+            Assert.Equal(conflicts, wd.Conflicts)
+            Assert.Equal(ValueSome 0xCus, wd.Missing 0UL)
+        for step in 4 .. 7 do send step 3 (start + 101_000_000L)
+        // The clean steps above widened the learned deadline beyond 102 ms.
+        send 0 2 (start + 102_000_000L)
+        send 0 3 (start + 102_000_000L)
+        flows.Pump 1
+        Assert.Equal<byte[]>([| for i in 0 .. 31 -> byte i |], received.ToArray())
+        rx.Counters.ErasureLateClock, rx.Counters.TimelyDue, rx.ErasureQ16, rx.ErasureP95Q16
+    let baseline = run false
+    let withDuplicate = run true
+    Assert.Equal(0L, let late, _, _, _ = baseline in late)
+    Assert.Equal(baseline, withDuplicate)
+
+[<Fact>]
+let ``an authenticated original arriving after window retirement vindicates only its own recovered source`` () =
+    // The last source is reconstructed by real parity. Completing all four steps releases the
+    // window before the original DATA arrives; the sender still has the exact source bytes.
+    let run arrival =
+        let _, rx, wd, flows, received = setup ()
+        let enc = WindowStepEncoder(1024, 16)
+        for step in 0 .. 3 do
+            for slot in 0 .. 3 do
+                let mutable dst = Span<byte>.Empty
+                Assert.True(enc.TryGetFillSlot(slot, &dst))
+                let offset = step * 4 + slot
+                let flags = if offset = 0 then StreamFlags.Open else StreamFlags.None
+                SourceEnvelope.write
+                    { RealLength = 1; FlowSlot = 1uy; Flags = flags; FlowGeneration = 1u; StreamOffset = uint64 offset }
+                    dst
+                dst.[Layout.EnvelopeLength] <- byte offset
+            Assert.Equal(uint64 step, enc.Seal 4)
+
+        let keys = KeyTable()
+        keys.Install(0u, ReadOnlySpan(Array.init 32 byte), 0UL)
+        let sealer = CellSealer(Direction.Up, 1024, keys, NoHeaderMask())
+        let mutable counter = 0UL
+        let send (meta: Meta) (symbol: byte[]) at =
+            let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+            FrameMath.writeChunkHeader 1024 (Span frame)
+            Meta.write meta (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+            ReadOnlySpan(symbol).CopyTo(Span(frame, Layout.SymbolOffset, 1024))
+            frame.[frame.Length - 2] <- 13uy
+            frame.[frame.Length - 1] <- 10uy
+            sealer.Seal(Span frame, counter, 0us)
+            counter <- counter + 1UL
+            match rx.Open(Span frame, 0us) with
+            | ValueSome opened -> rx.OnCoded(opened, ReadOnlySpan(frame, Layout.SymbolOffset, 1024), 0us, at)
+            | ValueNone -> failwith "authenticated frame rejected"
+
+        let start = 1_000_000_000L
+        for step in 0 .. 3 do
+            for slot in 0 .. 3 do
+                if step <> 3 || slot <> 3 then
+                    send (WindowBridge.sourceMeta (uint64 step) slot 4) (enc.Source(uint64 step, slot).ToArray()) start
+        let original = enc.Source(3UL, 3).ToArray()
+        let api = enc :> IWindowEncoderMeta
+        let mutable p = 0
+        while rx.Counters.Recovered = 0L && p < 48 do
+            let symbol = Array.zeroCreate<byte> 1024
+            let mutable meta = Unchecked.defaultof<Meta>
+            Assert.True(api.TryRenderWindowParity(0UL, p, Span symbol, &meta))
+            send meta symbol (start + 1_000_000L)
+            api.CommitParityIndex 0UL
+            p <- p + 1
+        flows.Pump 1
+        Assert.Equal(1L, rx.Counters.Recovered)
+        Assert.Equal(1L, rx.Counters.ErasureRecovered)
+        Assert.Equal(16L, rx.Counters.TimelyDue)
+        Assert.Equal(4UL, wd.CustodyFrontier)
+        Assert.Equal(0, wd.ActiveWindows)
+        Assert.False(wd.WasRecovered(3UL, 3))
+        let expected = [| for i in 0 .. 15 -> byte i |]
+        Assert.Equal<byte[]>(expected, received.ToArray())
+
+        match arrival with
+        | 1 -> send (WindowBridge.sourceMeta 3UL 3 4) original (start + 50_000_000L)
+        | 2 -> send (WindowBridge.sourceMeta 3UL 3 4) original (start + 200_000_000L)
+        | 3 ->
+            let other = Array.copy original
+            other.[Layout.EnvelopeLength] <- 99uy
+            send (WindowBridge.sourceMeta 3UL 3 4) other (start + 50_000_000L)
+        | _ -> ()
+        rx.Service(start + 300_000_000L)
+        flows.Pump 1
+        Assert.Equal<byte[]>(expected, received.ToArray())
+        rx.Counters.ErasureCancelled, rx.Counters.RebuildSettledDue, rx.Counters.RebuildSettledMissing
+
+    // The same independently authenticated source before its deadline removes one missing
+    // observation, not its denominator. A different payload or late original must not do so.
+    Assert.Equal((0L, 1L, 1L), run 0)
+    Assert.Equal((1L, 1L, 0L), run 1)
+    Assert.Equal((0L, 1L, 1L), run 2)
+    Assert.Equal((0L, 1L, 1L), run 3)
+
+[<Fact>]
+let ``retired recovered slots are vindicated independently`` () =
+    let run arrival =
+        let _, rx, wd, flows, received = setup ()
+        let enc = WindowStepEncoder(1024, 16)
+        for step in 0 .. 3 do
+            for slot in 0 .. 3 do
+                let mutable dst = Span<byte>.Empty
+                Assert.True(enc.TryGetFillSlot(slot, &dst))
+                let offset = step * 4 + slot
+                let flags = if offset = 0 then StreamFlags.Open else StreamFlags.None
+                SourceEnvelope.write
+                    { RealLength = 1; FlowSlot = 1uy; Flags = flags; FlowGeneration = 1u; StreamOffset = uint64 offset }
+                    dst
+                dst.[Layout.EnvelopeLength] <- byte offset
+            Assert.Equal(uint64 step, enc.Seal 4)
+        let keys = KeyTable()
+        keys.Install(0u, ReadOnlySpan(Array.init 32 byte), 0UL)
+        let sealer = CellSealer(Direction.Up, 1024, keys, NoHeaderMask())
+        let mutable counter = 0UL
+        let send (meta: Meta) (symbol: byte[]) at =
+            let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+            FrameMath.writeChunkHeader 1024 (Span frame)
+            Meta.write meta (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+            ReadOnlySpan(symbol).CopyTo(Span(frame, Layout.SymbolOffset, 1024))
+            frame.[frame.Length - 2] <- 13uy
+            frame.[frame.Length - 1] <- 10uy
+            sealer.Seal(Span frame, counter, 0us)
+            counter <- counter + 1UL
+            match rx.Open(Span frame, 0us) with
+            | ValueSome opened -> rx.OnCoded(opened, ReadOnlySpan(frame, Layout.SymbolOffset, 1024), 0us, at)
+            | ValueNone -> failwith "authenticated frame rejected"
+        let start = 1_000_000_000L
+        for step in 0 .. 3 do
+            for slot in 0 .. 3 do
+                if step <> 3 || slot < 2 then
+                    send (WindowBridge.sourceMeta (uint64 step) slot 4) (enc.Source(uint64 step, slot).ToArray()) start
+        let first = enc.Source(3UL, 2).ToArray()
+        let second = enc.Source(3UL, 3).ToArray()
+        let api = enc :> IWindowEncoderMeta
+        let mutable p = 0
+        while rx.Counters.Recovered < 2L && p < 48 do
+            let symbol = Array.zeroCreate<byte> 1024
+            let mutable meta = Unchecked.defaultof<Meta>
+            Assert.True(api.TryRenderWindowParity(0UL, p, Span symbol, &meta))
+            send meta symbol (start + 1_000_000L)
+            api.CommitParityIndex 0UL
+            p <- p + 1
+        flows.Pump 1
+        Assert.Equal(2L, rx.Counters.Recovered)
+        Assert.Equal(2L, rx.Counters.ErasureRecovered)
+        Assert.Equal(16L, rx.Counters.TimelyDue)
+        Assert.Equal(4UL, wd.CustodyFrontier)
+        Assert.Equal(0, wd.ActiveWindows)
+        let expected = [| for i in 0 .. 15 -> byte i |]
+        Assert.Equal<byte[]>(expected, received.ToArray())
+        if arrival > 0 then
+            send (WindowBridge.sourceMeta 3UL 2 4) first (start + 50_000_000L)
+            // A fresh AEAD counter authenticates the duplicate, not a second source.
+            send (WindowBridge.sourceMeta 3UL 2 4) first (start + 51_000_000L)
+            let wrong = Array.copy second
+            wrong.[Layout.EnvelopeLength] <- 99uy
+            send (WindowBridge.sourceMeta 3UL 3 4) wrong (start + 52_000_000L)
+            if arrival = 2 then
+                send (WindowBridge.sourceMeta 3UL 3 4) second (start + 53_000_000L)
+        rx.Service(start + 300_000_000L)
+        flows.Pump 1
+        Assert.Equal<byte[]>(expected, received.ToArray())
+        rx.Counters.ErasureCancelled, rx.Counters.RebuildSettledDue, rx.Counters.RebuildSettledMissing
+    Assert.Equal((0L, 2L, 2L), run 0)
+    Assert.Equal((1L, 2L, 1L), run 1)
+    Assert.Equal((2L, 2L, 0L), run 2)
+
+[<Fact>]
+let ``idle settlement turns preserve recovered source deadlines and cancellation across ring wrap`` () =
+    let run idleTurns cancel =
+        // 67 is deliberately not divisible by the 64-slot settlement quantum.
+        let _, rx, _, flows, received = setupWithCapacity 67
+        let start = 1_000_000_000L
+        for _ in 1 .. idleTurns do rx.Service(start - 1L)
+        let enc = WindowStepEncoder(1024, 16)
+        for step in 0 .. 3 do
+            for slot in 0 .. 3 do
+                let mutable dst = Span<byte>.Empty
+                Assert.True(enc.TryGetFillSlot(slot, &dst))
+                let offset = step * 4 + slot
+                let flags = if offset = 0 then StreamFlags.Open else StreamFlags.None
+                SourceEnvelope.write
+                    { RealLength = 1; FlowSlot = 1uy; Flags = flags; FlowGeneration = 1u; StreamOffset = uint64 offset } dst
+                dst.[Layout.EnvelopeLength] <- byte offset
+            Assert.Equal(uint64 step, enc.Seal 4)
+        let keys = KeyTable()
+        keys.Install(0u, ReadOnlySpan(Array.init 32 byte), 0UL)
+        let sealer = CellSealer(Direction.Up, 1024, keys, NoHeaderMask())
+        let mutable counter = 0UL
+        let send (meta: Meta) (symbol: byte[]) at =
+            let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+            FrameMath.writeChunkHeader 1024 (Span frame)
+            Meta.write meta (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+            ReadOnlySpan(symbol).CopyTo(Span(frame, Layout.SymbolOffset, 1024))
+            frame.[frame.Length - 2] <- 13uy
+            frame.[frame.Length - 1] <- 10uy
+            sealer.Seal(Span frame, counter, 0us)
+            counter <- counter + 1UL
+            match rx.Open(Span frame, 0us) with
+            | ValueSome opened -> rx.OnCoded(opened, ReadOnlySpan(frame, Layout.SymbolOffset, 1024), 0us, at)
+            | ValueNone -> failwith "authenticated frame rejected"
+        for step in 0 .. 3 do
+            for slot in 0 .. 3 do
+                if step <> 3 || slot < 2 then
+                    send (WindowBridge.sourceMeta (uint64 step) slot 4) (enc.Source(uint64 step, slot).ToArray()) start
+        let api = enc :> IWindowEncoderMeta
+        let mutable p = 0
+        while rx.Counters.Recovered < 2L && p < 48 do
+            let symbol = Array.zeroCreate<byte> 1024
+            let mutable meta = Unchecked.defaultof<Meta>
+            Assert.True(api.TryRenderWindowParity(0UL, p, Span symbol, &meta))
+            send meta symbol (start + 1_000_000L)
+            api.CommitParityIndex 0UL
+            p <- p + 1
+        Assert.Equal(2L, rx.Counters.Recovered)
+        if cancel then
+            send (WindowBridge.sourceMeta 3UL 2 4) (enc.Source(3UL, 2).ToArray()) (start + 50_000_000L)
+        // A backwards clock sample cannot settle an entry early. The initial spread is zero,
+        // so this step's deadline is exactly 90 ms after its first source.
+        rx.Service(start + 89_000_000L)
+        rx.Service(start + 10_000_000L)
+        for _ in 1 .. 67 do rx.Service(start + 90_000_000L)
+        Assert.Equal(0L, rx.Counters.RebuildSettledDue)
+        for _ in 1 .. 67 do rx.Service(start + 90_000_001L)
+        Assert.Equal(2L, rx.Counters.RebuildSettledDue)
+        Assert.Equal((if cancel then 1L else 2L), rx.Counters.RebuildSettledMissing)
+        Assert.Equal((if cancel then 1L else 0L), rx.Counters.ErasureCancelled)
+        flows.Pump 1
+        Assert.Equal<byte[]>([| for i in 0 .. 15 -> byte i |], received.ToArray())
+        rx.Counters.RebuildSettledDue, rx.Counters.RebuildSettledMissing,
+        rx.Counters.ErasureCancelled, rx.ErasureQ16, rx.ErasureP95Q16
+    for cancel in [ false; true ] do
+        let baseline = run 0 cancel
+        Assert.Equal(baseline, run 1 cancel)
+        Assert.Equal(baseline, run 68 cancel)
+        Assert.Equal(baseline, run 137 cancel)
 
 [<Fact>]
 let ``heartbeat makes an entirely unseen step eligible for repair`` () =

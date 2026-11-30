@@ -22,6 +22,7 @@ jobs:
       - name: Unit tests
         run: |
           dotnet test tests/Tbt.Tests -c Release --no-build
+          dotnet test tests/Tbt.Carrier.Tests -c Release --no-build
           dotnet test tests/Tbt.Session.Tests -c Release --no-build
           dotnet test tests/Tbt.Async.Tests -c Release --no-build
           # The probe projects are not members of Tbt.slnx; let dotnet test build them.

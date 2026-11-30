@@ -107,6 +107,43 @@ class GuardChecks(unittest.TestCase):
         self.assertEqual(calls, ['tbe_near'])
         self.assertTrue((self.netns / 'tbe_far').exists())
 
+    def test_down_if_owned_refuses_foreign_identity(self):
+        token = 'a' * 32
+        self.scope.begin(self.names, work='/owned', token=token)
+        (self.netns / 'tbe_near').touch()
+        self.scope.record_namespace('tbe_near')
+        for work, supplied in [('/foreign', token), ('/owned', 'b' * 32)]:
+            with self.subTest(work=work, token=supplied), \
+                    mock.patch.object(guard, 'protected_base'), \
+                    mock.patch.object(guard, 'require_netns_lock'), \
+                    mock.patch.object(guard, 'Scope', return_value=self.scope), \
+                    mock.patch.object(guard.subprocess, 'run') as run, \
+                    mock.patch.object(guard.subprocess, 'check_output') as output:
+                with self.assertRaises(RuntimeError):
+                    guard.main(['down-if-owned', work, supplied])
+                run.assert_not_called()
+                output.assert_not_called()
+                self.assertTrue(self.scope.file.exists())
+                self.assertTrue((self.netns / 'tbe_near').exists())
+
+    def test_down_if_owned_cleans_partial_start(self):
+        token = 'a' * 32
+        self.scope.begin(self.names, work='/owned', token=token)
+        (self.netns / 'tbe_near').touch()
+        self.scope.record_namespace('tbe_near')
+        (self.netns / 'tbe_far').touch()
+        def delete(argv, **kwargs):
+            self.assertEqual(argv, ['ip', 'netns', 'del', 'tbe_near'])
+            (self.netns / 'tbe_near').unlink()
+        with mock.patch.object(guard, 'protected_base'), \
+                mock.patch.object(guard, 'require_netns_lock'), \
+                mock.patch.object(guard, 'Scope', return_value=self.scope), \
+                mock.patch.object(guard.subprocess, 'run', side_effect=delete), \
+                mock.patch.object(guard.subprocess, 'check_output', return_value=''):
+            self.assertEqual(guard.main(['down-if-owned', '/owned', token]), 0)
+        self.assertFalse(self.scope.file.exists())
+        self.assertTrue((self.netns / 'tbe_far').exists())
+
     def test_pid_reuse_never_signals(self):
         self.scope.begin(self.names)
         state = self.scope.load()
@@ -156,7 +193,7 @@ class GuardChecks(unittest.TestCase):
         # `up` must not call down, and must go through the guard before any netns add/del.
         # A leading unconditional `ip netns del` of the fixed names is the v2.2 violation.
         up_fn = text.split('up() {', 1)[1].split('\n}', 1)[0]
-        self.assertIn('begin $NEAR $WAN $FAR', up_fn)
+        self.assertIn('begin "$NEAR" "$WAN" "$FAR"', up_fn)
         self.assertNotIn('ip netns del', up_fn)
 
     def test_shell_syntax(self):

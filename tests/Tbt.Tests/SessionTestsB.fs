@@ -10,6 +10,72 @@ open Tbt.Session.Handshake
 open Tbt.Crypto.Bootstrap
 open Tbt.Tests.SessionTests
 
+[<Fact>]
+let ``describe preserves stable invariant diagnostics across calls`` () =
+    let oldCulture = System.Globalization.CultureInfo.CurrentCulture
+    let pair = Pair(SessionConfig.defaults, 1, 0.0, 1731)
+    let bridge = Tbt.Carrier.FlowBridge ValueNone
+    bridge.Attach pair.Client
+    let carrier = Tbt.Carrier.SessionCarrier(pair.Client, bridge, uplinkPace = true)
+    try
+        System.Globalization.CultureInfo.CurrentCulture <- System.Globalization.CultureInfo.InvariantCulture
+        let first = carrier.Describe()
+        let second = carrier.Describe()
+        Assert.Equal(first, second)
+        Assert.StartsWith("paths=0 active_paths=0 frames_in=0 frames_out=0", first)
+        Assert.Contains(" tx_direction=up send_control=group", first)
+        Assert.Contains(" rho=0.250 ", first)
+        Assert.Contains(" flow_credit=- flow_pending=- flow_peer=- ", first)
+        Assert.Contains(" tx_cause=0/0/0/0/0/0 rx_known=0/0 tx_cause_steps=- tx_cause_truncated=0 wp=0 wr=0 wrr=0", first)
+        Assert.Contains(" cons_tx_b=0 cons_ack_b=0 path_tx=", first)
+        Assert.Contains(" pace_bw_mbit=0.0 ", first)
+        Assert.Contains(" pace_pacing_mbit=0.0 ", first)
+        Assert.DoesNotContain(" kernel_ack_mbit=", first)
+        Assert.DoesNotContain(" preopened=", first)
+        Assert.False(first.Contains('\n'))
+    finally
+        try carrier.CloseNow()
+        finally System.Globalization.CultureInfo.CurrentCulture <- oldCulture
+
+let private assertDescribeCulture (culture: System.Globalization.CultureInfo) =
+    let oldCulture = System.Globalization.CultureInfo.CurrentCulture
+    let pair = Pair(SessionConfig.defaults, 1, 0.0, 1731)
+    let bridge = Tbt.Carrier.FlowBridge ValueNone
+    bridge.Attach pair.Client
+    let carrier = Tbt.Carrier.SessionCarrier(pair.Client, bridge, uplinkPace = true)
+    try
+        System.Globalization.CultureInfo.CurrentCulture <- System.Globalization.CultureInfo.InvariantCulture
+        let first = carrier.Describe()
+        System.Globalization.CultureInfo.CurrentCulture <- culture
+        let formatted = carrier.Describe()
+        let expected = first.Replace(" pace_bw_mbit=0.0 ", " pace_bw_mbit=0,0 ").Replace(" pace_pacing_mbit=0.0 ", " pace_pacing_mbit=0,0 ")
+        Assert.Equal(expected, formatted)
+        Assert.Contains(" tx_direction=up send_control=group", formatted)
+        Assert.Contains(" rho=0.250 ", formatted)
+        Assert.Contains(" flow_credit=- flow_pending=- flow_peer=- ", formatted)
+        Assert.Contains(" pace_bw_mbit=0,0 ", formatted)
+        Assert.Contains(" pace_pacing_mbit=0,0 ", formatted)
+        Assert.DoesNotContain(" kernel_ack_mbit=", formatted)
+    finally
+        try carrier.CloseNow()
+        finally System.Globalization.CultureInfo.CurrentCulture <- oldCulture
+
+[<Fact>]
+let ``describe uses current decimal separator for pace`` () =
+    let culture = System.Globalization.CultureInfo.InvariantCulture.Clone() :?> System.Globalization.CultureInfo
+    culture.NumberFormat.NumberDecimalSeparator <- ","
+    assertDescribeCulture culture
+
+[<Fact>]
+let ``describe uses French culture when available`` () =
+    // Invariant globalization does not provide named cultures.
+    let culture =
+        try Some (System.Globalization.CultureInfo.GetCultureInfo("fr-FR"))
+        with :? System.Globalization.CultureNotFoundException -> None
+    match culture with
+    | Some value -> assertDescribeCulture value
+    | None -> ()
+
 [<Theory>]
 [<InlineData(0.0)>]
 [<InlineData(0.05)>]
@@ -147,7 +213,7 @@ let ``an interactive flow goes before a full bulk queue`` () =
     let sent = pair.Feed(c, bulk, ReadOnlySpan payload, false)
     Assert.True(sent < payload.Length)
     Assert.False(c.CanFill)
-    Assert.True(c.Tx.Queued >= SessionConfig.defaults.TxQueueCells)
+    Assert.False(c.Tx.FillQueueRoom)
     // The bulk flow is a heavy hitter; the new flow is not.
     Assert.False(c.IsInteractive bulk)
     Assert.True(c.IsInteractive chat)
@@ -161,7 +227,42 @@ let ``an interactive flow goes before a full bulk queue`` () =
     // One round moves 4 cells: the interactive step is among them, the bulk queue is not empty.
     pair.Round() |> ignore
     Assert.Equal<byte[]>(message, pair.ServerPort.Data.[chat].ToArray())
-    Assert.True(c.Tx.Queued > 200)
+    Assert.True(c.Tx.Queued > 0, "bulk backlog must remain after the interactive message")
+
+[<Fact>]
+let ``shallow ordinary queue completes an open step and reserves urgent and close traffic`` () =
+    let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
+    Assert.Equal(512, config.TxQueueCells)
+    Assert.Equal(64, config.OrdinaryQueueCells)
+    let pair = Pair(config, 1, 0.0, 116)
+    let c = pair.Client
+    let mutable bulk = -1
+    let mutable chat = -1
+    Assert.True(c.TryOpenFlow(&bulk))
+    Assert.True(c.TryOpenFlow(&chat))
+    let mutable app = Span<byte>.Empty
+    let addBulk () =
+        let mutable target = Span<byte>.Empty
+        Assert.True(c.TryBeginSource(&target))
+        target.[0] <- 7uy
+        c.CommitSource(bulk, 1, false)
+    while c.Tx.FillQueueRoom do
+        addBulk ()
+    // The admission boundary is checked at step boundaries, not mid-step.
+    while c.Tx.FillStepOpen do addBulk ()
+    Assert.False(c.Tx.FillQueueRoom)
+    Assert.InRange(c.Tx.Queued, config.OrdinaryQueueCells, config.OrdinaryQueueCells + 63)
+    Assert.False(c.TryBeginSource(&app))
+    Assert.True(c.TryBeginSourceFor(chat, &app))
+    app.[0] <- 9uy
+    c.CommitSource(chat, 1, false)
+    Assert.True(c.TryBeginSourceClose(&app))
+    c.CommitSource(chat, 0, true)
+    c.Flush()
+    pair.Round() |> ignore
+    Assert.Equal<byte[]>([| 9uy |], pair.ServerPort.Stream(chat).ToArray())
+    Assert.Contains(chat, pair.ServerPort.Finished)
+    Assert.True(c.Tx.Queued > 0)
 
 [<Fact>]
 let ``a local RST is sent while the bulk queue is full`` () =
@@ -183,7 +284,7 @@ let ``a local RST is sent while the bulk queue is full`` () =
     Assert.True(sent < payload.Length)
     Assert.False(c.CanFill)
     Assert.True(c.CanFillClose)
-    Assert.True(c.Tx.Queued >= SessionConfig.defaults.TxQueueCells)
+    Assert.False(c.Tx.FillQueueRoom)
     c.FailFlow victim
     Assert.True(c.Flows.ResetPending victim)
     c.Flush()
@@ -274,7 +375,9 @@ let ``bulk download with echo on one session, twice in a row, completes and clos
 
 [<Fact>]
 let ``interactive sources of one input round share a step, and a full reserve falls back to bulk`` () =
-    let pair = Pair(SessionConfig.defaults, 1, 0.0, 12)
+    // 80 admissions must stay above the urgent reserve only; the shallow bulk queue is a
+    // separate production gate, so this fixture widens its own local config.
+    let pair = Pair({ SessionConfig.defaults with OrdinaryQueueCells = 512 }, 1, 0.0, 12)
     let c = pair.Client
     let slots = Array.init 80 (fun _ -> let mutable s = -1 in Assert.True(c.TryOpenFlow(&s)); s)
     let mutable app = Span<byte>.Empty
@@ -350,7 +453,7 @@ let ``backpressured heavy hitter is not whitewashed into interactive after 200ms
     Assert.True(rounds <= 20)
     Assert.Equal<byte[]>(probeMsg, pair.ServerPort.Data.[probe].ToArray())
     Assert.Equal(0L, c.Tx.UrgentFull)
-    Assert.True(c.Tx.Queued > 200)
+    Assert.True(c.Tx.Queued > 0, "bulk backlog must remain behind the delivered probe")
 
 [<Fact>]
 let ``encoder capacity reserve keeps urgent admission when bulk fills the encoder first`` () =
@@ -361,6 +464,7 @@ let ``encoder capacity reserve keeps urgent admission when bulk fills the encode
     let config =
         { SessionConfig.defaults with
             WindowSteps = 16
+            OrdinaryQueueCells = 512
             Credit = { CreditPolicy.defaults with Enabled = false } }
     let pair = Pair(config, 1, 0.0, 32)
     let c = pair.Client
@@ -472,7 +576,9 @@ let ``srcgate names a held encoder reserve while the ordinary queue has room`` (
     let pair =
         Pair(
             { SessionConfig.defaults with
-                WindowSteps = 16 },
+                  WindowSteps = 16
+                  TxQueueCells = 512
+                  OrdinaryQueueCells = 512 },
             1,
             0.0,
             911,
@@ -592,4 +698,50 @@ let ``srcgate names a full ordinary queue and clears after a send turn`` () =
     let after = gate ()
     Assert.True(turns < 32, sprintf "the queue bit never cleared in %d send turns: srcgate=%s" turns after)
     Assert.True((Int32.Parse after) &&& 4 = 0, sprintf "queue bit must clear after sending: srcgate=%s" after)
+
+[<Fact>]
+let ``the default shallow queue refuses bulk, then a draining path and a peer ack let the same bytes through intact`` () =
+    // The production default OrdinaryQueueCells = 64 is a real admission limit, not a
+    // suggestion: with no path turn the bulk queue fills and refuses a source. A path
+    // that drains and a peer ack that releases custody must then carry the same input
+    // through byte-exact, so the refusal is backpressure and not data loss.
+    let config = SessionConfig.defaults
+    let pair = Pair(config, 1, 0.0, 41)
+    let c = pair.Client
+    let mutable slot = -1
+    Assert.True(c.TryOpenFlow(&slot))
+    let payload = Array.init 400_000 (fun i -> byte (i * 29 + i / 379))
+    let mutable sent = 0
+    // No path turn: the shallow ordinary queue must refuse further bulk.
+    sent <- sent + pair.Feed(c, slot, ReadOnlySpan(payload, sent, payload.Length - sent), false)
+    Assert.True(sent < payload.Length, sprintf "the default queue took the whole input (%d bytes)" sent)
+    Assert.True(c.Tx.Queued >= config.OrdinaryQueueCells,
+        sprintf "the ordinary queue must reach its %d-cell limit, queued %d" config.OrdinaryQueueCells c.Tx.Queued)
+    Assert.True(c.Tx.Queued <= config.OrdinaryQueueCells + 16, sprintf "queued %d above the limit" c.Tx.Queued)
+    // Paths drain the queue, and the peer ack that follows releases custody, so the
+    // same bytes are accepted again.
+    let mutable rounds = 0
+    while c.Tx.Queued >= config.OrdinaryQueueCells && rounds < 64 do
+        pair.Round() |> ignore
+        rounds <- rounds + 1
+    Assert.True(c.Tx.Queued < config.OrdinaryQueueCells,
+        sprintf "the queue never drained in %d rounds (queued %d)" rounds c.Tx.Queued)
+    // Queue admission can resume before the peer receives a full step and
+    // returns its acknowledgement. Drive both ends until that separate event.
+    rounds <- 0
+    while c.Tx.PeerAck = 0UL && rounds < 256 do
+        pair.Round() |> ignore
+        rounds <- rounds + 1
+    Assert.True(c.Tx.PeerAck > 0UL, "the peer did not acknowledge the drained data")
+    rounds <- 0
+    while (sent < payload.Length || c.FlowSending slot || pair.ServerPort.Stream(slot).Length < int64 payload.Length || not (pair.ServerPort.Finished.Contains slot)) && rounds < 20_000 do
+        if sent < payload.Length then
+            sent <- sent + pair.Feed(c, slot, ReadOnlySpan(payload, sent, payload.Length - sent), true)
+        elif c.FlowSending slot then
+            // The data is in; the FIN still needs one empty source with fin set.
+            pair.Feed(c, slot, ReadOnlySpan.Empty, true) |> ignore
+        pair.Round() |> ignore
+        rounds <- rounds + 1
+    Assert.Equal(payload.Length, sent)
+    Assert.Equal<byte[]>(payload, pair.ServerPort.Stream(slot).ToArray())
 

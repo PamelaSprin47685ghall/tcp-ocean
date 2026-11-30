@@ -44,7 +44,15 @@ module SmallStep =
 type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEncoder, sealer: CellSealer,
             rho0: float, fecAdaptive: bool, rhoMin: float, rhoMax: float, rhoFloor: float,
             rhoGain: float, fecWindowCells: int,
-            maxPaths: int, queueLimit: int, clock: IClock, ?useWindowCodec: bool) =
+            maxPaths: int, queueLimit: int, clock: IClock, ?useWindowCodec: bool, ?ordinaryQueueLimit: int) =
+    let ordinaryLimit = defaultArg ordinaryQueueLimit 64
+    // `FillQueueRoom` compares both limits per call and never clamps them: a non-positive
+    // value would refuse every ordinary source for the life of the session.
+    do
+        if queueLimit < 1 then
+            invalidArg "queueLimit" (String.Format("queueLimit must be at least 1 (got {0})", queueLimit))
+        if ordinaryLimit < 1 then
+            invalidArg "ordinaryQueueLimit" (String.Format("ordinaryQueueLimit must be at least 1 (got {0})", ordinaryLimit))
     let windowMode = defaultArg useWindowCodec false
     let windowEncoder =
         if windowMode then
@@ -84,6 +92,17 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let mutable erasure = 0.05
     let smallParities = Array.init 17 (fun k -> if k = 0 then 0 else SmallStep.parities k 0.05)
     let mutable cellsSent = 0L
+    let mutable windowParityFrames = 0L
+    let mutable windowRepairFrames = 0L
+    let mutable windowRepairRepeatFrames = 0L
+    // These counters describe successful seals, not path commits or delivery.
+    let mutable dataFirst = 0L
+    let mutable dataRetry = 0L
+    let mutable repairFirst = 0L
+    let mutable repairRepeat = 0L
+    let mutable repairFirstWasDataFirst = 0L
+    let mutable parityInitial = 0L
+    let repairEmitted: uint16[] = Array.zeroCreate encoder.Capacity
     /// Adaptive parity ratio (spec 5.7). Each direction owns its TxHalf, so the
     /// uplink and the downlink estimate their loss from their own NACKs and never
     /// copy each other's ratio.
@@ -101,6 +120,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// queueing behind its own sends, and that is the spec's congestion signal: the loss is
     /// then ours, so adding parity only feeds the queue that causes it.
     let mutable rttRatio = 1.0
+    /// Consecutive adaptation rounds with rttRatio above the queueing threshold.
+    /// Repair-driven srtt inflation is bursty (falls back after the hole closes);
+    /// shaper/queueing-driven inflation is sustained. A sustained high ratio with
+    /// stable minRtt means the delay is queueing, not wire loss.
+    let mutable sustainedQueueRounds = 0
     let smooth = 1.0 / float (max 1 fecWindowCells)
     /// Eight adaptation rounds of history. A rise that raises the peer's measured loss is our
     /// own queue, not the wire, and must be taken back; one round is too short to see it.
@@ -113,6 +137,21 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// instantaneous peer report swings with burstiness; a ceiling must be derived from the
     /// loss the path actually holds.
     let mutable lossBase = 0.0
+    // Owner-thread diagnostics. Branch counters are cumulative, never reset by Describe.
+    // Branches: 0 hold, 1 max, 2 floor, 3 limit, 4 self-harm, 5 holes, 6 idle.
+    let rhoBranches = Array.zeroCreate<int64> 7
+    let mutable rhoRounds = 0L
+    let mutable rhoMean = 0.0
+    let mutable rhoP95 = 0.0
+    let mutable rhoHoles = 0.0
+    let mutable rhoReports = 0.0
+    let mutable rhoFloorSnapshot = 0.0
+    let mutable rhoLimitSnapshot = 0.0
+    let mutable rhoLastBranch = 0
+    let mutable queueingIndicatorSnapshot = 0.0
+    let mutable nackPrecise = 0L
+    let mutable nackOther = 0L
+    let mutable nackUnknown = 0L
 
     /// Track rho = safety * loss / (1 - loss): the parity ratio that covers the
     /// measured loss, floored so a quiet path still carries protection. Each
@@ -158,14 +197,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             // 176 lossless). Queueing protection stays: the controller still cannot climb past
             // `target`, and `target` itself is capped by RhoMax.
             if windowMode then
-                // Hole-driven proportional control. The receiver's bitmap NACKs measure exactly
-                // how many source slots the first round failed to decode. More holes per window
-                // than the target means parity undershoots the wire loss; fewer means overshoot.
-                // Unlike the erasure ledger this signal cannot confuse queueing with loss — a
-                // hole is a hole regardless of why the first copy went missing — so the loop is
-                // stable by construction: rho only rises while parity is verifiably insufficient.
-                // Target 1.5 holes per 64-symbol window: at that point most windows finish in the
-                // first round and the rest close with a single bitmap-NACK roundtrip.
+                // Control the reported holes per named step. The target is one count per
+                // report, not a count of unique lost symbols. Queueing and loss can both
+                // cause a gap when the receiver reports it.
                 let targetHoles = 1.0
                 // Parity must at least cover the erasure the peer reports. Without a floor the
                 // drift-down branches below are free to park at rhoFloor, and on a lossy path
@@ -179,13 +213,52 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // The floor must answer "is the code failing to decode now", not only "what
                 // did the peer report". peerErasure is a smoothed average that a halted link
                 // under-samples, so a floor built only on it can starve the parity that would
-                // restart that link. wndHoles is the sender's own exact count: four holes mean
-                // a window already failed its first round.
+                // restart that link. wndHoles is a decayed count of feedback events: repeated
+                // NACKs can recount a gap, and a zero lane means at least one hole.
+                if lossBase <= 0.0 then lossBase <- peerErasure
+                else lossBase <- lossBase + (peerErasure - lossBase) / 128.0
                 let holeFloor = if wndHoles >= 4.0 then min 0.25 (0.03 * wndHoles) else 0.0
+                // Queueing discrimination: repair-driven srtt inflation is bursty (the hole
+                // closes and srtt falls back within a round or two), while shaper/queueing-
+                // driven inflation is sustained (the queue does not drain because the shaper
+                // is the bottleneck). Track consecutive rounds with rttRatio above 1.5.
+                // Only sustained elevation is queueing; bursty elevation is repair.
+                if rttRatio > 1.5 then sustainedQueueRounds <- sustainedQueueRounds + 1
+                else sustainedQueueRounds <- 0
+                let queueingIndicator =
+                    if sustainedQueueRounds < 3 then 0.0
+                    else min 1.0 (max 0.0 (rttRatio - 1.5) / 1.5)
+                // When queueing is detected, dampen the erasure-driven floor: the erasure
+                // report is inflated by deadline violations from queueing delay, not wire loss.
+                // The dampening is proportional: at full queueing (indicator=1.0) the erasure
+                // floor is halved, never zeroed. holeFloor is untouched: actual holes still
+                // need coverage. rhoFloor is untouched: the absolute minimum is inviolable.
+                let erasureFloor =
+                    if peerErasure > 0.01 then
+                        let rawFloor = min 0.30 (2.0 * peerErasure)
+                        if queueingIndicator > 0.5 then rawFloor * (1.0 - queueingIndicator * 0.5)
+                        else rawFloor
+                    else 0.0
                 let floorEff =
-                    max rhoFloor
-                        (max holeFloor
-                             (if peerErasure > 0.01 then min 0.30 (2.0 * peerErasure) else 0.0))
+                    min rhoMax
+                        (max rhoFloor
+                            (max holeFloor erasureFloor))
+                // A strict 6 * peerErasure ceiling previously limited recovery at 5.28 %
+                // erasure: throughput fell from 106.7 to 17.6 Mbit/s when bursts needed
+                // more parity. Use the greater of current and sustained loss, with a 0.28
+                // minimum, to leave room for bursts while limiting parity-induced queueing.
+                // The floor takes precedence; the single arbitration below reduces an
+                // exceeded limit by at most 0.02 per round before considering hole growth.
+                let ceiling = min rhoMax (max 0.28 (2.5 * max lossBase peerErasure + 0.08))
+                let limit = max floorEff ceiling
+                rhoRounds <- rhoRounds + 1L
+                rhoMean <- mean
+                rhoP95 <- burst
+                rhoHoles <- wndHoles
+                rhoReports <- wndNackReports
+                rhoFloorSnapshot <- floorEff
+                rhoLimitSnapshot <- limit
+                queueingIndicatorSnapshot <- queueingIndicator
                 // Queueing note: drop-tail holes and wire-loss holes are indistinguishable to
                 // the sender, and every attempt to gate the climb on srtt collapsed real-loss
                 // throughput (drain: 5% loss 13 Mbit/s; freeze: 15% downlink 8 Mbit/s). The
@@ -201,8 +274,8 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // wire loss. Live 5 %-loss run: rho 0.070 -> 0.550 within one second while
                 // cell_loss went 0.0348 -> 0.1084, and the larger hole count then held
                 // wndHoles >= 8 and pinned the climb at RhoMax. Detect the pair (rho up, loss
-                // up) and take the rise back, then stay quiet for a few rounds so the queue
-                // drains before the next probe.
+                // up) and take the rise back. Cooldown limits another self-harm trigger;
+                // it does not suppress hole-driven growth.
                 if probeCooldown > 0 then probeCooldown <- probeCooldown - 1
                 // Compare against the round eight rounds back. A rise of 0.05 together with a
                 // loss step of 1.5x across eight rounds is the self-harm pair. A one-round
@@ -219,19 +292,31 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     && loss8 > 0.0
                     && peerErasure > loss8 * 1.5
                     && rho8 > rhoFloor
-                if selfHarm then
+                rhoLastBranch <- 0
+                if rho > rhoMax then
+                    rhoLastBranch <- 1
+                    rho <- rhoMax
+                elif rho < floorEff then
+                    rhoLastBranch <- 2
+                    rho <- floorEff
+                elif rho > limit then
+                    rhoLastBranch <- 3
+                    rho <- max limit (rho - 0.02)
+                elif selfHarm then
+                    rhoLastBranch <- 4
                     // Roll back to the eight-round baseline, but never below the floor: the floor
                     // is what covers the loss the peer actually reports and the holes the sender
                     // sees. Rolling back to rhoFloor alone produced a 0.020 <-> 0.217 sawtooth in
                     // the 5 %-loss matrix, and in every trough the decoder lacked parity: er_now
                     // froze at 746 pending erasures while tx_head = peer_ack and queued = 0, so
                     // the sender had nothing to do and the downlink fell 106.1 -> 7.4 Mbit/s.
-                    rho <- max floorEff rho8
+                    rho <- min rhoMax (max floorEff rho8)
                     probeCooldown <- 8
                     // Restart the window from the rolled-back state, so the stale history that
                     // fired cannot fire again on the next round.
                     histFill <- 0
                 elif wndNackReports >= 2.0 || wndHoles >= 8.0 then
+                    rhoLastBranch <- 5
                     let measured = wndHoles / max 1.0 wndNackReports
                     // Proportional control: step scales with the error relative to the target,
                     // so a loss spike converges in one or two adaptation rounds instead of
@@ -245,59 +330,55 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // deep undershoot: parity clearly overshoots, step down faster
                         rho <- max floorEff (rho - 0.02)
                     elif abs err >= 0.3 then
+                        // Queueing freeze: when sustained high rttRatio proves the delay is
+                        // queueing (not wire loss), climbing rho adds parity to an already
+                        // congested queue, worsening the very delay that caused the false
+                        // erasure report. Freeze upward movement but allow downward correction.
+                        let stepEff =
+                            if queueingIndicator > 0.8 && step > 0.0 then 0.0
+                            else step
                         // Deadband: without it, a measured rate marginally above target
                         // ratchets rho upward in small steps every round until it parks at
                         // the cap (zero-loss e2e: rho pinned at 0.55 on TUN drop-tail holes,
                         // uplink 156 -> 121 Mbit/s). Only errors large enough to matter move rho.
-                        rho <- rho + step |> max rhoFloor |> min rhoMax
+                        rho <- rho + stepEff |> max floorEff |> min limit
+                    else
+                        // Deadband decay: when the hole error is too small to act on but
+                        // queueing is confirmed (sustained high rttRatio), the current rho
+                        // is still over-provisioned for a lossless-shaped link. Decay
+                        // proportionally to the queueing indicator so the controller
+                        // actively drains toward the floor instead of parking in the
+                        // deadband. Rate is bounded: at full queueing 0.008/round, at
+                        // half 0.004/round. Never below floorEff. This is the active
+                        // correction that complements the passive climb freeze above.
+                        if queueingIndicator > 0.5 then
+                            rhoLastBranch <- 5
+                            let decay = 0.008 * queueingIndicator
+                            rho <- max floorEff (rho - decay)
                     wndHoles <- wndHoles * 0.5
                     wndNackReports <- wndNackReports * 0.5
-                elif wndNackReports < 0.05 then
-                    // No holes worth acting on for a whole adaptation round: either the link is
-                    // clean or parity is pure overhead. Drift down slowly; the rise above is much
-                    // faster, so a loss step is caught within a few windows while the tax on a
-                    // clean link decays toward the floor. rhoFloor is the safety net.
-                    //
-                    // The test used to be `wndNackReports = 0.0`, which is unreachable: the
-                    // accumulator below decays by 0.98, and a float that was ever 2 or more only
-                    // approaches zero, never lands on it. The branch was dead code, so rho could
-                    // only rise. A live session sat at rho 0.550 on cell_loss 0.0045 and spent a
-                    // third of the downlink on parity it did not need.
-                    rho <- max floorEff (rho - 0.005)
+                else
+                    rhoLastBranch <- 6
+                    // With insufficient evidence for a hole response, decay toward the
+                    // current floor. The floor still protects reported loss and holes.
+                    // When queueing is confirmed, accelerate the decay proportionally:
+                    // the parity is feeding a queue, not covering loss.
+                    let idleDecay =
+                        if queueingIndicator > 0.5 then 0.005 + 0.008 * queueingIndicator
+                        else 0.005
+                    rho <- max floorEff (rho - idleDecay)
+                rhoBranches.[rhoLastBranch] <- rhoBranches.[rhoLastBranch] + 1L
                 // decay the accumulators even when below the report threshold, so stale
                 // evidence from a previous traffic phase cannot steer a new one. Snap to zero
                 // below the deadband so the drift-down branch above stays reachable.
                 wndHoles <- if wndHoles < 0.05 then 0.0 else wndHoles * 0.98
                 wndNackReports <- if wndNackReports < 0.05 then 0.0 else wndNackReports * 0.98
-                if lossBase <= 0.0 then lossBase <- peerErasure
-                else lossBase <- lossBase + (peerErasure - lossBase) / 128.0
-                // Ceiling from the sustained loss. The 5 %-loss matrix climbed to RhoMax 0.550
-                // while cell_loss sat near 0.10: 1.55x on the wire filled the 200 Mbit/s shaping
-                // queue, its drop-tail looked exactly like wire loss, and the hole count held
-                // wndHoles >= 8 so the rise never stopped - a self-feeding loop the eight-round
-                // self-harm test cannot see once rho is already pinned at the cap (it needs
-                // rho > rho8 + 0.05, which is false at the top). A ceiling at 2.5x the sustained
-                // loss plus 0.08 covers p/(1-p) with margin for bursts (5 % -> 0.205,
-                // 10 % -> 0.33) and still leaves the lossless optimum of 0.15-0.27 alone, since
-                // its baseline sits near 0.02 and the 0.28 floor of the expression dominates.
-                // This is a ceiling only: the hole-driven rise below may still reach it, and
-                // floorEff keeps priority so a real decode failure never loses its parity.
-                let rhoCeiling = min rhoMax (max 0.28 (2.5 * lossBase + 0.08))
-                if rho > rhoCeiling then rho <- max floorEff (max rhoCeiling (rho - 0.02))
                 // Remember this round for the self-harm test above. Only window mode climbs on
                 // hole evidence, so only window mode needs the ring.
                 rhoHist.[histIdx] <- rho
                 lossHist.[histIdx] <- peerErasure
                 histIdx <- (histIdx + 1) &&& 7
                 if histFill < 8 then histFill <- histFill + 1
-                // An erasure-ratio ceiling used to sit here:
-                //   max 0.12 (min rhoMax (6.0 * peerErasure))
-                // It is gone because it bound at the wrong place. At 5.28 % measured erasure it
-                // computes 0.317, and the 5 %-loss matrix needs more parity than that: recovery
-                // collapsed to 2.3 % and the downlink went from 106.7 to 17.6 Mbit/s, so the cap
-                // cost more than the redundancy it saved. Bursty loss is the case FEC exists for,
-                // so the hole loop above keeps full authority and the floor is the only clamp.
-                // Do not reintroduce a ratio here without re-running the 5 %-loss matrix.
             else
                 let congested = rttRatio > 2.0
                 // A standing queue alone must never hold redundancy at zero while the peer still
@@ -329,6 +410,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// and BOOSTER for them are pure waste, and they prove the hole below them. Cleared
     /// when the step is sealed again.
     let peerDecoded: bool[] = Array.zeroCreate encoder.Capacity
+    /// Slots proved present by a valid precise NACK for the current sealed step.
+    /// The receiver retains known sources until custody advances beyond that step.
+    let peerKnownSlots: uint16[] = Array.zeroCreate encoder.Capacity
     let mutable uniqueRendered = 0L
     /// Cumulative first-copy cells the peer has in custody (sum of uniqueCells over acked steps).
     let mutable uniqueAcked = 0L
@@ -368,6 +452,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let firstSendNs: int64[] = Array.zeroCreate encoder.Capacity
     /// Last BOOSTER (or DATA-repair) send time for the step; 0 if never repaired.
     let lastRepairNs: int64[] = Array.zeroCreate encoder.Capacity
+    /// Last tail fallback attempt, including a no-op for an already known step.
+    /// This schedules the next attempt without marking an unsent repair for Karn.
+    let windowTailAttemptNs: int64[] = Array.zeroCreate encoder.Capacity
     /// BOOSTER seeds already used for this generation of the step (0..256).
     let repairCount: int[] = Array.zeroCreate encoder.Capacity
     /// Deficit remembered from a NACK until a due repair is sent.
@@ -468,6 +555,23 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         uniqueArrived <- n
 
 
+    /// Drop queued originals already made obsolete by acknowledgement or repair.
+    let pruneQueueHead () =
+        let mutable c = Unchecked.defaultof<Candidate>
+        let obsolete (candidate: Candidate) =
+            candidate.Step < peerAck
+            || peerDecoded.[int (candidate.Step % uint64 peerDecoded.Length)]
+        let alreadySent (candidate: Candidate) =
+            windowMode && candidate.Kind = CellType.Data
+            && (renderedData.[int (candidate.Step % uint64 renderedData.Length)]
+                &&& (1us <<< int candidate.Index)) <> 0us
+        while urgent.TryPeek(&c) && (obsolete c || alreadySent c) do
+            if obsolete c then droppedAcked <- droppedAcked + 1L
+            urgent.Dequeue() |> ignore
+        while queue.TryPeek(&c) && (obsolete c || alreadySent c) do
+            if obsolete c then droppedAcked <- droppedAcked + 1L
+            queue.Dequeue() |> ignore
+
     let seal (k: int) (small: bool) =
         let target = if fillingUrgent then urgent else queue
         let wasUrgent = fillingUrgent
@@ -482,10 +586,13 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         spilled.[index t] <- spillPending && not wasUrgent
         spillPending <- false
         renderedData.[si] <- 0us
+        repairEmitted.[si] <- 0us
         peerDecoded.[si] <- false
+        peerKnownSlots.[si] <- 0us
         sealNs.[si] <- clock.FreshNs()
         firstSendNs.[si] <- 0L
         lastRepairNs.[si] <- 0L
+        windowTailAttemptNs.[si] <- 0L
         repairCount.[si] <- 0
         pendingDeficit.[si] <- 0
         nextDeadlineNs.[si] <- 0L
@@ -526,6 +633,13 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.Rho = rho
     /// The peer's reported erasure rate of this direction (0..1).
     member _.CellLoss = peerErasure
+    member _.RhoControl =
+        { Rounds = rhoRounds; Mean = rhoMean; P95 = rhoP95; PeerErasure = peerErasure
+          LossBase = lossBase; Holes = rhoHoles; Reports = rhoReports
+          Floor = rhoFloorSnapshot; Limit = rhoLimitSnapshot; LastBranch = rhoLastBranch
+          BranchCounts = Array.copy rhoBranches
+          PreciseLanes = nackPrecise; OtherLanes = nackOther; UnknownLanes = nackUnknown
+          QueueingIndicator = queueingIndicatorSnapshot }
     member _.SymbolSize = symbolSize
     /// Bytes still sitting in the send queues. Credit grants are not included.
     member _.QueuedBytes = int64 (queue.Count + urgent.Count + repairs.Count) * int64 symbolSize
@@ -554,6 +668,31 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.UrgentSteps = urgentSteps
     member _.UrgentSources = urgentSources
     member _.CellsSent = cellsSent
+    member _.WindowParityFrames = windowParityFrames
+    member _.WindowRepairFrames = windowRepairFrames
+    member _.WindowRepairRepeatFrames = windowRepairRepeatFrames
+    member _.DataFirst = dataFirst
+    member _.DataRetry = dataRetry
+    member _.RepairFirst = repairFirst
+    member _.RepairRepeat = repairRepeat
+    member _.RepairFirstWasDataFirst = repairFirstWasDataFirst
+    member _.ParityInitial = parityInitial
+    /// This method must run on the session owner, which owns all three rings.
+    member _.CauseSteps(maxEntries: int) =
+        let limit = max 0 maxEntries
+        let entries = ResizeArray<TxCauseStep>(min limit encoder.Capacity)
+        let mutable step = peerAck
+        let mutable truncated = false
+        while step < encoder.Head && not truncated do
+            let k = encoder.StepUsed step
+            if k > 0 then
+                if entries.Count >= limit then truncated <- true
+                else
+                    let si = int (step % uint64 renderedData.Length)
+                    entries.Add({ Step = step; Used = k; FirstDataMask = renderedData.[si]
+                                  RepairEverMask = repairEmitted.[si]; PeerKnownMask = peerKnownSlots.[si] })
+            step <- step + 1UL
+        struct (entries.ToArray(), truncated)
     /// Cells sealed into the queues, cells dropped because peer_ack passed them, and the
     /// high-water mark of the cell queues.
     member _.SealedCells = sealedCells
@@ -588,12 +727,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.FillEncoderRoom =
         encoder.HeldSteps + min (int reserveSteps) (encoder.Capacity / 8) < encoder.Capacity
 
-    /// The ordinary cell queue is below queueLimit, so local input can enter the encoder
-    /// instead of waiting in the local sockets.
-    member _.FillQueueRoom = queue.Count < queueLimit
+    /// Both limits gate new ordinary steps. A step already open can exceed them when sealed.
+    member _.FillQueueRoom = queue.Count < queueLimit && queue.Count < ordinaryLimit
 
     /// True when a new bulk source can go into the current step now (window and peer grant).
-    /// A new step also waits while queueLimit cells wait for a path: local input then stays in
+    /// A new step also waits while the ordinary soft limit is reached: local input stays in
     /// the local sockets (back-pressure to the application) instead of in this queue.
     /// The three named members are the same expressions this gate uses, so the printed
     /// register in Describe() cannot drift from the decision.
@@ -695,10 +833,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         boostSentNs.[bi] <- 0L
                         tSp <- tSp + 1UL
                     let mutable tSamp = ack
+                    let mutable back = 0
                     let mutable foundClean = false
                     let mutable sealAt = 0L
-                    while tSamp > peerAck && not foundClean do
+                    while tSamp > peerAck && back < 16 && not foundClean do
                         tSamp <- tSamp - 1UL
+                        back <- back + 1
                         let si = int (tSamp % uint64 lastRepairNs.Length)
                         if lastRepairNs.[si] = 0L then
                             foundClean <- true
@@ -1074,12 +1214,30 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // at 64 bits and hand that step another step's lane, requesting slots
                         // it does not lack while its real holes were never asked for.
                         let lane = if j < 4 then int ((lanes >>> (16 * j)) &&& 0xFFFFUL) else 0
-                        let mask =
-                            if lane <> 0 then uint16 lane &&& uint16 ((1u <<< k) - 1u)
-                            else uint16 ((1u <<< k) - 1u)
-                        // Hole feedback: each set lane bit is a measured hole the first round
-                        // failed to close. Accumulate a smoothed holes-per-window rate.
-                        if lane <> 0 then
+                        let valid = uint16 ((1u <<< k) - 1u)
+                        // Only a valid, nonzero lane proves which slots are known.
+                        // Preserve the existing request policy for malformed lanes.
+                        let precise = lane <> 0 && (uint16 lane &&& ~~~valid) = 0us
+                        let requested = if lane <> 0 then uint16 lane &&& valid else valid
+                        let si = int (t % uint64 peerKnownSlots.Length)
+                        if precise then
+                            let known = valid &&& ~~~requested
+                            peerKnownSlots.[si] <- peerKnownSlots.[si] ||| known
+                            windowRepairs.RemoveKnown(t, known)
+                        // Reordered, bitmap-less, or malformed feedback cannot revoke earlier
+                        // positive custody evidence. Tail and parity fallback remain independent.
+                        let mask = requested &&& ~~~peerKnownSlots.[si]
+                        // Positive custody evidence cannot be revoked by a reordered precise
+                        // report. Count only slots that can still be missing; a fully stale
+                        // report contributes neither holes nor a denominator. FFFF retains
+                        // the conservative unknown-length accounting.
+                        if precise && lane <> 0xFFFF then
+                            if mask <> 0us then
+                                nackPrecise <- nackPrecise + 1L
+                                wndHoles <- wndHoles + float (System.Numerics.BitOperations.PopCount(uint32 mask))
+                                wndNackReports <- wndNackReports + 1.0
+                        elif lane <> 0 then
+                            nackOther <- nackOther + 1L
                             wndHoles <- wndHoles + float (System.Numerics.BitOperations.PopCount(uint32 lane))
                             wndNackReports <- wndNackReports + 1.0
                         else
@@ -1089,6 +1247,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                             // ignoring those reports left `wndNackReports` at zero, so the only
                             // branch that ever ran was the drift-down and rho parked at its
                             // floor (0.02) on a 5.7 %-loss link.
+                            nackUnknown <- nackUnknown + 1L
                             wndHoles <- wndHoles + 1.0
                             wndNackReports <- wndNackReports + 1.0
                         if mask <> 0us && not (windowRepairs.TryRequest(t, mask)) then
@@ -1158,19 +1317,19 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.HeartbeatDue =
         let now = clock.NowNs()
         peerAck < encoder.Head && encoder.Head > 0UL && queue.Count = 0 && urgent.Count = 0 && repairs.Count = 0
-        && (not windowMode || windowRepairs.Count = 0)
+        && (not windowMode || not (windowRepairs.HasReady || windowRepairs.HasHeld))
         && now - lastSourceNs >= 50_000_000L && now - lastHeartbeatNs >= 50_000_000L
 
     /// Window-mode tail fallback is armed even before the first RTT sample.
     /// Only the oldest unacknowledged step is retried, with a bounded cadence.
     member private this.WindowRepairDeadline =
-        if not windowMode || peerAck >= encoder.Head || windowRepairs.Count > 0 then Int64.MaxValue
+        if not windowMode || peerAck >= encoder.Head || (windowRepairs.HasReady || windowRepairs.HasHeld) then Int64.MaxValue
         else
             let si = int (peerAck % uint64 firstSendNs.Length)
             let sent = firstSendNs.[si]
             if sent <= 0L then Int64.MaxValue
             else
-                let reference = max sent lastRepairNs.[si]
+                let reference = max sent (max lastRepairNs.[si] windowTailAttemptNs.[si])
                 // The floor must scale with the path: a hard 200 ms floor retransmitted every
                 // step before its acknowledgement could possibly return at rtt400 (measured:
                 // 16 757 stale frames flooding the client, ack starved, downlink stuck at
@@ -1188,10 +1347,17 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member this.NextHeartbeatNs =
         let heartbeat =
             if peerAck < encoder.Head && encoder.Head > 0UL && queue.Count = 0 && urgent.Count = 0 && repairs.Count = 0
-               && (not windowMode || windowRepairs.Count = 0) then
+               && (not windowMode || not (windowRepairs.HasReady || windowRepairs.HasHeld)) then
                 max lastSourceNs lastHeartbeatNs + 50_000_000L
             else Int64.MaxValue
         min heartbeat this.WindowRepairDeadline
+
+    member _.NextRepairNs =
+        if not windowMode then Int64.MaxValue
+        else
+            match windowRepairs.NextDeadlineNs with
+            | ValueSome due -> due
+            | ValueNone -> Int64.MaxValue
 
     /// Render and seal a HEARTBEAT for path.
     member this.RenderHeartbeat(frame: Span<byte>, path: uint16, ackLo: uint64, grant: uint16, erasureQ16: uint16) =
@@ -1213,14 +1379,15 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member this.Prepare () =
         if windowMode then
             let now = clock.FreshNs()
+            windowRepairs.PromoteDue now
             if now >= this.WindowRepairDeadline && peerAck < encoder.Head then
                 let step = peerAck
                 let k = encoder.StepUsed step
                 if k > 0 then
-                    let mask = uint16 ((1u <<< k) - 1u)
-                    if windowRepairs.TryRequest(step, mask) then
-                        let si = int (step % uint64 lastRepairNs.Length)
-                        lastRepairNs.[si] <- now
+                    let si = int (step % uint64 lastRepairNs.Length)
+                    let mask = uint16 ((1u <<< k) - 1u) &&& ~~~peerKnownSlots.[si]
+                    if mask = 0us || windowRepairs.TryRequest(step, mask) then
+                        windowTailAttemptNs.[si] <- now
                     else
                         invalidOp "window repair capacity invariant violated"
         elif newRepair then this.DrainDueRepairs()
@@ -1229,23 +1396,17 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
               && (c.Step + uint64 (max 1uy c.Span) <= peerAck
                   || peerDecoded.[int (c.Step % uint64 peerDecoded.Length)]) do
             repairs.Dequeue() |> ignore
-        while urgent.TryPeek(&c)
-              && (c.Step < peerAck || peerDecoded.[int (c.Step % uint64 peerDecoded.Length)]) do
-            droppedAcked <- droppedAcked + 1L
-            urgent.Dequeue() |> ignore
-        while queue.TryPeek(&c)
-              && (c.Step < peerAck || peerDecoded.[int (c.Step % uint64 peerDecoded.Length)]) do
-            droppedAcked <- droppedAcked + 1L
-            queue.Dequeue() |> ignore
+        // Explicit repairs stay in their own queues and are never filtered here.
+        pruneQueueHead ()
 
     /// True when a BOOSTER (or other repair cell) is at the head of the send queues.
     member this.RepairWaiting =
         this.Prepare()
-        repairs.Count > 0 || (windowMode && windowRepairs.Count > 0)
+        repairs.Count > 0 || (windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld))
 
     /// True when a cell waits. No queue mutation: `Prepare` is the step that drains.
     member this.HasCandidate =
-        repairs.Count > 0 || urgent.Count > 0 || queue.Count > 0 || (windowMode && windowRepairs.Count > 0)
+        repairs.Count > 0 || urgent.Count > 0 || queue.Count > 0 || (windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld))
 
     /// Seal a rendered frame with the next counter of this direction (one counter seals
     /// one plaintext only).
@@ -1300,7 +1461,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             let windowRepair = windowMode && allowRepair && windowRepairs.TryBegin(&repairStep, &repairSlot)
             if not allowRepair && repairs.Count > 0 && urgent.Count = 0 && queue.Count = 0 then
                 done' <- true
-            elif not allowRepair && windowMode && windowRepairs.Count > 0 && urgent.Count = 0 && queue.Count = 0 then
+            elif not allowRepair && windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld) && urgent.Count = 0 && queue.Count = 0 then
                 done' <- true
             else
                 // Whether this cell came from the solicited repair queue, so a rendered repair
@@ -1310,13 +1471,14 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 c <- if windowRepair then { Kind = CellType.Data; Step = repairStep; Index = byte repairSlot; Span = 0uy; Round = 0uy }
                      elif allowRepair && repairs.Count > 0 then
                          fromRepairs <- true
-                         repairs.Dequeue()
-                     elif urgent.Count > 0 then urgent.Dequeue() else queue.Dequeue()
+                         repairs.Peek()
+                     elif urgent.Count > 0 then urgent.Peek() else queue.Peek()
                 let t = c.Step
                 let k = encoder.StepUsed t
                 let symbol = frame.Slice(Layout.SymbolOffset, symbolSize)
                 let mutable windowMeta = Unchecked.defaultof<Meta>
                 let mutable windowParity = false
+                let mutable discardedKnownParity = false
                 let rendered =
                     if k = 0 then false
                     elif c.Kind = CellType.Data then
@@ -1326,19 +1488,23 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         let codec = windowEncoder.Value
                         let p = codec.NextParityIndex(t / 4UL)
                         if p < 0 then
-                            let mask = uint16 ((1u <<< k) - 1u)
-                            if not (windowRepairs.TryRequest(t, mask)) then
+                            let si = int (t % uint64 peerKnownSlots.Length)
+                            let mask = uint16 ((1u <<< k) - 1u) &&& ~~~peerKnownSlots.[si]
+                            if mask <> 0us && not (windowRepairs.TryRequest(t, mask)) then
                                 invalidOp "window repair capacity invariant violated"
+                            if urgent.Count > 0 then urgent.Dequeue() |> ignore else queue.Dequeue() |> ignore
+                            discardedKnownParity <- mask = 0us
                             false
                         else
-                            windowParity <- codec.TryRenderWindowParity(t, p, symbol, &windowMeta)
+                            windowParity <- codec.TryRenderWindowParityForStep(t, p, symbol, &windowMeta)
                             windowParity
                     elif c.Kind = CellType.Booster then encoder.TryRenderBooster(t, int c.Span, int c.Index, symbol)
                     else encoder.TryRenderParity(t, int c.Index, field, false, symbol)
                 this.LastRenderedWasRepair <- rendered && (fromRepairs || windowRepair)
-                if windowRepair && not rendered then
-                    windowRepairs.Complete false |> ignore
-                    done' <- true
+                if not rendered then
+                    if windowRepair then windowRepairs.Complete(false, 0L, 0L) |> ignore
+                    if discardedKnownParity then pruneQueueHead ()
+                    else done' <- true
                 if rendered && TraceGate.On then
                     let kind =
                         if c.Kind = CellType.Data then 0
@@ -1365,6 +1531,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     frame.[frame.Length - 2] <- 13uy
                     frame.[frame.Length - 1] <- 10uy
                     this.Seal(frame, path)
+                    if fromRepairs then repairs.Dequeue() |> ignore
+                    elif urgent.Count > 0 then urgent.Dequeue() |> ignore
+                    else queue.Dequeue() |> ignore
                     boostersSent <- boostersSent + 1L
                     let nowB = clock.NowNs()
                     for j in 0 .. int c.Span - 1 do
@@ -1372,9 +1541,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     ok <- true
                     done' <- true
                 elif rendered then
-                    for i in 0 .. 5 do
-                        let r = CodeGraph.Strides.[i]
-                        kHist.[i] <- if t < r then 0 else (let h = encoder.StepUsed(t - r) in if h = 0 then 16 else h)
+                    if not windowMode then
+                        for i in 0 .. 5 do
+                            let r = CodeGraph.Strides.[i]
+                            kHist.[i] <- if t < r then 0 else (let h = encoder.StepUsed(t - r) in if h = 0 then 16 else h)
                     let meta =
                         if windowParity then
                             { windowMeta with RxWinGrant = grant; AckStepLo = ackLo
@@ -1389,17 +1559,56 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     frame.[frame.Length - 1] <- 10uy
                     if t > carrierWm.[int path] then carrierWm.[int path] <- t
                     this.Seal(frame, path)
-                    if windowParity then windowEncoder.Value.CommitParityIndex(t / 4UL)
+                    if c.Kind = CellType.Parity && not fromRepairs then
+                        parityInitial <- parityInitial + 1L
                     if windowRepair then
-                        lastRepairNs.[int (t % uint64 lastRepairNs.Length)] <- clock.FreshNs()
-                        windowRepairs.Complete true |> ignore
+                        let si = int (t % uint64 renderedData.Length)
+                        let bit = 1us <<< repairSlot
+                        if repairEmitted.[si] &&& bit <> 0us then
+                            repairRepeat <- repairRepeat + 1L
+                        else
+                            repairFirst <- repairFirst + 1L
+                            if renderedData.[si] &&& bit = 0us then
+                                repairFirstWasDataFirst <- repairFirstWasDataFirst + 1L
+                    if windowParity then
+                        windowParityFrames <- windowParityFrames + 1L
+                        windowEncoder.Value.CommitParityIndex(t / 4UL)
+                    if windowRepair then
+                        windowRepairFrames <- windowRepairFrames + 1L
+                        let si = int (t % uint64 repairEmitted.Length)
+                        let bit = 1us <<< repairSlot
+                        if repairEmitted.[si] &&& bit <> 0us then
+                            windowRepairRepeatFrames <- windowRepairRepeatFrames + 1L
+                        repairEmitted.[si] <- repairEmitted.[si] ||| bit
+                        let now = clock.FreshNs()
+                        lastRepairNs.[int (t % uint64 lastRepairNs.Length)] <- now
+                        let wait = int64 this.RepairWaitNs
+                        // SRTT is seeded at 100 ms and RTTVAR at 0, so a positive SRTT does not
+                        // prove that a sample exists. The windowed minimum does: it stays
+                        // Int64.MaxValue until the first clean sample. Before that sample this
+                        // cooldown is the only repair clock for a hole no NACK reports, and it
+                        // must not undercut the tail timer's 200 ms default-RTT floor (see
+                        // `WindowRepairDeadline`) or the step is retransmitted before its own
+                        // acknowledgement could return.
+                        let rttKnown = min minCurNs minPrevNs <> Int64.MaxValue
+                        let cooldown =
+                            if rttKnown then
+                                max 50_000_000L (min 8_000_000_000L (max wait (int64 srttNs + max 25_000_000L (int64 (2.0 * rttvarNs)))))
+                            else max 200_000_000L wait
+                        windowRepairs.Complete(true, now, cooldown) |> ignore
+                    elif fromRepairs then repairs.Dequeue() |> ignore
+                    elif urgent.Count > 0 then urgent.Dequeue() |> ignore
+                    else queue.Dequeue() |> ignore
                     let first =
                         if c.Kind <> CellType.Data then true
                         else
                             let si = int (t % uint64 renderedData.Length)
                             let bit = uint16 (1 <<< int c.Index)
-                            if renderedData.[si] &&& bit <> 0us then false
+                            if renderedData.[si] &&& bit <> 0us then
+                                dataRetry <- dataRetry + 1L
+                                false
                             else
+                                dataFirst <- dataFirst + 1L
                                 renderedData.[si] <- renderedData.[si] ||| bit
                                 true
                     if first then
@@ -1484,7 +1693,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         frame.[frame.Length - 2] <- 13uy
         frame.[frame.Length - 1] <- 10uy
         this.Seal(frame, path)
-        if windowMode && parityRendered then windowEncoder.Value.CommitParityIndex(parityWindow)
+        if windowMode && parityRendered then
+            windowParityFrames <- windowParityFrames + 1L
+            windowEncoder.Value.CommitParityIndex(parityWindow)
         fillsSent <- fillsSent + 1L
         meta.Type
 
@@ -1496,16 +1707,28 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     interface ITxHalf with
         member this.Rho = this.Rho
         member this.CellLoss = this.CellLoss
+        member this.RhoControl = this.RhoControl
         member this.QueueMemoryBytes = this.QueueMemoryBytes
         member this.PeerAck = this.PeerAck
         member this.GrantLimit = this.GrantLimit
         member this.Head = this.Head
+        member this.QueuedBytes = this.QueuedBytes
         member this.Queued = this.Queued
         member this.UrgentQueued = this.UrgentQueued
         member this.UrgentFull = this.UrgentFull
         member this.UrgentSteps = this.UrgentSteps
         member this.UrgentSources = this.UrgentSources
         member this.CellsSent = this.CellsSent
+        member this.WindowParityFrames = this.WindowParityFrames
+        member this.WindowRepairFrames = this.WindowRepairFrames
+        member this.WindowRepairRepeatFrames = this.WindowRepairRepeatFrames
+        member this.DataFirst = this.DataFirst
+        member this.DataRetry = this.DataRetry
+        member this.RepairFirst = this.RepairFirst
+        member this.RepairRepeat = this.RepairRepeat
+        member this.RepairFirstWasDataFirst = this.RepairFirstWasDataFirst
+        member this.ParityInitial = this.ParityInitial
+        member this.CauseSteps(maxEntries) = this.CauseSteps(maxEntries)
         member this.SealedCells = this.SealedCells
         member this.DroppedAcked = this.DroppedAcked
         member this.QueueHigh = this.QueueHigh
@@ -1544,6 +1767,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         member this.OnNack(t, span, deficit, masks) = this.OnNack(t, span, deficit, masks)
         member this.HeartbeatDue = this.HeartbeatDue
         member this.NextHeartbeatNs = this.NextHeartbeatNs
+        member this.NextRepairNs = this.NextRepairNs
         member this.RenderHeartbeat(frame, path, ack, grant, erasure) = this.RenderHeartbeat(frame, path, ack, grant, erasure)
         member this.Prepare() = this.Prepare()
         member this.RepairWaiting = this.RepairWaiting

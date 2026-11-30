@@ -266,7 +266,7 @@ let ``a truncated record leaves the diagnostic tail unknown instead of zero`` ()
     Assert.Equal(-1L, short.BytesSent)
     Assert.Equal(-1L, short.ReordSeen)
     // An incomplete sample must never rank as healthy.
-    Assert.False((PathHealth.ofInfo 1L short 0.0).Valid)
+    Assert.False((PathHealth.ofInfo 1L short 0.0 false).Valid)
 
 [<Fact>]
 let ``a health snapshot clamps unknown fields and carries a retransmit ratio`` () =
@@ -278,7 +278,7 @@ let ``a health snapshot clamps unknown fields and carries a retransmit ratio`` (
     set32 136 500
     set32 148 30_000
     let info = (KernelTcpInfo.parse(ReadOnlySpan bytes)).Value
-    let health = PathHealth.ofInfo 12L info 0.25
+    let health = PathHealth.ofInfo 12L info 0.25 true
     Assert.True health.Valid
     Assert.Equal(12L, health.SampledNs)
     Assert.Equal(uint32 (40 * 1448), health.CwndBytes)

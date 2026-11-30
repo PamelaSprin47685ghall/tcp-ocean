@@ -6,10 +6,154 @@ open System.IO
 open Xunit
 open Tbt.Contracts
 open Tbt.Session
+open Tbt.Wire
 open Tbt.Session.Handshake
 open Tbt.Crypto.Bootstrap
 open Tbt.Tests.SessionTests
 open Tbt.Tests.SessionTestsB
+
+/// Fixtures that seal several steps through `Feed` + `Flush` with no path need room
+/// for the whole preset. The production default (64) is a deliberate backpressure
+/// gate; these tests measure sealing, RTT and repair scheduling, not capacity, so they
+/// widen only their own local config. Product defaults stay untouched.
+let presetRoomy = { SessionConfig.defaults with OrdinaryQueueCells = 512 }
+/// Same, with flow credit off: the repair-scheduler tests drive acks and NACKs by hand.
+let presetRoomyNoCredit = { presetRoomy with Credit = { CreditPolicy.defaults with Enabled = false } }
+/// Same, plus the opt-in per-step scheduler those tests exercise.
+let presetRoomyNewRepair = { presetRoomyNoCredit with NewRepair = true }
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``pending window NACK follows receive progress before rendering`` (closeLastGap: bool) =
+    let pair = Pair(SessionConfig.defaults, 1, 0.0, 735, window = true)
+    let sender, receiver = pair.Client, pair.Server
+    let frame = Array.zeroCreate<byte> sender.FrameLength
+    let symbol = sender.SymbolSize
+    let send (step: int) (slot: int) =
+        Array.Clear frame
+        let meta = Tbt.Session.WindowBridge.sourceMeta (uint64 step) slot 2
+        Tbt.Wire.FrameMath.writeChunkHeader symbol (Span frame)
+        Tbt.Wire.Meta.write meta (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+        let offset = step * 2 + slot
+        let flags = if offset = 0 then StreamFlags.Open else StreamFlags.None
+        Tbt.Wire.SourceEnvelope.write
+            { RealLength = 1; FlowSlot = 0uy; Flags = flags; FlowGeneration = 1u
+              StreamOffset = uint64 offset }
+            (Span(frame, Layout.SymbolOffset, symbol))
+        frame.[Layout.SymbolOffset + Layout.EnvelopeLength] <- byte (offset + 1)
+        frame.[frame.Length - 2] <- 13uy
+        frame.[frame.Length - 1] <- 10uy
+        sender.Tx.Seal(Span frame, 0us)
+        Assert.NotEqual(UInt64.MaxValue, receiver.OnFrame(0us, Span frame))
+
+    // Both authenticated steps lack slot 1. SeenEnd is 2; no later step is observed.
+    send 0 0
+    send 1 0
+    Assert.Equal(0UL, receiver.Frontier)
+    pair.Clock.Now <- pair.Clock.Now + 20_000_000L
+    receiver.Tick() // Arm a two-step, two-symbol NACK, but do not render it yet.
+    Assert.True(receiver.ControlWaiting)
+    send 0 1 // The pending request must not be rebased to steps 1 and 2.
+    Assert.Equal(1UL, receiver.Frontier)
+    if closeLastGap then
+        send 1 1
+        Assert.Equal(2UL, receiver.Frontier)
+
+    // The new frontier's gap passes the 5 ms reorder debounce, without a Tick
+    // that could replace the pending NACK. The closed-gap case remains quiet.
+    pair.Clock.Now <- pair.Clock.Now + 6_000_000L
+    Assert.True(receiver.TryProduce(0us, Span frame))
+    Assert.NotEqual(UInt64.MaxValue, sender.OnFrame(0us, Span frame))
+    let mutable meta = Unchecked.defaultof<Tbt.Wire.Meta>
+    Assert.True(Tbt.Wire.Meta.tryRead (ReadOnlySpan(frame, Layout.MetaOffset, Layout.MetaLength)) &meta)
+    Assert.Equal(CellType.WinAck, meta.Type)
+    let mutable head = Unchecked.defaultof<Tbt.Wire.WinAckHead>
+    Assert.True(Tbt.Wire.WinAck.tryReadHead (ReadOnlySpan(frame, Layout.SymbolOffset, symbol)) &head)
+    Assert.Equal(1UL, head.THi)
+    if closeLastGap then
+        Assert.Equal(2UL, head.TLo)
+        Assert.Equal(0uy, head.NackFlags &&& 1uy)
+        Assert.Equal(0us, head.Deficit)
+    else
+        Assert.Equal(1UL, head.TLo)
+        Assert.Equal(1uy, head.Span)
+        Assert.Equal(1us, head.Deficit)
+        Assert.Equal(3uy, head.NackFlags &&& 3uy)
+        Assert.Equal(2UL, head.MissingMasks)
+        Assert.True(head.TLo + uint64 head.Span <= head.THi + 1UL)
+
+[<Fact>]
+let ``authenticated WIN_ACK counts matching mean and percentile as one observation`` () =
+    // Compare the real receive path to one complete observation on an identical controller.
+    let config = { SessionConfig.defaults with FecAdaptive = true }
+    let pair = Pair(config, 1, 0.0, 731)
+    let expected = Pair(config, 1, 0.0, 732)
+    let mean = 8000us
+    let p95 = 30000us
+    let symbol = pair.ServerParams.Symbol
+    let frame = Array.zeroCreate<byte> pair.Server.FrameLength
+    let meta: Tbt.Wire.Meta =
+        { Type = CellType.WinAck; Flags = Tbt.Wire.MetaFlags.None; Slot = 0uy; StepUsed = 0uy
+          Aux = 0us; RxWinGrant = 0us; StepId = 0UL; AckStepLo = 0UL; CarrierWm = 42UL
+          KHist = 0u; ErasureQ16 = mean }
+    let head: Tbt.Wire.WinAckHead =
+        { TLo = 0UL; Deficit = 0us; Span = 0uy; NackFlags = 0uy
+          ErasureMeanQ16 = mean; ErasureP95Q16 = p95; THi = 0UL; RxTimeUs = 0UL
+          PathCount = 0; MissingMasks = 0UL; DecodedBitmap0 = 0UL; DecodedBitmap1 = 0UL
+          DecodedBitmap2 = 0UL; DecodedBitmap3 = 0UL; CtrlAckHi = 0u; CtrlAckBitmap = 0UL }
+    Tbt.Wire.FrameMath.writeChunkHeader symbol (Span frame)
+    Tbt.Wire.Meta.write meta (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+    Tbt.Wire.WinAck.writeHead head (Span(frame, Layout.SymbolOffset, symbol))
+    frame.[frame.Length - 2] <- 13uy
+    frame.[frame.Length - 1] <- 10uy
+    pair.Server.Tx.Seal(Span frame, 0us)
+    expected.Client.Tx.OnPeerErasure(mean, q95 = p95)
+    Assert.Equal(42UL, pair.Client.OnFrame(0us, Span frame))
+    Assert.Equal(0L, pair.Client.WinAcksRejected)
+    Assert.Equal(expected.Client.Tx.CellLoss, pair.Client.Tx.CellLoss, 12)
+    Assert.Equal(expected.Client.Tx.Rho, pair.Client.Tx.Rho, 12)
+    // A genuine percentile must matter; otherwise discarding it could pass above.
+    let meanOnly = Pair(config, 1, 0.0, 733)
+    meanOnly.Client.Tx.OnPeerErasure mean
+    Assert.NotEqual(meanOnly.Client.Tx.CellLoss, expected.Client.Tx.CellLoss)
+
+[<Theory>]
+[<InlineData(0)>]
+[<InlineData(1)>]
+[<InlineData(2)>]
+let ``other authenticated feedback retains its previous observations`` (caseId: int) =
+    let config = { SessionConfig.defaults with FecAdaptive = true }
+    let pair = Pair(config, 1, 0.0, 734 + caseId)
+    let expected = Pair(config, 1, 0.0, 744 + caseId)
+    let headerMean = 8000us
+    let bodyMean = 16000us
+    let p95 = 30000us
+    let symbol = pair.ServerParams.Symbol
+    let frame = Array.zeroCreate<byte> pair.Server.FrameLength
+    let kind = if caseId = 2 then CellType.Heartbeat else CellType.WinAck
+    let meta: Tbt.Wire.Meta =
+        { Type = kind; Flags = Tbt.Wire.MetaFlags.None; Slot = 0uy; StepUsed = 0uy
+          Aux = 0us; RxWinGrant = 0us; StepId = 0UL; AckStepLo = 0UL; CarrierWm = 42UL
+          KHist = 0u; ErasureQ16 = headerMean }
+    let head: Tbt.Wire.WinAckHead =
+        { TLo = 0UL; Deficit = 0us; Span = 0uy; NackFlags = 0uy
+          ErasureMeanQ16 = bodyMean; ErasureP95Q16 = p95; THi = 0UL; RxTimeUs = 0UL
+          PathCount = 0; MissingMasks = 0UL; DecodedBitmap0 = 0UL; DecodedBitmap1 = 0UL
+          DecodedBitmap2 = 0UL; DecodedBitmap3 = 0UL; CtrlAckHi = 0u; CtrlAckBitmap = 0UL }
+    Tbt.Wire.FrameMath.writeChunkHeader symbol (Span frame)
+    Tbt.Wire.Meta.write meta (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+    Tbt.Wire.WinAck.writeHead head (Span(frame, Layout.SymbolOffset, symbol))
+    if caseId = 1 then frame.[Layout.SymbolOffset + 34] <- 1uy
+    frame.[frame.Length - 2] <- 13uy
+    frame.[frame.Length - 1] <- 10uy
+    pair.Server.Tx.Seal(Span frame, 0us)
+    expected.Client.Tx.OnPeerErasure headerMean
+    if caseId = 0 then expected.Client.Tx.OnPeerErasure(bodyMean, q95 = p95)
+    Assert.Equal(42UL, pair.Client.OnFrame(0us, Span frame))
+    Assert.Equal((if caseId = 1 then 1L else 0L), pair.Client.WinAcksRejected)
+    Assert.Equal(expected.Client.Tx.CellLoss, pair.Client.Tx.CellLoss, 12)
+    Assert.Equal(expected.Client.Tx.Rho, pair.Client.Tx.Rho, 12)
 
 let karnCase (loss: float) (blackMs: int) =
     // RTT 40 ms, 5 % loss. A 300 ms blackout strands many steps; their repair waits must not
@@ -84,7 +228,7 @@ let ``Karn skips samples held behind a repair but keeps clean ones`` () =
 
 [<Fact>]
 let ``a jump in peer ack samples only the newest sealed step, not the oldest`` () =
-    let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNoCredit
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -115,7 +259,7 @@ let ``a jump in peer ack samples only the newest sealed step, not the oldest`` (
 
 [<Fact>]
 let ``an oversized seal-to-custody sample is clamped to three times minRTT`` () =
-    let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNoCredit
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -152,7 +296,7 @@ let ``an oversized seal-to-custody sample is clamped to three times minRTT`` () 
 
 [<Fact>]
 let ``default repair is main's: a new range NACK enqueues BOOSTERs immediately`` () =
-    let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNoCredit
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -177,7 +321,7 @@ let ``default repair is main's: a new range NACK enqueues BOOSTERs immediately``
 
 [<Fact>]
 let ``a stale cached now cannot make a just-sealed step look RepairWait-expired`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let mutable cached = Unchecked.defaultof<CachedClock>
     let pair = Pair(config, 1, 0.0, 4, fun inner ->
         // No auto-refresh: a long iteration leaves NowNs stale, as the old
@@ -219,7 +363,7 @@ let ``a stale cached now cannot make a just-sealed step look RepairWait-expired`
 
 [<Fact>]
 let ``repair wait is minRTT plus measured queueing and variance, not 1.05 times minRTT alone`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -250,7 +394,7 @@ let ``repair wait is minRTT plus measured queueing and variance, not 1.05 times 
 
 [<Fact>]
 let ``a NACK of the outstanding tail waits the long tail timer, not the short reorder window`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -280,7 +424,7 @@ let ``a NACK of the outstanding tail waits the long tail timer, not the short re
 
 [<Fact>]
 let ``a step is presumed lost only after a later-sealed step is seen and the reorder window passes`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -294,6 +438,7 @@ let ``a step is presumed lost only after a later-sealed step is seen and the reo
         pair.Feed(c, slot, ReadOnlySpan chunk, false) |> ignore
         c.Tx.Flush()
         guard <- guard - 1
+    Assert.True(c.Tx.Head >= 5UL, sprintf "head %d" c.Tx.Head)
     let sealedAt = clock.Now
     clock.Now <- sealedAt + 400_000_000L
     c.Tx.OnPeerAck(1UL, 100us)
@@ -309,7 +454,7 @@ let ``a step is presumed lost only after a later-sealed step is seen and the reo
 
 [<Fact>]
 let ``a NACK does not enqueue repairs before a minRTT sample exists`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -338,7 +483,7 @@ let ``a NACK does not enqueue repairs before a minRTT sample exists`` () =
 
 [<Fact>]
 let ``a NACK repairs only the steps of the range whose originals are due`` () =
-    let config = { SessionConfig.defaults with NewRepair = true; Credit = { CreditPolicy.defaults with Enabled = false } }
+    let config = presetRoomyNewRepair
     let pair = Pair(config, 1, 0.0, 4)
     let c = pair.Client
     let clock = pair.Clock
@@ -1031,7 +1176,7 @@ let ``a clean carrier keeps the timely erasure rate at zero`` () =
 let ``every decoded bit names a step the decoder really completed`` () =
     // Bit j is step t_lo + 1 + j (spec 6.10). The sender stops repairing steps it sees
     // here, so a bit set for a step the decoder has not completed would lose data.
-    // Use 18 % loss so some steps temporarily lag behind later completed steps even with FEC.
+    // Use 18 % loss so some steps temporarily lag behind later completed ones even with FEC.
     let config = { SessionConfig.defaults with Credit = { CreditPolicy.defaults with Enabled = false } }
     let pair = Pair(config, 4, 0.18, 993)
     pair.Delay <- 20_000_000L

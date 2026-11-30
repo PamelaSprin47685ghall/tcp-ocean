@@ -387,6 +387,7 @@ let private runCore (o: Options) =
             let l = new Socket(at.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
             l.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true)
             l.Bind at
+            SocketTuning.prepareListener l windowClamp
             SocketTuning.fastOpenListen(l, 512)
             l.Listen 512
             l.Blocking <- false
@@ -431,6 +432,7 @@ let private runCore (o: Options) =
                         let s = new Socket(ep.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
                         s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true)
                         s.Bind ep
+                        SocketTuning.prepareListener s windowClamp
                         SocketTuning.fastOpenListen(s, 512)
                         s.Listen 512
                         s.Blocking <- false

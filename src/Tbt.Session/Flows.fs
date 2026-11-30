@@ -369,6 +369,29 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
     static let slotCount = 256
     let mutable windowCap = defaultArg newWindowCap (fun () -> Int32.MaxValue)
     let flows = Array.init slotCount Flow
+    /// Owner-local index of the slots whose delivery reserve is non-empty. Four 64-bit words
+    /// cover the 256 slots and `reserveLive` counts the set bits, so `HasReserve` is one load
+    /// instead of a walk over every flow, and `PumpReserved` visits only the slots that hold
+    /// bytes, still in ascending slot order. Only the reserve's own byte count changes it:
+    /// `deliver` sets the bit where bytes are parked, `drainReserve` and the clear sites unset
+    /// it. A bit that outlives a clear is retired by `PumpReserved`, whose `Reserve.Count`
+    /// check stays the authority, so a missed unset can cost one visit and can never freeze
+    /// data behind a false `HasReserve = false`.
+    let reserveBits: uint64[] = Array.zeroCreate (slotCount / 64)
+    let mutable reserveLive = 0
+
+    let noteReserve (slot: int) (nonEmpty: bool) =
+        let w = slot >>> 6
+        let bit = 1UL <<< (slot &&& 63)
+        let cur = reserveBits.[w]
+        if nonEmpty then
+            if cur &&& bit = 0UL then
+                reserveBits.[w] <- cur ||| bit
+                reserveLive <- reserveLive + 1
+        elif cur &&& bit <> 0UL then
+            reserveBits.[w] <- cur &&& ~~~bit
+            reserveLive <- reserveLive - 1
+
     let closing = List<int>()
     /// Client side: next slot to try, so that a freed slot rests as long as possible.
     let mutable nextSlot = 0
@@ -415,6 +438,7 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
         if f.Active && f.RxDone && f.TxDone && not f.RxFinPending then
             dropGen f f.Gen
             f.Reserve.Clear()
+            noteReserve f.Index false
             if f.RxOpened then rxActive <- rxActive - 1
             release f
             f.Gen <- 0u
@@ -432,6 +456,7 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
         counters.LocalFailures <- counters.LocalFailures + 1L
         dropGen f f.Gen
         f.Reserve.Clear()
+        noteReserve f.Index false
         f.RxFinPending <- false
         f.RxDone <- true
         if not f.TxEndSent then f.TxResetPending <- true
@@ -514,17 +539,23 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
                 let rest = data.Slice written
                 if rest.Length <= f.Reserve.Free then
                     f.Reserve.Write rest
+                    // Bytes enter a reserve only here, so the index is published at the write: a
+                    // missed publish would leave `HasReserve` false with bytes parked forever.
+                    noteReserve f.Index true
                     data.Length
                 else written
 
     /// Give the reserve to the local connection. False when it still holds bytes.
     let drainReserve (f: Flow) =
         let mutable go = true
+        let mutable drained = false
+        let mutable failed = false
         while go && f.Reserve.Count > 0 do
             let seg = f.Reserve.Peek()
             let n = port.Write(f.Index, seg)
             if n < 0 then
                 localFailure f
+                failed <- true
                 go <- false
             else
                 f.Reserve.Skip n
@@ -533,6 +564,7 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
                 // stage", so it belongs on the `Stage` timeline — counting it as kernel
                 // acceptance would overstate `Sent − Stage` by however much drained here.
                 if n > 0 then
+                    drained <- true
                     f.RxStaged <- f.RxStaged + uint64 n
                     if Tbt.Contracts.TraceGate.On then
                         Tbt.Contracts.Trace.record
@@ -544,6 +576,11 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
         if f.Reserve.Count = 0 && f.RxFinPending then
             f.RxFinPending <- false
             port.Finish f.Index
+        // Reserve consumption frees credit even if no further source arrives.
+        // Refresh once per drain, including a later write failure that cleared the reserve.
+        if drained || failed then refreshCredit f
+        // One publish per drain, not per chunk: the loop above can hand several chunks over.
+        noteReserve f.Index (f.Reserve.Count > 0)
         f.Reserve.Count = 0
 
     member _.Counters = counters
@@ -563,9 +600,18 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
     /// Delivery-reserve chunks currently rented. Zero while a flow has not had to queue
     /// bytes the local peer refused. Not the credit commitment.
     member _.ReserveBytes =
+        // Same total, but only the slots the index names are visited: an empty reserve has
+        // handed every chunk back, so it contributes nothing to add.
         let mutable n = 0L
-        for f in flows do
-            if f.Active then n <- n + int64 f.Reserve.Rented
+        let mutable w = 0
+        while w < reserveBits.Length do
+            let mutable bits = reserveBits.[w]
+            while bits <> 0UL do
+                let b = System.Numerics.BitOperations.TrailingZeroCount bits
+                bits <- bits &&& (bits - 1UL)
+                let f = flows.[(w <<< 6) + b]
+                if f.Active then n <- n + int64 f.Reserve.Rented
+            w <- w + 1
         n
     /// Session rx budget cap in bytes (CTRL CAPACITY_CHANGE). Starts at PoolBytes.
     member _.BudgetCap = budgetCap
@@ -668,12 +714,29 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
     /// the flow, and the slot is not writable. Data froze while control frames kept flowing.
     /// The owner thread calls this once per service round; the slot space is small (255).
     member this.PumpReserved() =
-        for i in 0 .. flows.Length - 1 do
-            let f = flows.[i]
-            if f.Active && f.Reserve.Count > 0 then drainReserve f |> ignore
+        // Visit only the slots the index names, lowest id first, so the hand-over order is the
+        // one the old full walk produced. `Reserve.Count` re-checks each candidate: it is the
+        // authority, and a bit that survived a clear retires here after one visit.
+        let mutable w = 0
+        while w < reserveBits.Length do
+            let mutable bits = reserveBits.[w]
+            while bits <> 0UL do
+                let b = System.Numerics.BitOperations.TrailingZeroCount bits
+                bits <- bits &&& (bits - 1UL)
+                let i = (w <<< 6) + b
+                let f = flows.[i]
+                if f.Active && f.Reserve.Count > 0 then
+                    let before = f.Reserve.Count
+                    drainReserve f |> ignore
+                    // Freed space can unblock a decoded source even when no new frame arrives.
+                    // Pump once for this slot; it may refill the reserve and publish its bit.
+                    if f.Active && f.Reserve.Count < before && f.Pending.Count > 0 then
+                        this.Pump i
+                if f.Reserve.Count = 0 then noteReserve i false
+            w <- w + 1
 
     /// True when at least one flow holds reserved bytes.
-    member _.HasReserve = flows |> Array.exists (fun f -> f.Active && f.Reserve.Count > 0)
+    member _.HasReserve = reserveLive > 0
 
     /// Reclaim half-open flows that stopped making progress.
     ///
@@ -740,6 +803,8 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
             let f = flows.[s]
             if not f.Active && f.Pending.Count = 0 && f.MaxGen < UInt32.MaxValue then
                 f.Start(f.MaxGen + 1u, credit)
+                // A reused slot starts with an empty reserve, whatever the index still says.
+                noteReserve s false
                 counters.Opened <- counters.Opened + 1L
                 slot <- s
                 nextSlot <- (s + 1) % slotCount
@@ -822,6 +887,7 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
                 if f.Active || not isOpen then go <- false
                 else
                     f.Start(key.Gen, credit)
+                    noteReserve f.Index false
                     counters.Opened <- counters.Opened + 1L
                     openRx f
             elif not f.RxOpened then
@@ -871,6 +937,7 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
                             f.RxDone <- true
                             f.TxDone <- true
                             f.Reserve.Clear()
+                            noteReserve f.Index false
                             f.RxFinPending <- false
                             port.Reset slot
                         elif src.Flags.HasFlag StreamFlags.Fin then

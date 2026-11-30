@@ -1,19 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
-    <Compile Include="Native.fs" />
-    <Compile Include="Platform.fs" />
-    <Compile Include="KernelTcpInfo.fs" />
-    <Compile Include="PathClass.fs" />
-    <Compile Include="SocketTuning.fs" />
-    <Compile Include="Poller.fs" />
-    <Compile Include="Path.fs" />
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Tbt.Tests</_Parameter1>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Tbt.Session.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="PathLink.fs" />
     <Compile Include="AsyncPaths.fs" />
     <Compile Include="FlowBridge.fs" />
-    <Compile Include="Packet.fs" />
-    <Compile Include="RateGroup.fs" />
-    <Compile Include="PathPool.fs" />
-    <Compile Include="PathRefresher.fs" />
     <Compile Include="TunPath.fs" />
     <Compile Include="TunStack.fs" />
     <Compile Include="SessionCarrier.fs" />
@@ -21,5 +18,6 @@
   <ItemGroup>
     <ProjectReference Include="../Tbt.Contracts/Tbt.Contracts.fsproj" />
     <ProjectReference Include="../Tbt.Session/Tbt.Session.fsproj" />
+    <ProjectReference Include="../Tbt.Carrier.Core/Tbt.Carrier.Core.fsproj" />
   </ItemGroup>
 </Project>

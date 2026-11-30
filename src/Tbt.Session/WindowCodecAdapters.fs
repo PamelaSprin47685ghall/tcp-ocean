@@ -10,6 +10,7 @@ type IWindowEncoderMeta =
     abstract NextParityIndex: uint64 -> int
     abstract CommitParityIndex: uint64 -> unit
     abstract TryRenderWindowParity: uint64 * int * Span<byte> * byref<Meta> -> bool
+    abstract TryRenderWindowParityForStep: uint64 * int * Span<byte> * byref<Meta> -> bool
 
 /// Window metadata and custody operations unavailable in the legacy decoder API.
 type IWindowDecoderSnapshot =
@@ -30,10 +31,9 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
             invalidArg (nameof capacitySteps) "must be a multiple of four in 16..640"
     let maxWindows = capacitySteps / 4
     let store = WindowTxStore(symbolSize, maxWindows)
-    let staging = Array.zeroCreate<byte> (16 * symbolSize)
     // Rendering consumes the store's index; retain the frame until commit so a
     // failed send can retry exactly the same authenticated parity metadata.
-    let parityPending = Dictionary<uint64, struct (int * byte[] * Meta)>()
+    let parityPending = Dictionary<uint64, struct (int * int * byte[] * Meta)>()
     let parityCursor = Dictionary<uint64, int>()
     // One recycled payload, or Array.empty when none is held. A pending entry must keep its own
     // bytes until it is committed or released, because a failed send re-renders exactly what was
@@ -46,6 +46,11 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
     let mutable opened = false
     let mutable filled = 0us
     member _.SymbolSize = symbolSize
+    /// Payload held by live source windows and parity buffers; excludes object headers.
+    member _.ResidentPayloadBytes =
+        int64 store.Count * 64L * int64 symbolSize
+        + int64 parityPending.Count * int64 symbolSize
+        + int64 spare.Length
     member _.Capacity = capacitySteps
     member _.Head = head
     member _.Tail = tail
@@ -57,15 +62,11 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
             target <- Span<byte>.Empty
             false
         else
-            // Idempotent: a caller may begin a slot and abandon it without commit (a read
-            // error or WouldBlock between TryBeginSource and CommitSource). The owner thread
-            // serializes begin/commit, so re-offering the same slot simply hands back the same
-            // staging area; whatever garbage it holds is what Seal would have stored anyway —
-            // exactly the legacy StepRing contract for a slot nobody finished filling.
-            opened <- true
-            filled <- filled ||| (1us <<< slot)
-            target <- Span(staging, slot * symbolSize, symbolSize)
-            true
+            if store.TryGetOpenSlot(head, slot, &target) then
+                opened <- true
+                filled <- filled ||| (1us <<< slot)
+                true
+            else false
     member _.Seal(k: int) =
         if not opened then invalidOp "no step is being filled"
         if k < 1 || k > 16 then invalidArg (nameof k) "step_used out of range"
@@ -73,17 +74,13 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
         // Slots at or beyond k may carry residue of a begun-but-abandoned fill (a read error
         // between TryBeginSource and CommitSource). The legacy ring silently drops such slots:
         // they were never committed to the stream, so they are not part of this step. Require
-        // only the committed prefix; clear the rest with the bitset below.
+        // only the committed prefix; leave the rest unpublished.
         if filled &&& uint16 ((1u <<< k) - 1u) <> uint16 ((1u <<< k) - 1u) then invalidOp "sources must be a contiguous prefix"
-        for slot = 0 to k - 1 do
-            if not (store.TryWrite(head, slot, ReadOnlySpan(staging, slot * symbolSize, symbolSize))) then
-                invalidOp "window source storage cannot accept sealed step"
-        if not (store.SealStep(head, k)) then invalidOp "window step could not be sealed"
+        if not (store.SealOpenStep(head, k)) then invalidOp "window step could not be sealed"
         let t = head
         head <- head + 1UL
         opened <- false
         filled <- 0us
-        Array.Clear staging
         t
     member _.StepUsed(t: uint64) =
         if t < tail || t >= head then 0
@@ -97,42 +94,47 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
         if head = 0UL || windowId < tail / 4UL || windowId > (head - 1UL) / 4UL || index >= 48 then -1 else index
     member _.CommitParityIndex(windowId: uint64) =
         match parityPending.TryGetValue windowId with
-        | true, struct (index, bytes, _) ->
+        | true, struct (index, _, bytes, _) ->
             parityPending.Remove windowId |> ignore
             parityCursor.[windowId] <- index + 1
-            // Committed: that frame can no longer be retried, so its payload is recyclable.
             if spare.Length <> symbolSize then spare <- bytes
         | _ -> invalidOp "no rendered parity is awaiting commit"
-    member this.TryRenderWindowParity(t: uint64, p: int, dst: Span<byte>, meta: byref<Meta>) =
+    // Mode 0 means live-full; 1..4 identifies an inclusive step prefix.
+    // A pending frame belongs to its original mode even if the window later grows.
+    member private this.RenderWindowParity(t: uint64, p: int, prefix: bool, dst: Span<byte>, meta: byref<Meta>) =
         let id = WindowBridge.windowId t
+        let mode = if prefix then int (t % 4UL) + 1 else 0
         if t < tail || t >= head || dst.Length <> symbolSize || p <> this.NextParityIndex id then false
         else
             match parityPending.TryGetValue id with
-            | true, struct (_, bytes, saved) ->
+            | true, struct (_, savedMode, bytes, saved) when savedMode = mode ->
                 ReadOnlySpan<byte>(bytes).CopyTo(dst)
                 meta <- saved
                 true
+            | true, _ -> false
             | _ ->
-                // Use the recycled payload when there is one. The store clears its destination
-                // before XOR-ing the masked sources, so bytes left by a previous frame cannot
-                // reach the output; a fresh array is allocated only when nothing was recycled.
                 let bytes =
                     if spare.Length <> symbolSize then Array.zeroCreate<byte> symbolSize
                     else
                         let recycled = spare
                         spare <- Array.empty<byte>
                         recycled
-                match store.TryRenderParity(id, p, Span<byte>(bytes)) with
+                let result =
+                    if prefix then store.TryRenderParityAtStep(id, t, p, Span<byte>(bytes))
+                    else store.TryRenderParity(id, p, Span<byte>(bytes))
+                match result with
                 | ValueSome result ->
-                    parityPending.Add(id, struct (p, bytes, result))
+                    parityPending.Add(id, struct (p, mode, bytes, result))
                     ReadOnlySpan<byte>(bytes).CopyTo(dst)
                     meta <- result
                     true
                 | ValueNone ->
-                    // Refused renders leave the payload untouched, so keep it instead of
-                    // dropping it as garbage (the guards reject before the store writes).
                     if spare.Length <> symbolSize then spare <- bytes
                     false
+    member this.TryRenderWindowParity(t: uint64, p: int, dst: Span<byte>, meta: byref<Meta>) =
+        this.RenderWindowParity(t, p, false, dst, &meta)
+    member this.TryRenderWindowParityForStep(t: uint64, p: int, dst: Span<byte>, meta: byref<Meta>) =
+        this.RenderWindowParity(t, p, true, dst, &meta)
     member _.Release(below: uint64) =
         let complete = (min below head / 4UL) * 4UL
         if complete > tail then
@@ -150,7 +152,7 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
             let releasedBefore = complete / 4UL
             for KeyValue(id, _) in parityCursor do
                 if id < releasedBefore then parityCursor.Remove id |> ignore
-            for KeyValue(id, struct (_, bytes, _)) in parityPending do
+            for KeyValue(id, struct (_, _, bytes, _)) in parityPending do
                 if id < releasedBefore then
                     parityPending.Remove id |> ignore
                     if spare.Length <> symbolSize then spare <- bytes
@@ -159,6 +161,7 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
         member x.NextParityIndex(id) = x.NextParityIndex id
         member x.CommitParityIndex(id) = x.CommitParityIndex id
         member x.TryRenderWindowParity(t, p, dst, meta) = x.TryRenderWindowParity(t, p, dst, &meta)
+        member x.TryRenderWindowParityForStep(t, p, dst, meta) = x.TryRenderWindowParityForStep(t, p, dst, &meta)
     interface ICodecEncoder with
         member x.SymbolSize = x.SymbolSize
         member x.Capacity = x.Capacity
@@ -183,16 +186,33 @@ type WindowSnapshotDecoder(symbolSize: int, maxWindows: int, maxBytes: int64) =
     let recovered = HashSet<struct (uint64 * int)>()
     let borrowed = Dictionary<uint64, int>()
     let mutable inParity = false
+    let mutable knownDirect = 0L
+    let mutable knownRecovered = 0L
     let mutable conflicts = 0L
+    let mutable beforeRecoveredRelease: Action<uint64, int> option = None
+    let retireRecovered = Action<uint64>(fun floor ->
+        // Collection must finish before any marker is removed. If the callback fails,
+        // the same markers remain available for the next attempt.
+        match beforeRecoveredRelease with
+        | Some callback ->
+            for struct (step, slot) in recovered do
+                if step < floor then callback.Invoke(step, slot)
+        | None -> ()
+        recovered.RemoveWhere(Predicate<_>(fun struct (step, _) -> step < floor)) |> ignore)
     let deliver = Action<uint64, int>(fun step slot ->
         if inParity then recovered.Add(struct (step, slot)) |> ignore
         custody.StepUndelivered(step, 1)
-        known.Enqueue(struct (step, slot, inParity)))
+        known.Enqueue(struct (step, slot, inParity))
+        // DeliverKnown has already deduplicated this identity in custody.
+        if inParity then knownRecovered <- knownRecovered + 1L
+        else knownDirect <- knownDirect + 1L)
     do custody.NextGrant() |> ignore
     member _.Frontier = custody.DecodedFrontier
     member _.CustodyFrontier = custody.CustodyFrontier
     member _.PublishedLimit = custody.PublishedLimit
     member _.Conflicts = conflicts
+    member _.KnownDirect = knownDirect
+    member _.KnownRecovered = knownRecovered
     member _.AllocatedBytes = custody.AllocatedBytes
     member _.ReservedBytes = custody.ReservedBytes
     member _.MaxWindows = maxWindows
@@ -200,6 +220,9 @@ type WindowSnapshotDecoder(symbolSize: int, maxWindows: int, maxBytes: int64) =
     member _.FreeWindows = maxWindows - custody.ActiveWindows
     member _.IdleReservedCount = custody.IdleReservedCount
     member _.SeenEnd = gap.SeenEnd
+    /// Forward the adaptive reorder tolerance learned from cross-path arrival spread
+    /// into the gap tracker. See WindowRxGapTracker.ReorderToleranceNs.
+    member _.SetReorderTolerance(ns: int64) = gap.ReorderToleranceNs <- ns
     member _.NextGrant() = custody.NextGrant()
     member _.StepUsed(step: uint64) = custody.TryStepUsed step
     member _.Missing(step: uint64) = custody.MissingKnown step
@@ -316,11 +339,11 @@ type WindowSnapshotDecoder(symbolSize: int, maxWindows: int, maxBytes: int64) =
     member _.WasRecovered(step: uint64, slot: int) = recovered.Contains(struct (step, slot))
     member _.AcknowledgeRecovered(step: uint64, slot: int) = recovered.Remove(struct (step, slot)) |> ignore
     member _.Source(step: uint64, slot: int) = (custody :> ISourceStore).Source(step, slot)
+    member internal _.BeforeRecoveredRelease
+        with set (callback: Action<uint64, int>) = beforeRecoveredRelease <- Some callback
     member _.Advance(nowNs: int64) =
-        custody.Advance()
+        custody.Advance(beforeRelease = retireRecovered)
         gap.Advance(custody.DecodedFrontier, nowNs) |> ignore
-        let floor = custody.CustodyFrontier - custody.CustodyFrontier % 4UL
-        recovered.RemoveWhere(Predicate<_>(fun struct (s, _) -> s < floor)) |> ignore
     member _.TryNackRange(nowNs: int64, span: byref<int>) =
         gap.Advance(custody.DecodedFrontier, nowNs) |> ignore
         // Do not invent a range when the tracker reports none. An unconditional ceiling of

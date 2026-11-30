@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Nullable>disable</Nullable>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+    <Optimize>false</Optimize>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="LivenessTests.fs" />
+    <Compile Include="../Tbt.Tests/PathLinkHalfOpenTests.fs" Link="PathLinkHalfOpenTests.fs" />
+    <Compile Include="../Tbt.Tests/PollerTests.fs" Link="PollerTests.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="3.2.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Tbt.Contracts/Tbt.Contracts.fsproj" />
+    <ProjectReference Include="../../src/Tbt.Session/Tbt.Session.fsproj" />
+    <ProjectReference Include="../../src/Tbt.Carrier.Core/Tbt.Carrier.Core.fsproj" />
+    <ProjectReference Include="../../src/Tbt.Carrier/Tbt.Carrier.fsproj" />
+  </ItemGroup>
+</Project>

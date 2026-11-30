@@ -160,6 +160,34 @@ let ``source custody is bounded and release requires explicit reference clearanc
     Assert.False(tx.TryWrite(0UL, 0, ReadOnlySpan a))
 
 [<Fact>]
+let ``bounded parity uses only the selected sealed step prefix`` () =
+    let tx = WindowTxStore(32, 1)
+    let lengths = [| 3; 2; 5; 1 |]
+    for step = 0 to 3 do
+        for slot = 0 to lengths.[step] - 1 do
+            Assert.True(tx.TryWrite(uint64 step, slot, ReadOnlySpan(symbol (step * 16 + slot))))
+        Assert.True(tx.SealStep(uint64 step, lengths.[step]))
+    let bytes = Array.zeroCreate<byte> 32
+    for prefix = 0 to 3 do
+        let meta = tx.TryRenderParityAtStep(0UL, uint64 prefix, prefix, Span bytes).Value
+        Assert.Equal(uint16 (prefix * 16 + lengths.[prefix]), meta.Aux)
+        let mutable history = 0u
+        for step = 0 to prefix do
+            history <- history ||| (uint32 (lengths.[step] - 1) <<< (step * 4))
+        Assert.Equal(history, meta.KHist)
+        let mask = (WindowBridge.trySnapshotParityMask meta).Value
+        let oracle = Array.zeroCreate<byte> 32
+        for step = 0 to prefix do
+            for slot = 0 to lengths.[step] - 1 do
+                if mask &&& (1UL <<< (step * 16 + slot)) <> 0UL then
+                    let source = symbol (step * 16 + slot)
+                    for i = 0 to 31 do oracle.[i] <- oracle.[i] ^^^ source.[i]
+        Assert.Equal<byte[]>(oracle, bytes)
+    for index = 4 to 47 do
+        Assert.True(tx.TryRenderParityAtStep(0UL, 0UL, index, Span bytes).IsSome)
+    Assert.True(tx.TryRenderParityAtStep(0UL, 0UL, 48, Span bytes).IsNone)
+
+[<Fact>]
 let ``parity indices exhaust without overwriting source custody`` () =
     let tx = WindowTxStore(32, 1)
     let a = symbol 1
@@ -171,3 +199,47 @@ let ``parity indices exhaust without overwriting source custody`` () =
         Assert.Equal<byte[]>(a, dst)
     Assert.True(tx.TryRenderParity(0UL, 48, Span dst).IsNone)
     Assert.True(((tx :> ISourceStore).Source(0UL, 0)).SequenceEqual(ReadOnlySpan a))
+
+[<Fact>]
+let ``a sparse high ack keeps later custody and a refused fence retries the same ack`` () =
+      let tx = WindowTxStore(32, 3)
+      let early = symbol 1
+      let middle = symbol 2
+      let late = symbol 3
+      Assert.True(tx.TryWrite(0UL, 0, ReadOnlySpan early))
+      Assert.True(tx.SealStep(0UL, 1))
+      Assert.True(tx.TryWrite(4UL, 0, ReadOnlySpan middle))
+      Assert.True(tx.SealStep(4UL, 1))
+      Assert.True(tx.TryWrite(8UL, 0, ReadOnlySpan late))
+      Assert.True(tx.SealStep(8UL, 1))
+      // A small boundary first: only window 0 leaves; windows 1 and 2 keep their custody.
+      tx.ReleaseThrough(4UL, true)
+      Assert.True(tx.TryStepUsed(0UL).IsNone)
+      Assert.Equal(ValueSome 1, tx.TryStepUsed(4UL))
+      Assert.Equal(ValueSome 1, tx.TryStepUsed(8UL))
+      Assert.Equal(2, tx.Count)
+      // A refused fence must not move the frontier...
+      tx.ReleaseThrough(64UL, false)
+      Assert.Equal(2, tx.Count)
+      // ...nor may a held reservation...
+      let mutable slot = Span<byte>.Empty
+      Assert.True(tx.TryBeginWrite(9UL, 0, &slot))
+      tx.ReleaseThrough(64UL, true)
+      Assert.Equal(2, tx.Count)
+      tx.CancelWrite()
+      // ...and the same ack must still be retryable afterwards.
+      let kept = Array.zeroCreate<byte> 32
+      (tx :> ISourceStore).Source(8UL, 0).CopyTo(Span kept)
+      Assert.Equal<byte[]>(late, kept)
+      // The later window is still codable after the jump.
+      let parity = Array.zeroCreate<byte> 32
+      Assert.True(tx.TryRenderParity(2UL, 0, Span parity).IsSome)
+      // Sparse high ack: every window below 16 goes at once.
+      tx.ReleaseThrough(64UL, true)
+      Assert.Equal(0, tx.Count)
+      Assert.True(tx.TryStepUsed(8UL).IsNone)
+      Assert.True((tx :> ISourceStore).Source(8UL, 0).IsEmpty)
+      // Released replay is refused, and the frontier never moves backward.
+      Assert.False(tx.TryWrite(8UL, 0, ReadOnlySpan late))
+      Assert.False(tx.TryWrite(0UL, 0, ReadOnlySpan early))
+      Assert.True(tx.TryWrite(64UL, 0, ReadOnlySpan late))

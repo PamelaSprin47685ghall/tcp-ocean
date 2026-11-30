@@ -5,7 +5,7 @@
 /// hint says the bottleneck is shared. Each direction keeps its own RateGroup;
 /// nothing here copies an uplink estimate onto a downlink group.
 ///
-/// Per-path pacing lives in PathPacer / PathBudget. This type still sums members
+/// Per-path pacing lives in PathPacer. This type still sums members
 /// when it is engaged, because that is the shared-bottleneck bound.
 namespace Tbt.Carrier
 
@@ -491,37 +491,6 @@ type RateGroup(clock: IClock) =
         + " send_mbit=" + (measuredSendRate * 8000.0).ToString("F1")
         + " sample_mbit=" + (sampleRate * 8000.0).ToString("F1")
         + " copy_mbit=" + (copyRate * 8000.0).ToString("F1")
-
-/// In-flight bound of one path, from that path's own delivery rate and min RTT.
-/// Bytes, not a rate. Independent of every other path: engaging it does not shrink
-/// the session. No sample yet allows a 4-frame probe so the first measurement can
-/// complete. A policed path passes its plateau rate; the delay is the queue budget
-/// (20 ms), not a claim about the physical BDP.
-[<Sealed>]
-type PathBudget() =
-    static member QueueBytes(rateBps: int64, delayMs: int64, frameLength: int) =
-        if frameLength <= 0 then 0
-        elif rateBps <= 0L || delayMs <= 0L then 4 * frameLength
-        else
-            let raw =
-                if rateBps > Int64.MaxValue / delayMs then int64 Int32.MaxValue
-                else rateBps * delayMs / 1000L
-            let bytes = int (min (int64 Int32.MaxValue) (max (int64 (4 * frameLength)) raw))
-            min 131072 bytes
-
-    /// Slightly under the measured plateau so a shaped tuple is not driven into
-    /// its own tail drop. Returns bytes, not a rate.
-    static member PolicedQueue(capBps: int64, frameLength: int) =
-        let softened = if capBps <= 1L then 0L else capBps - capBps / 8L
-        PathBudget.QueueBytes(softened, 20L, frameLength)
-
-    /// Write-gate ceilings for a plateau. Twenty milliseconds at the cap, never the
-    /// 64 KiB floor that turned a slow tuple into hundreds of milliseconds of queue.
-    static member GateLimits(configuredMax: int) (capBps: int64) (frameLength: int) =
-        let configured = max SocketTuning.GatePass1Limit configuredMax
-        let pass2 = min configured (max 4096 (PathBudget.PolicedQueue(capBps, frameLength)))
-        let pass1 = min SocketTuning.GatePass1Limit (max 1024 (pass2 / 2))
-        struct (pass1, pass2)
 
 /// Optional per-5-tuple pacer for the client uplink (e.g. a tested 4 Mbit profile).
 /// --tuple-mbit is a known, fixed five-tuple bucket ceiling, not an unknown capacity to

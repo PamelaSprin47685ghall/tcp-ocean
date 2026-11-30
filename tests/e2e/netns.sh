@@ -104,7 +104,12 @@ wanem_terminate_owned() { # <pid> <seconds>
 }
 # <<< wanem readiness
 down() {
-    "${guard[@]}" down
+    if [[ -n ${TBTUN_RUN_TOKEN:-} ]]; then
+        [[ -n $work ]] || { echo "owned cleanup requires a work directory" >&2; return 2; }
+        "${guard[@]}" down-if-owned "$work" "$TBTUN_RUN_TOKEN"
+    else
+        "${guard[@]}" down
+    fi
 }
 
 up() {
@@ -112,8 +117,11 @@ up() {
     mkdir -p "$work"
     gcc -O2 -Wall -Wextra -o "$work/wanem" "$here/wanem.c" -lm
     [[ -f $work/wanem.conf ]] || printf 'owd_ms=10\nrate_mbit=1000\nloss=0\n' > "$work/wanem.conf"
-    "${guard[@]}" begin $NEAR $WAN $FAR
-    "${guard[@]}" record-work "$work"
+    if [[ -n ${TBTUN_RUN_TOKEN:-} ]]; then
+        "${guard[@]}" begin-owned "$work" "$TBTUN_RUN_TOKEN" "$NEAR" "$WAN" "$FAR"
+    else
+        "${guard[@]}" begin "$NEAR" "$WAN" "$FAR"
+    fi
     # Empty until the emulator is launched. Rollback reaps only this shell's own
     # direct child, so a failure before or after registration cannot leave it
     # running or unreaped; the guard then deletes the namespaces it recorded.
@@ -121,9 +129,12 @@ up() {
     rollback() {
         echo "setup failed; cleaning only this run's recorded resources" >&2
         wanem_terminate_owned "$wanem_pid" 3
-        "${guard[@]}" down || echo "cleanup incomplete; owned manifest retained" >&2
+        down || echo "cleanup incomplete; owned manifest retained" >&2
     }
     trap rollback ERR
+    if [[ -z ${TBTUN_RUN_TOKEN:-} ]]; then
+        "${guard[@]}" record-work "$work"
+    fi
     for n in $NEAR $WAN $FAR; do
         ip netns add "$n"
         "${guard[@]}" record-ns "$n"

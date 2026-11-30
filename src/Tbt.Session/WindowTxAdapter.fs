@@ -93,7 +93,7 @@ type WindowTxCandidates(symbolSize: int, maxWindows: int, maxRepairSteps: int) =
         if not active then false
         elif not accepted then true
         elif activeRepair then
-            let ok = repairs.Complete true
+            let ok = repairs.Complete(true, 0L, 0L)
             if ok then active <- false
             ok
         else

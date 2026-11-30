@@ -85,12 +85,26 @@ let ``runBounded never exceeds concurrency and finishes every item`` () =
     let peak = ref 0
     let seen = System.Collections.Concurrent.ConcurrentBag<int>()
     let items = [| 1 .. 40 |]
+    use firstWave = new System.Threading.CountdownEvent(8)
+    use release = new System.Threading.ManualResetEventSlim(false)
+    let mutable entered = 0
+    let coordinator =
+        System.Threading.Tasks.Task.Factory.StartNew(
+            (fun () ->
+                let completed = firstWave.Wait(5000)
+                release.Set()
+                completed),
+            System.Threading.Tasks.TaskCreationOptions.LongRunning)
     runBounded 8 items (fun i ->
         let n = System.Threading.Interlocked.Increment inflight
         lock peak (fun () -> if n > peak.Value then peak.Value <- n)
-        System.Threading.Thread.Sleep 15
+        if System.Threading.Interlocked.Increment(&entered) <= 8 then
+            firstWave.Signal() |> ignore
+            release.Wait()
         seen.Add i
         System.Threading.Interlocked.Decrement inflight |> ignore)
+    Assert.True(coordinator.Result, "the first eight items did not enter together")
     Assert.Equal(40, seen.Count)
+    Assert.Equal<int[]>(items, seen.ToArray() |> Array.sort)
     Assert.InRange(peak.Value, 1, 8)
 

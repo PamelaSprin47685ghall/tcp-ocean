@@ -6,6 +6,7 @@ open Tbt.Carrier
 let private health rate retrans ca rtt minRtt demand =
     { PathHealth.unknown with
         Valid = true
+        RateValid = rate > 0L
         DeliveryRate = rate
         RetransRate = retrans
         CaState = ca
@@ -44,26 +45,6 @@ let ``uniform plateaus are not a shared bottleneck and correlated stalls are`` (
     Assert.Equal(PathKind.Unknown, unknown)
 
 [<Fact>]
-let ``deficit gives a fast path more visits than a slow one and keeps equals fair`` () =
-    let wheel = DeficitWheel(4)
-    let order = [| 0; 1 |]
-    wheel.Refill [| 1; 4 |]
-    let mutable fast = 0
-    let mutable slow = 0
-    for _ in 1 .. 5 do
-        match wheel.Pick(order, 2, fun _ -> true) with
-        | 0 -> slow <- slow + 1; wheel.Charge(0, 1)
-        | 1 -> fast <- fast + 1; wheel.Charge(1, 1)
-        | _ -> ()
-    Assert.True(fast > slow)
-    let even = DeficitWheel(2)
-    even.Refill [| 1; 1 |]
-    let first = even.Pick(order, 2, fun _ -> true)
-    even.Charge(order.[first], 1)
-    let second = even.Pick(order, 2, fun _ -> true)
-    Assert.NotEqual(first, second)
-
-[<Fact>]
 let ``a plateau does not need a median outlier and rotation still runs when idle is false`` () =
     let h = health 500_000L 0.01 0uy 200_000u 180_000u true
     Assert.True(PathRefresher.IsPlateau(h, 0.05))
@@ -91,11 +72,48 @@ let ``rotation respects age and failed refresh retry for plateau and ordinary pa
     Assert.Equal<uint16[]>([| 1us |], r.DueRotation(71L * s, peers, [| 1us |], true, false, 60L * s))
 
 [<Fact>]
-let ``a policed queue is 20 ms at the cap and a missing rate stays a probe`` () =
-    // 100 KiB/s * 20 ms = 2000 B, raised to the 4 KiB floor, then softened by 1/8.
-    let q = PathBudget.PolicedQueue(100_000L, 1400)
-    Assert.True(q >= 1400 && q <= 8192)
-    let struct (pass1, pass2) = PathBudget.GateLimits 262144 100_000L 1400
-    Assert.True(pass1 > 0 && pass2 >= pass1)
-    Assert.True(pass2 < 16384)
-    Assert.Equal(4 * 1400, PathBudget.QueueBytes(0L, 20L, 1400))
+let ``rotation defaults to age fallback for healthy mature paths`` () =
+    let s = 1_000_000_000L
+    let h = health 500_000L 0.01 0uy 200_000u 180_000u true
+    let r = PathRefresher(60L * s, 2, 0, s, 4, 10L * s)
+    let peers = [| struct (1us, h); struct (2us, h) |]
+    r.NoteJoined(1us, 0L)
+    r.NoteJoined(2us, s)
+    Assert.Equal<uint16[]>([| 1us; 2us |], r.DueRotation(62L * s, peers, [||], true, false, 60L * s))
+
+[<Fact>]
+let ``rotation without age fallback leaves healthy mature paths alone`` () =
+    let s = 1_000_000_000L
+    let h = health 500_000L 0.01 0uy 200_000u 180_000u true
+    let r = PathRefresher(60L * s, 2, 0, s, 4, 10L * s)
+    let peers = [| struct (1us, h); struct (2us, h) |]
+    r.NoteJoined(1us, 0L)
+    r.NoteJoined(2us, 0L)
+    Assert.Empty(r.DueRotation(61L * s, peers, [||], true, false, 60L * s, allowAgeFallback = false))
+
+[<Fact>]
+let ``rotation without age fallback selects only mature plateau paths`` () =
+    let s = 1_000_000_000L
+    let h = health 500_000L 0.01 0uy 200_000u 180_000u true
+    let r = PathRefresher(60L * s, 3, 0, s, 4, 10L * s)
+    let peers = [| struct (1us, h); struct (2us, h); struct (3us, h) |]
+    r.NoteJoined(1us, 0L)
+    r.NoteJoined(2us, 0L)
+    r.NoteJoined(3us, 50L * s)
+    Assert.Equal<uint16[]>([| 2us |], r.DueRotation(61L * s, peers, [| 3us; 2us |], true, false, 60L * s, allowAgeFallback = false))
+
+[<Fact>]
+let ``explicit age fallback rotates mature paths only when rotation is enabled and active`` () =
+    let s = 1_000_000_000L
+    let h = health 500_000L 0.01 0uy 200_000u 180_000u true
+    let r = PathRefresher(60L * s, 2, 0, s, 4, 10L * s)
+    let peers = [| struct (1us, h); struct (2us, h) |]
+    r.NoteJoined(1us, 0L)
+    r.NoteJoined(2us, s)
+    Assert.Empty(r.DueRotation(62L * s, peers, [||], true, false, 0L, allowAgeFallback = true))
+    Assert.Empty(r.DueRotation(62L * s, peers, [||], true, false, -s, allowAgeFallback = true))
+    Assert.Empty(r.DueRotation(62L * s, peers, [||], false, false, 60L * s, allowAgeFallback = true))
+    Assert.Empty(r.DueRotation(62L * s, peers, [||], true, true, 60L * s, allowAgeFallback = true))
+    Assert.Equal<uint16[]>([| 1us; 2us |], r.DueRotation(62L * s, peers, [||], true, false, 60L * s, allowAgeFallback = true))
+
+

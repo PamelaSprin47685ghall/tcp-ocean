@@ -10,6 +10,17 @@ open System.Net.Sockets
 open Tbt.Contracts
 open Tbt.Session
 
+/// Byte positions for one fixed-capacity delivery stage.
+module internal StageRing =
+    let contiguous capacity head length = min length (capacity - head)
+    let advance capacity head count = (head + count) % capacity
+    let append (buffer: byte[]) capacity head length (data: ReadOnlySpan<byte>) =
+        let tail = advance capacity head length
+        let first = min data.Length (capacity - tail)
+        data.Slice(0, first).CopyTo(Span<byte>(buffer, tail, first))
+        if first < data.Length then
+            data.Slice(first).CopyTo(Span<byte>(buffer, 0, data.Length - first))
+
 [<Sealed>]
 type FlowBridge(target: EndPoint voption) =
     static let slotCount = 256
@@ -28,6 +39,8 @@ type FlowBridge(target: EndPoint voption) =
     /// Slots that take reads now: connected, still sending, flow credit left. A slot that
     /// runs out of credit leaves and comes back on the Credit event (RS-2).
     let armed = ReadySet()
+    // Slots that actually failed bulk admission in the current service round.
+    let bulkAdmissionBlocked = ReadySet()
     let failures = ReadySet()
     let peekBuf = Array.zeroCreate 1
     // Delivery coalescing. The session hands decoded data to Write one cell
@@ -41,6 +54,7 @@ type FlowBridge(target: EndPoint voption) =
     /// for the life of the bridge, 16 MiB of resident memory on a 256-slot server.
     let stage: byte[][] = Array.init slotCount (fun _ -> Array.Empty<byte>())
     let stageLen: int[] = Array.zeroCreate slotCount
+    let stageHead: int[] = Array.zeroCreate slotCount
     let finishAfterStage: bool[] = Array.zeroCreate slotCount
     let staged = ReadySet()
     /// Bytes handed to the kernel per slot, for the opt-in `Trace.Sent` record.
@@ -64,7 +78,15 @@ type FlowBridge(target: EndPoint voption) =
             ArrayPool<byte>.Shared.Return buf
             stage.[slot] <- Array.Empty<byte>()
         stageLen.[slot] <- 0
+        stageHead.[slot] <- 0
         staged.Remove slot
+
+    /// Append to the bounded stage without moving bytes that await a socket write.
+    let appendStage (slot: int) (data: ReadOnlySpan<byte>) =
+        if stage.[slot].Length = 0 then stage.[slot] <- ArrayPool<byte>.Shared.Rent stageCap
+        StageRing.append stage.[slot] stageCap stageHead.[slot] stageLen.[slot] data
+        stageLen.[slot] <- stageLen.[slot] + data.Length
+        staged.Add slot
     /// Read-side diagnostics: how often a slot's Read ran, how many bytes it moved, and
     /// how often the local socket had nothing to give. These separate "the socket is
     /// empty" from "Read is called too rarely" without changing data-path behaviour.
@@ -121,44 +143,42 @@ type FlowBridge(target: EndPoint voption) =
             | socket ->
                 if not (finishConnect slot socket) then false
                 else
-                let mutable err = SocketError.Success
-                let n = socket.Send(ReadOnlySpan<byte>(stage.[slot], 0, len), SocketFlags.None, &err)
-                // Not yet established (TFO or a non-blocking connect that Connect reported as
-                // success). The bytes stay staged; dropping them here is how the first write of
-                // a flow disappeared.
-                if err = SocketError.WouldBlock || err = SocketError.NotConnected
-                   || err = SocketError.InProgress || err = SocketError.IOPending then
-                    wantWrite.[slot] <- true
-                    writers.Add slot
-                    false
-                elif err <> SocketError.Success then
-                    // The socket is gone: give the staging chunk back now, or a failed slot
-                    // that is never dropped keeps 64 KiB rented for the life of the bridge.
-                    releaseStage slot
-                    fail slot
-                    true
-                else
-                    if n < len then
-                        // A short write accepted n bytes: they ARE in the kernel, and the
-                        // remainder stays staged. Omitting this call made `Sent` under-count
-                        // exactly the sends that matter most on a slow local reader — the
-                        // ones that could not complete in one go — so `Stage − Sent` read as
-                        // if all of a partially accepted stage were still in the bridge.
-                        markSent slot n
-                        Buffer.BlockCopy(stage.[slot], n, stage.[slot], 0, len - n)
-                        stageLen.[slot] <- len - n
+                let mutable sending = true
+                let mutable empty = false
+                while sending do
+                    let len = stageLen.[slot]
+                    let head = stageHead.[slot]
+                    let contiguous = StageRing.contiguous stageCap head len
+                    let mutable err = SocketError.Success
+                    let n = socket.Send(ReadOnlySpan<byte>(stage.[slot], head, contiguous), SocketFlags.None, &err)
+                    if err = SocketError.WouldBlock || err = SocketError.NotConnected
+                       || err = SocketError.InProgress || err = SocketError.IOPending then
                         wantWrite.[slot] <- true
                         writers.Add slot
-                        false
-                    else
-                        // The kernel took the whole stage: this is the real send event, as
-                        // opposed to `Write` merely copying into the buffer.
-                        markSent slot len
+                        sending <- false
+                    elif err <> SocketError.Success then
                         releaseStage slot
-                        if finishAfterStage.[slot] then
-                            finishAfterStage.[slot] <- false
-                            try socket.Shutdown SocketShutdown.Send with :? SocketException -> ()
-                        true
+                        fail slot
+                        empty <- true
+                        sending <- false
+                    else
+                        markSent slot n
+                        let remaining = len - n
+                        if remaining = 0 then
+                            releaseStage slot
+                            if finishAfterStage.[slot] then
+                                finishAfterStage.[slot] <- false
+                                try socket.Shutdown SocketShutdown.Send with :? SocketException -> ()
+                            empty <- true
+                            sending <- false
+                        else
+                            stageHead.[slot] <- StageRing.advance stageCap head n
+                            stageLen.[slot] <- remaining
+                            if n < contiguous then
+                                wantWrite.[slot] <- true
+                                writers.Add slot
+                                sending <- false
+                empty
 
     /// Slots whose local read hit EOF but whose FIN could not be staged yet, because the
     /// credit or governor window was full. The EOF is consumed once, so without this flag the
@@ -166,6 +186,8 @@ type FlowBridge(target: EndPoint voption) =
     /// shared credit pool until the idle reaper collects it. The reset queue already retries
     /// its frames; this is the FIN half of the same rule.
     let closePending = HashSet<int>()
+    // Scratch belongs to the session owner and holds at most one entry per flow slot.
+    let stagedCloses: int[] = Array.zeroCreate slotCount
 
     let drop (slot: int) =
         closePending.Remove slot |> ignore
@@ -193,6 +215,7 @@ type FlowBridge(target: EndPoint voption) =
         opened.Remove slot
         writers.Remove slot
         armed.Remove slot
+        bulkAdmissionBlocked.Remove slot
 
     /// True when the write half is already dead: a full close or RST, not a SHUT_WR.
     let writeSideDead (socket: Socket) =
@@ -234,13 +257,15 @@ type FlowBridge(target: EndPoint voption) =
     /// a full window delays a close instead of losing it.
     member _.FlushPendingCloses() =
         if closePending.Count > 0 then
-            let staged = ResizeArray<int>()
+            let mutable stagedCount = 0
             for slot in closePending do
                 let mutable app = Span<byte>.Empty
                 if session.TryBeginSourceClose(&app) then
                     session.CommitSource(slot, 0, true)
-                    staged.Add slot
-            for slot in staged do closePending.Remove slot |> ignore
+                    stagedCloses.[stagedCount] <- slot
+                    stagedCount <- stagedCount + 1
+            for i = 0 to stagedCount - 1 do
+                closePending.Remove stagedCloses.[i] |> ignore
 
     /// Slots waiting for their FIN to be staged. Grows when the local side closes while the
     /// credit window is full; must not grow without bound in a healthy session.
@@ -252,6 +277,7 @@ type FlowBridge(target: EndPoint voption) =
     member _.Opened = opened
     member _.Writers = writers
     member _.Armed = armed
+    member _.BulkAdmissionBlocked = bulkAdmissionBlocked
 
     /// Client: a local connection from the listener. False when no slot is free.
     member _.TryAdd(socket: Socket) =
@@ -292,6 +318,8 @@ type FlowBridge(target: EndPoint voption) =
         this.ReadLimited(slot, defaultArg limit 4096)
 
     member _.ReadLimited(slot: int, limit: int) =
+        // This pass replaces the previous admission result for this slot.
+        bulkAdmissionBlocked.Remove slot
         match locals.[slot] with
         | null -> ()
         | socket ->
@@ -319,8 +347,12 @@ type FlowBridge(target: EndPoint voption) =
                         session.CommitSource(slot, n, false)
                         budget <- budget - 1
                 else
-                    // Credit or the bulk queue is full: still observe a local close.
+                    // Record a real failed bulk admission, not a credit or interactive wait.
+                    // The carrier may use this only until the next service round.
                     go <- false
+                    if session.FlowRoom slot > 0 && not (session.IsInteractive slot)
+                       && not session.Tx.FillQueueRoom then
+                        bulkAdmissionBlocked.Add slot
                     if session.FlowRoom slot <= 0 then
                         // The peer's limit is the reason the socket is not read. Observe a
                         // close here, or the far end waits on a FIN that cannot be read.
@@ -404,10 +436,7 @@ type FlowBridge(target: EndPoint voption) =
                 let len = stageLen.[slot]
                 if len + data.Length > stageCap then 0
                 else
-                    if stage.[slot].Length = 0 then stage.[slot] <- ArrayPool<byte>.Shared.Rent stageCap
-                    data.CopyTo(Span<byte>(stage.[slot], len, data.Length))
-                    stageLen.[slot] <- len + data.Length
-                    staged.Add slot
+                    appendStage slot data
                     wantWrite.[slot] <- true
                     writers.Add slot
                     data.Length
@@ -415,10 +444,7 @@ type FlowBridge(target: EndPoint voption) =
                 let len = stageLen.[slot]
                 if len + data.Length <= stageCap then
                     // Stage it; flush once half full, the rest at the end of the round.
-                    if stage.[slot].Length = 0 then stage.[slot] <- ArrayPool<byte>.Shared.Rent stageCap
-                    data.CopyTo(Span<byte>(stage.[slot], len, data.Length))
-                    stageLen.[slot] <- len + data.Length
-                    staged.Add slot
+                    appendStage slot data
                     if stageLen.[slot] >= stageCap / 2 then flushSlot slot |> ignore
                     data.Length
                 elif not (flushSlot slot) then
@@ -426,10 +452,7 @@ type FlowBridge(target: EndPoint voption) =
                     let room = stageCap - stageLen.[slot]
                     let take = min room data.Length
                     if take > 0 then
-                        if stage.[slot].Length = 0 then stage.[slot] <- ArrayPool<byte>.Shared.Rent stageCap
-                        data.Slice(0, take).CopyTo(Span<byte>(stage.[slot], stageLen.[slot], take))
-                        stageLen.[slot] <- stageLen.[slot] + take
-                        staged.Add slot
+                        appendStage slot (data.Slice(0, take))
                     take
                 elif failed.[slot] then -1
                 else

@@ -73,7 +73,12 @@ class Scope:
             name = out.name
         os.replace(name, self.file)
 
-    def begin(self, names):
+    def begin(self, names, work=None, token=None):
+        if (work is None) != (token is None):
+            raise RuntimeError('Work and token must be supplied together')
+        if token is not None and (not work or len(token) != 32 or
+                                  any(c not in '0123456789abcdef' for c in token)):
+            raise RuntimeError('Invalid work directory or run token')
         if self.file.exists() or self.file.is_symlink():
             raise RuntimeError('An owned run exists; use netns.sh down explicitly first')
         if len(names) != 3 or len(set(names)) != 3:
@@ -85,8 +90,8 @@ class Scope:
                 raise RuntimeError('Invalid namespace name')
             if (self.netns / name).exists() or (self.netns / name).is_symlink():
                 raise RuntimeError('Namespace already exists; refusing to reuse or delete: ' + name)
-        self.save(dict(version=1, boot=self.boot, token=uuid.uuid4().hex,
-                       names=list(names), namespaces={}, processes={}, work=None))
+        self.save(dict(version=1, boot=self.boot, token=token or uuid.uuid4().hex,
+                       names=list(names), namespaces={}, processes={}, work=work))
 
     def record_namespace(self, name):
         state = self.load()
@@ -270,6 +275,25 @@ def signal_if_owned(scope, work, name, executable, sig):
     return 'signal'
 
 
+def require_netns_lock():
+    """Use the inherited fd 9; keep its exclusive flock through cleanup."""
+    held = os.fstat(9)
+    expected = os.stat('/tmp/tbtun-netns.lock', follow_symlinks=False)
+    if (held.st_dev, held.st_ino) != (expected.st_dev, expected.st_ino):
+        raise RuntimeError('fd 9 is not the testbed lock')
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError('Testbed lock is held by another run')
+
+
+def check_owner(scope, work, token):
+    state = scope.check(complete=False)
+    if not work or not token or state.get('work') != work or state.get('token') != token:
+        raise RuntimeError('Work directory or run token does not match; no resource touched')
+    return state
+
+
 def protected_base():
     if os.geteuid() != 0:
         raise RuntimeError('Run the testbed explicitly as root')
@@ -300,6 +324,11 @@ def main(args):
     scope = Scope()
     if command == 'begin':
         scope.begin(args)
+    elif command == 'begin-owned':
+        if len(args) != 5:
+            raise RuntimeError('Expected work, token and three namespace names')
+        require_netns_lock()
+        scope.begin(args[2:], work=args[0], token=args[1])
     elif command == 'record-ns':
         scope.record_namespace(args[0])
     elif command == 'record-work':
@@ -340,15 +369,24 @@ def main(args):
             print('refused')
         else:
             print(terminate_owned_child(pid, parent, grace))
-    elif command == 'down':
-        if not scope.file.exists():
+    elif command in ('down', 'down-if-owned'):
+        strict = command == 'down-if-owned'
+        if strict:
+            if len(args) != 2:
+                raise RuntimeError('Expected work and run token')
+            require_netns_lock()
+        if not scope.file.exists() and not scope.file.is_symlink():
             print('No owned run; no namespace or process touched')
             return 0
-        state = scope.check(complete=False)
+        def checked():
+            if strict:
+                return check_owner(scope, args[0], args[1])
+            return scope.check(complete=False)
+        state = checked()
         scope.signal_process('wanem', signal.SIGTERM, wait=True)
         # After identity check, kill leftover processes in owned namespaces so
         # `ip netns del` can succeed. Only the names in the manifest are touched.
-        state = scope.check(complete=False)
+        state = checked()
         for name, expected in list(state['namespaces'].items()):
             if identity(scope.netns / name) != expected:
                 raise RuntimeError('Namespace changed during cleanup: ' + name)
@@ -365,7 +403,7 @@ def main(args):
                         os.close(fd)
                 except (ProcessLookupError, FileNotFoundError, PermissionError, ValueError):
                     pass
-        for name, expected in list(scope.check(complete=False)['namespaces'].items()):
+        for name, expected in list(checked()['namespaces'].items()):
             if identity(scope.netns / name) != expected:
                 raise RuntimeError('Namespace changed during cleanup: ' + name)
             subprocess.run(['ip', 'netns', 'del', name], check=True)

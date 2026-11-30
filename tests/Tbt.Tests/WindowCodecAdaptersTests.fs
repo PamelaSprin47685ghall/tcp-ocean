@@ -74,6 +74,41 @@ let private drainAndCheck (dec: WindowSnapshotDecoder) (filled: ResizeArray<uint
         Assert.True(seen.Contains(struct (step, slot)), sprintf "missing source %d/%d" step slot)
 
 [<Fact>]
+let ``open step keeps abandoned slots private and failed seal is retryable`` () =
+    let enc = WindowStepEncoder(symbolSize, 16)
+    let mutable span = Span<byte>.Empty
+    Assert.True(enc.TryGetFillSlot(3, &span))
+    span.Fill(99uy)
+    Assert.True(enc.TryGetFillSlot(0, &span))
+    span.Fill(17uy)
+    Assert.True(enc.TryGetFillSlot(0, &span))
+    Assert.Equal(17uy, span.[0])
+    Assert.True(enc.Source(0UL, 0).IsEmpty)
+    Assert.Throws<InvalidOperationException>(fun () -> enc.Seal 2 |> ignore) |> ignore
+    Assert.Equal(0UL, enc.Head)
+    Assert.True(enc.Source(0UL, 0).IsEmpty)
+    Assert.Equal(0UL, enc.Seal 1)
+    Assert.Equal<byte[]>(Array.create symbolSize 17uy, enc.Source(0UL, 0).ToArray())
+    Assert.True(enc.Source(0UL, 3).IsEmpty)
+    let bytes = Array.zeroCreate<byte> symbolSize
+    let mutable meta = Unchecked.defaultof<Meta>
+    Assert.True((enc :> IWindowEncoderMeta).TryRenderWindowParity(0UL, 0, Span bytes, &meta))
+    Assert.Equal<byte[]>(Array.create symbolSize 17uy, bytes)
+
+[<Fact>]
+let ``open step permits release of older windows without losing its bytes`` () =
+    let enc = WindowStepEncoder(symbolSize, 16)
+    for step in 0UL .. 3UL do fillStep enc step 1
+    let mutable span = Span<byte>.Empty
+    Assert.True(enc.TryGetFillSlot(0, &span))
+    span.Fill(41uy)
+    enc.Release 4UL
+    Assert.Equal(4UL, enc.Tail)
+    Assert.True(enc.Source(0UL, 0).IsEmpty)
+    Assert.Equal(4UL, enc.Seal 1)
+    Assert.Equal<byte[]>(Array.create symbolSize 41uy, enc.Source(4UL, 0).ToArray())
+
+[<Fact>]
 let ``decoder reports authenticated completion and unknown-step deficits without wrapping`` () =
     let enc, _ = buildStream ()
     let dec = makeDecoder ()
@@ -81,6 +116,10 @@ let ``decoder reports authenticated completion and unknown-step deficits without
     Assert.Equal(16, dec.Deficit(0UL, 1))
     sendData enc dec 0UL 0
     Assert.Equal(1, dec.StepKnownCount 0UL)
+    Assert.Equal(1L, dec.KnownDirect)
+    Assert.Equal(0L, dec.KnownRecovered)
+    sendData enc dec 0UL 0
+    Assert.Equal(1L, dec.KnownDirect)
     Assert.Equal(15, dec.Deficit(0UL, 1))
     for slot = 1 to 15 do sendData enc dec 0UL slot
     Assert.True(dec.IsStepComplete 0UL)
@@ -132,6 +171,56 @@ let ``parity index is committed only after a successful send`` () =
     Assert.Equal(-1, api.NextParityIndex 0UL)
 
 [<Fact>]
+let ``bounded parity excludes later sealed steps from payload and decoder horizon`` () =
+    let enc, _ = buildStream ()
+    let api = enc :> IWindowEncoderMeta
+    let bytes = Array.zeroCreate<byte> symbolSize
+    let mutable meta = Unchecked.defaultof<Meta>
+    Assert.True(api.TryRenderWindowParityForStep(0UL, 0, Span bytes, &meta))
+    Assert.Equal(16us, meta.Aux)
+    Assert.Equal(15u, meta.KHist)
+    let mask = (WindowBridge.trySnapshotParityMask meta).Value
+    let oracle = Array.zeroCreate<byte> symbolSize
+    for slot = 0 to 15 do
+        if mask &&& (1UL <<< slot) <> 0UL then
+            let source = expected 0UL slot
+            for i = 0 to symbolSize - 1 do oracle.[i] <- oracle.[i] ^^^ source.[i]
+    Assert.Equal<byte[]>(oracle, bytes)
+    let dec = makeDecoder ()
+    Assert.Equal(WindowCodec.AddOutcome.Innovative, dec.OfferWindowParityAt(meta, ReadOnlySpan bytes, 1L))
+    Assert.Equal(1UL, dec.SeenEnd)
+    for step in 1UL .. 3UL do
+        Assert.True((dec.StepUsed step).IsNone)
+        Assert.Equal(0, dec.StepKnownCount step)
+        for slot = 0 to 15 do Assert.False(dec.WasRecovered(step, slot))
+
+[<Fact>]
+let ``pending parity keeps its mode and bytes until commit`` () =
+    let enc, _ = buildStream ()
+    let api = enc :> IWindowEncoderMeta
+    let bytes = Array.zeroCreate<byte> symbolSize
+    let retry = Array.zeroCreate<byte> symbolSize
+    let mutable meta = Unchecked.defaultof<Meta>
+    let mutable again = Unchecked.defaultof<Meta>
+    Assert.True(api.TryRenderWindowParityForStep(0UL, 0, Span bytes, &meta))
+    Assert.False(api.TryRenderWindowParity(0UL, 0, Span retry, &again))
+    Assert.False(api.TryRenderWindowParityForStep(1UL, 0, Span retry, &again))
+    Assert.Equal(0, api.NextParityIndex 0UL)
+    Assert.True(api.TryRenderWindowParityForStep(0UL, 0, Span retry, &again))
+    Assert.Equal(meta, again)
+    Assert.Equal<byte[]>(bytes, retry)
+    api.CommitParityIndex 0UL
+    Assert.Equal(1, api.NextParityIndex 0UL)
+    Assert.True(api.TryRenderWindowParity(0UL, 1, Span bytes, &meta))
+    Assert.False(api.TryRenderWindowParityForStep(0UL, 1, Span retry, &again))
+    Assert.Equal(1, api.NextParityIndex 0UL)
+    Assert.True(api.TryRenderWindowParity(0UL, 1, Span retry, &again))
+    Assert.Equal(meta, again)
+    Assert.Equal<byte[]>(bytes, retry)
+    api.CommitParityIndex 0UL
+    Assert.Equal(2, api.NextParityIndex 0UL)
+
+[<Fact>]
 let ``maximum reservation fits the matrix payload budget`` () =
     let dec = WindowSnapshotDecoder(1344, 160, budget)
     Assert.True(dec.ReservedBytes > 0L)
@@ -151,12 +240,14 @@ let ``parity recovers symbols and raw DATA closes the rest byte-exactly`` () =
     Assert.True(sent > 0, "window parity must be renderable once the window is sealed")
     let recoveredByParity = countRecovered dec filled
     Assert.True(recoveredByParity > 0, "parity must actually reconstruct lost symbols")
+    Assert.Equal(int64 recoveredByParity, dec.KnownRecovered)
 
     // The protocol's fallback for residual rank deficiency: resend the raw sources.
     for (step, slot) in filled do
         if step = 2UL || dropped step slot then sendData enc dec step slot
 
     drainAndCheck dec filled
+    Assert.Equal(int64 filled.Count, dec.KnownDirect + dec.KnownRecovered)
     Assert.True(dec.ReservedBytes <= budget)
     Assert.Equal(0L, dec.Conflicts)
     dec.Advance(1_000_000L)

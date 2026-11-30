@@ -59,8 +59,10 @@ type SessionConfig =
       MaxRows: int
       /// Path id bound (256 bulk paths, 288 with lanes).
       MaxPaths: int
-      /// Cells that may wait for a path before new local input waits (sender queue bound).
+      /// Ordinary candidates that may wait before admitting a new bulk step.
       TxQueueCells: int
+      /// Independent ordinary bulk admission threshold; a lower TxQueueCells still applies.
+      OrdinaryQueueCells: int
       /// Per-flow byte credit; it is on only when caps bit8 and bit9 are both negotiated.
       Credit: CreditPolicy
       /// Per-step / evidence-driven repair scheduler (default off = main's span OnNack).
@@ -80,6 +82,7 @@ type SessionConfig =
 module SessionConfig =
     let defaults =
         { Rho = 0.25; WindowSteps = 4096; MaxRows = 16384; MaxPaths = 288; TxQueueCells = 512
+          OrdinaryQueueCells = 64
           Credit = CreditPolicy.defaults; NewRepair = false
           // RhoMax 0.55: the hole-driven window controller cannot overrun this into a queueing
           // spiral because it only climbs while windows verifiably fail first-round decode; at 15 %
@@ -95,6 +98,15 @@ module SessionConfig =
           // the floor.
           FecAdaptive = false; RhoMin = 0.01; RhoMax = 0.55; RhoFloor = 0.02; RhoGain = 1.05
           FecWindowCells = 64 }
+
+    /// Both queue limits gate admission on every call and are compared, never clamped: a
+    /// non-positive value would silently refuse every ordinary source, so the session would
+    /// look alive with no bulk egress. Reject it at the boundary instead.
+    let validateQueueLimits (c: SessionConfig) =
+        if c.TxQueueCells < 1 then
+            invalidArg "config" (String.Format("TxQueueCells must be at least 1 (got {0})", c.TxQueueCells))
+        if c.OrdinaryQueueCells < 1 then
+            invalidArg "config" (String.Format("OrdinaryQueueCells must be at least 1 (got {0})", c.OrdinaryQueueCells))
 
 /// The negotiated result of the main handshake that a session needs.
 [<Struct>]
@@ -112,7 +124,7 @@ module WindowGeometry =
     /// size, capped at 128 windows and by the configured span. Raises when not even four
     /// windows fit: a window session at that MSS cannot stay inside MaxDecoderBytes.
     let stepsFor (symbolSize: int) (configuredSteps: int) =
-        let perWindow = int64 symbolSize * int64 CodeGraph.SlotsPerStep * 4L
+        let perWindow = WindowCodec.decoderPayloadBytes WindowCodec.WindowSessionCodec.MaxSymbols symbolSize
         let fit = int (WindowCodec.WindowSessionCodec.MaxDecoderBytes / perWindow)
         if fit < 4 then
             invalidArg "symbolSize"
@@ -140,6 +152,7 @@ type RxPreOpener(pre: CellPreOpener, epoch: unit -> int, snapshot: unit -> struc
 
 [<Sealed>]
 type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, config: SessionConfig) =
+    do SessionConfig.validateQueueLimits config
     let s = p.Symbol
     let keys = p.Keys
     let client = role = Role.Client
@@ -194,7 +207,8 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     let tx =
         TxHalf(txDir, s, fieldOf txDir, encoder, sealer, config.Rho, config.FecAdaptive,
                config.RhoMin, config.RhoMax, config.RhoFloor, config.RhoGain,
-               config.FecWindowCells, config.MaxPaths, config.TxQueueCells, clock, useWindowCodec = windowMode) :> ITxHalf
+               config.FecWindowCells, config.MaxPaths, config.TxQueueCells, clock,
+               useWindowCodec = windowMode, ordinaryQueueLimit = config.OrdinaryQueueCells) :> ITxHalf
     do
         // The new per-step / evidence / tail-timer scheduler is opt-in. Off is
         // main's span OnNack exactly. When on, the server also uses RACK evidence.
@@ -316,17 +330,37 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         // (spec 6.10). Leaving the bitmap at zero forced the sender to learn about every
         // hole from a NACK one round trip later, and sending the mean in the p95 slot hid
         // the bursts the FEC controller has to size for.
+        // The timer grants an opportunity to request repair, not a range that can be
+        // shifted to a later frontier. Recheck the window tracker at emission: its
+        // frontier, observed end, deficit and masks must describe the same range.
+        // Leave the timer's latch intact so a newly delayed gap is checked again.
+        let mutable reportSpan = nackSpan
+        let mutable reportDeficit = nackDeficit
+        match windowDecoder with
+        | Some wd when nackDeficit > 0 ->
+            if wd.TryNackRange(now, &reportSpan) then
+                reportDeficit <- max 1 (wd.Deficit(wd.Frontier, reportSpan))
+            else
+                reportSpan <- 0
+                reportDeficit <- 0
+        | _ -> ()
+        let tLo = rx.AckStepLo
         let struct (bmp0, bmp1, bmp2, bmp3) = rx.FillDecodedBitmap()
         let head =
-            { TLo = rx.AckStepLo; Deficit = uint16 nackDeficit; Span = byte (max 1 nackSpan)
-              NackFlags = (if nackDeficit > 0 then 1uy else 0uy)
-                          ||| (if nackDeficit > 0 && windowMode then 2uy else 0uy)
+            { TLo = tLo; Deficit = uint16 reportDeficit; Span = byte (max 1 reportSpan)
+              NackFlags = (if reportDeficit > 0 then 1uy else 0uy)
+                          ||| (if reportDeficit > 0 && windowMode then 2uy else 0uy)
               ErasureMeanQ16 = rx.ErasureQ16; ErasureP95Q16 = rx.ErasureP95Q16
               THi = (if rx.SeenEnd > 0UL then rx.SeenEnd - 1UL else 0UL)
               RxTimeUs = uint64 (now / 1000L); PathCount = 0
               DecodedBitmap0 = bmp0; DecodedBitmap1 = bmp1; DecodedBitmap2 = bmp2; DecodedBitmap3 = bmp3
               CtrlAckHi = ctrl.AckHi; CtrlAckBitmap = ctrl.AckBitmap
-              MissingMasks = (if nackDeficit > 0 && windowMode then rx.MissingBitmaps rx.AckStepLo else 0UL) }
+              MissingMasks =
+                  (if reportDeficit > 0 && windowMode then
+                       let masks = rx.MissingBitmaps tLo
+                       if reportSpan >= 4 then masks
+                       else masks &&& ((1UL <<< (reportSpan * 16)) - 1UL)
+                   else 0UL) }
         symbol.Clear()
         WinAck.writeHead head symbol
         // Render only, and only when the header actually carries a request: this is the point
@@ -615,6 +649,19 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         flowStatesSent <- flowStatesSent + 1L
 
     member _.Role = role
+    /// Owner-thread snapshot of first-known window identities in the receive direction.
+    member _.WindowKnownCauses =
+        match windowDecoder with
+        | Some decoder -> struct (decoder.KnownDirect, decoder.KnownRecovered)
+        | None -> struct (0L, 0L)
+    /// Owner-thread snapshot of window codec payload, excluding object headers and other buffers.
+    /// None means that the session uses the legacy codec.
+    member _.WindowResidentPayloadBytes =
+        match encoder, windowDecoder with
+        | (:? WindowStepEncoder as we), Some wd ->
+            let decoderBytes = wd.AllocatedBytes + int64 wd.IdleReservedCount * WindowCodec.decoderPayloadBytes 64 s
+            ValueSome(struct (we.ResidentPayloadBytes, decoderBytes))
+        | _ -> ValueNone
     /// The session failed (a protocol error of the peer, or an internal exception caught by
     /// the host): it is torn down instead of left stuck. Empty while healthy.
     member _.Fault = fault
@@ -774,8 +821,15 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
 
     member private _.OnOpened(path: uint16, frame: Span<byte>, m: Meta, counter: uint64) : uint64 =
             peerSeen <- true
+            let mutable winAck = Unchecked.defaultof<WinAckHead>
+            let validWinAck =
+                m.Type = CellType.WinAck
+                && WinAck.tryReadHead (Span<byte>.op_Implicit (frame.Slice(Layout.SymbolOffset, s))) &winAck
             tx.OnPeerAck(m.AckStepLo, m.RxWinGrant)
-            tx.OnPeerErasure m.ErasureQ16
+            // A valid WIN_ACK normally repeats the header mean in its body. Apply that
+            // observation once, with its p95, at the existing body feedback point.
+            if not validWinAck || winAck.ErasureMeanQ16 <> m.ErasureQ16 then
+                tx.OnPeerErasure m.ErasureQ16
             flows.OnPeerAck tx.PeerAck
             match m.Type with
             | CellType.Data
@@ -786,8 +840,8 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
                 // Two k for one step can never decode: fail now, not stall forever.
                 if rx.KConflicts > 0L && fault.Length = 0 then fault <- "peer step_used conflict"
             | CellType.WinAck ->
-                let mutable h = Unchecked.defaultof<WinAckHead>
-                if WinAck.tryReadHead (Span<byte>.op_Implicit (frame.Slice(Layout.SymbolOffset, s))) &h then
+                if validWinAck then
+                    let h = winAck
                     ctrl.OnAck(h.CtrlAckHi, h.CtrlAckBitmap)
                     tx.OnPeerSeen h.THi
                     tx.OnPeerErasure(h.ErasureMeanQ16, q95 = h.ErasureP95Q16)
@@ -885,6 +939,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     /// Timers: WIN_ACK at most every 10 ms while the ack state changes, else every second.
     member _.Tick() =
         let now = clock.NowNs()
+        tx.Prepare()
         // Close transaction (rule 6): our close ends with the peer's SESSION_CLOSED; the
         // peer's close ends when our SESSION_CLOSED is acknowledged or the retry limit passes.
         if ctrl.Pending > 0 && ctrl.CheckLimit now then
@@ -999,6 +1054,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         if credit.Enabled && not flowStateDue then
             if flows.ReportsDue > 0 then at (stampOr lastFlowStateNs flowStatePeriodNs)
             if flows.ReportsDue > 0 || flows.RxActive > 0 then at (stampOr lastSnapshotNs snapshotPeriodNs)
+        at tx.NextRepairNs
         if peerSeen && tx.CanSealPayload then at tx.NextHeartbeatNs
         if ctrl.Pending > 0 then at (now + 10_000_000L)
         if next = Int64.MaxValue then -1L
@@ -1137,12 +1193,18 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     /// True when some flow holds reserved bytes that the local socket has not taken.
     member _.HasFlowReserve = flows.HasReserve
 
-    /// End of an input round: send pending RSTs, then seal a partly filled step.
+    /// Send pending RSTs; seal a partly filled step unless sealPartial is false.
     /// RST uses the close reserve, not the bulk fill path: a full data queue must not
     /// delay the end (spec 6.10b.4).
-    member this.Flush() =
+    member this.Flush(?sealPartial: bool) =
+        this.FlushPendingResets()
+        if defaultArg sealPartial true then tx.Flush()
+
+    /// Drain pending RSTs only, without the optional-argument call of `Flush`. The carrier
+    /// calls this once per service pass: `Flush()` allocates its optional-argument object on
+    /// every call even when it seals nothing.
+    member this.FlushPendingResets() =
         let mutable app = Span<byte>.Empty
         while resets.Count > 0 && this.TryBeginSourceClose(&app) do
             let slot = resets.Dequeue()
             if flows.ResetPending slot then this.CommitSource(slot, 0, false)
-        tx.Flush()

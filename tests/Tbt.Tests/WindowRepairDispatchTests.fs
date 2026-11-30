@@ -86,7 +86,13 @@ let ``repeated nack during a held submission keeps the repair pending`` () =
     // Same slot arrives again while this candidate is being submitted. A
     // successful submit must not consume the repeated request.
     Assert.True(d.TryRequest(4UL, 0b0010us))
-    Assert.True(d.Complete true)
+    Assert.True(d.Complete(true, 100L, 50L))
+    Assert.Equal(ValueSome 150L, d.NextDeadlineNs)
+    Assert.True(d.TryRequest(4UL, 0b0010us))
+    Assert.False(d.TryBegin(&step, &slot))
+    d.PromoteDue 149L
+    Assert.False(d.TryBegin(&step, &slot))
+    d.PromoteDue 150L
     Assert.True(d.TryBegin(&step, &slot))
     Assert.Equal(4UL, step)
     Assert.Equal(1, slot)
@@ -113,7 +119,42 @@ let ``capacity rejection can be retried after confirmed send`` () =
     let mutable step = 0UL
     let mutable slot = 0
     Assert.True(d.TryBegin(&step, &slot))
-    Assert.True(d.Complete true)
+    Assert.True(d.Complete(true, 100L, 50L))
+    Assert.False(d.TryRequest(4UL, 1us))
+    d.RemoveKnown(0UL, 1us)
+    Assert.Equal(ValueNone, d.NextDeadlineNs)
     Assert.True(d.TryRequest(4UL, 1us))
     Assert.True(d.TryBegin(&step, &slot))
     Assert.Equal(4UL, step)
+
+[<Fact>]
+let ``cooling slots yield to other slots and cancellation clears deadlines`` () =
+    let d = WindowRepairDispatch(2)
+    let mutable step = 0UL
+    let mutable slot = -1
+    Assert.True(d.TryRequest(4UL, 0b111us))
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(0, slot)
+    Assert.True(d.Complete(true, 100L, 80L))
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(1, slot)
+    Assert.True(d.Complete(false, 110L, 20L))
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(1, slot)
+    Assert.True(d.Complete(true, 110L, 20L))
+    Assert.Equal(ValueSome 130L, d.NextDeadlineNs)
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.Equal(2, slot)
+    Assert.True(d.Complete(true, 120L, 50L))
+    Assert.False(d.TryBegin(&step, &slot))
+    d.RemoveKnown(4UL, 0b010us)
+    Assert.Equal(ValueSome 170L, d.NextDeadlineNs)
+    d.CancelStep 4UL
+    Assert.Equal(0, d.TrackedCount)
+    Assert.Equal(ValueNone, d.NextDeadlineNs)
+    Assert.True(d.TryRequest(5UL, 1us))
+    Assert.True(d.TryBegin(&step, &slot))
+    Assert.True(d.Complete(true, 200L, 50L))
+    Assert.True(d.AdvanceAck 6UL)
+    Assert.Equal(ValueNone, d.NextDeadlineNs)
+    Assert.Equal(0, d.TrackedCount)

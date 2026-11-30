@@ -1,5 +1,5 @@
 /// Linux libc calls for the TUN device, poll(2) and epoll(7). Blittable signatures only (NativeAOT).
-module internal Tbt.Carrier.Native
+module Tbt.Carrier.Native
 
 #nowarn "9"
 

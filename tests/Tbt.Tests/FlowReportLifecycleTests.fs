@@ -380,14 +380,14 @@ let ``segmented reserve keeps every byte across chunk seams and frees its chunks
         seen.AddRange(s.Slice(0, take).ToArray())
         q.Skip take
         guard <- guard + 1
-    Assert.Equal<byte[]>(data, seen.ToArray())
+    Assert.Equal<byte>(data, seen.ToArray())
     Assert.Equal(0, q.Count)
     Assert.True(q.Peek().IsEmpty)
     // A drained reserve reuses its ring, so a second write still reads back exactly.
     let again = Array.init 700 (fun i -> byte (255 - i % 251))
     q.Write(ReadOnlySpan again)
     let slice = q.Peek().Slice(0, again.Length).ToArray()
-    Assert.Equal<byte[]>(again, slice)
+    Assert.Equal<byte>(again, slice)
     q.Clear()
     Assert.Equal(0, q.Count)
     Assert.True(q.Peek().IsEmpty)
@@ -411,7 +411,7 @@ let ``segmented reserve survives randomized write peek skip clear`` () =
             if n > 0 then
                 let expected = model.GetRange(0, n).ToArray()
                 let actual = q.Peek().Slice(0, n).ToArray()
-                Assert.Equal<byte[]>(expected, actual)
+                Assert.Equal<byte>(expected, actual)
                 q.Skip n
                 model.RemoveRange(0, n)
         | _ ->
@@ -424,7 +424,7 @@ let ``segmented reserve survives randomized write peek skip clear`` () =
         if m > 0 then
             let expected = model.GetRange(0, m).ToArray()
             let actual = q.Peek().Slice(0, m).ToArray()
-            Assert.Equal<byte[]>(expected, actual)
+            Assert.Equal<byte>(expected, actual)
     q.Clear()
     Assert.Equal(0, q.Count)
 
@@ -776,3 +776,200 @@ let ``with credit disabled TxRoom is the Int32 sentinel, so no byte accounting a
     // it as "bytes in flight" is reading a sentinel as a measurement.
     Assert.Equal(UInt64.MaxValue, flows.[0].TxLimit)
     Assert.Equal(System.Int32.MaxValue, flows.TxRoom 0)
+
+[<Fact>]
+let ``PumpReserved renews credit when a blocked reader resumes`` () =
+    let policy = { CreditPolicy.defaults with FlowWindowMax = CreditPolicy.C0 }
+    let bytes = Array.init (Layout.EnvelopeLength + policy.Initial) (fun i -> byte (i &&& 255))
+    let store =
+        { new ISourceStore with
+            member _.Source(_, _) = ReadOnlySpan<byte>(bytes) }
+    let writable = ref false
+    let accepted = ResizeArray<byte>()
+    let port =
+        { new IFlowPort with
+            member _.Open(_, _) = ()
+            member _.Write(_, data) =
+                if not writable.Value then 0
+                else
+                    for i in 0 .. data.Length - 1 do accepted.Add data.[i]
+                    data.Length
+            member _.Finish _ = ()
+            member _.Reset _ = ()
+            member _.Close _ = ()
+            member _.Credit _ = () }
+    let flows = FlowTable(port, store, Action<uint64, int>(fun _ _ -> ()), policy)
+    let source =
+        { RealLength = policy.Initial; FlowSlot = 1uy; Flags = StreamFlags.Open
+          FlowGeneration = 1u; StreamOffset = 0UL }
+    Assert.True(flows.OnSource(0UL, 0, source))
+    flows.Pump 1
+    let flow = flows.[1]
+    Assert.Equal(policy.Initial, flow.Reserve.Count)
+    let limit = flow.RxLimit
+    Assert.Equal(uint64 policy.Initial, limit)
+    while flows.TakeReport 1 do ()
+    Assert.Equal(0, flows.ReportsDue)
+    // No reader progress means no renewed promise or report.
+    flows.PumpReserved()
+    Assert.Equal(policy.Initial, flow.Reserve.Count)
+    Assert.Equal(limit, flow.RxLimit)
+    Assert.Equal(0, flows.ReportsDue)
+    // Only the reserve drainer runs: no new source and no ordinary Pump call.
+    writable.Value <- true
+    flows.PumpReserved()
+    Assert.Equal(0, flow.Reserve.Count)
+    Assert.Equal<byte>(bytes.[Layout.EnvelopeLength..], accepted.ToArray())
+    Assert.Equal(limit + uint64 policy.Initial, flow.RxLimit)
+    Assert.Equal(2, flow.ReportsDue)
+    Assert.Equal(1, flows.ReportsDue)
+    let report = flows.Record 1
+    Assert.Equal(flow.RxLimit, report.DeliveredOffset + uint64 report.CreditBytes)
+    Assert.True(flows.TakeReport 1)
+    Assert.True(flows.TakeReport 1)
+    Assert.False(flows.TakeReport 1)
+    Assert.Equal(0, flows.ReportsDue)
+
+[<Fact>]
+let ``PumpReserved resumes a pending source and its FIN after reserve progress`` () =
+    let policy = { CreditPolicy.defaults with Enabled = false; FlowWindowMax = 8 }
+    let sources =
+        [| Array.append (Array.zeroCreate<byte> Layout.EnvelopeLength) [| 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy |]
+           Array.append (Array.zeroCreate<byte> Layout.EnvelopeLength) [| 9uy; 10uy; 11uy; 12uy; 13uy; 14uy; 15uy; 16uy |] |]
+    let store =
+        { new ISourceStore with
+            member _.Source(step, _) = ReadOnlySpan<byte>(sources.[int step]) }
+    let allowance = ref 0
+    let accepted = ResizeArray<byte>()
+    let finished = ref 0
+    let refs = Array.zeroCreate<int> 2
+    let port =
+        { new IFlowPort with
+            member _.Open(_, _) = ()
+            member _.Write(_, data) =
+                let n = min data.Length allowance.Value
+                allowance.Value <- allowance.Value - n
+                for i in 0 .. n - 1 do accepted.Add data.[i]
+                n
+            member _.Finish _ = finished.Value <- finished.Value + 1
+            member _.Reset _ = ()
+            member _.Close _ = ()
+            member _.Credit _ = () }
+    let flows = FlowTable(port, store, Action<uint64, int>(fun step delta -> refs.[int step] <- refs.[int step] + delta), policy)
+    let source flags offset =
+        { RealLength = 8; FlowSlot = 1uy; Flags = flags; FlowGeneration = 1u; StreamOffset = offset }
+    Assert.True(flows.OnSource(0UL, 0, source StreamFlags.Open 0UL))
+    flows.Pump 1
+    Assert.True(flows.OnSource(1UL, 0, source StreamFlags.Fin 8UL))
+    flows.Pump 1
+    Assert.Equal(8, flows.[1].Reserve.Count)
+    Assert.Equal(1, flows.[1].Pending.Count)
+    Assert.Equal<int>([| 0; 1 |], refs)
+    flows.PumpReserved()
+    Assert.Empty accepted
+    Assert.Equal(1, flows.[1].Pending.Count)
+    Assert.True(flows.HasReserve)
+    allowance.Value <- 4
+    flows.PumpReserved()
+    Assert.Equal<byte>([| 1uy; 2uy; 3uy; 4uy |], accepted.ToArray())
+    Assert.Equal(1, flows.[1].Pending.Count)
+    Assert.True(flows.HasReserve)
+    Assert.Equal(0, finished.Value)
+    allowance.Value <- 32
+    flows.PumpReserved()
+    Assert.Equal<byte>([| 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 9uy; 10uy; 11uy; 12uy; 13uy; 14uy; 15uy; 16uy |], accepted.ToArray())
+    Assert.Equal(0, flows.[1].Pending.Count)
+    Assert.Equal<int>([| 0; 0 |], refs)
+    Assert.Equal(1, finished.Value)
+    Assert.False(flows.HasReserve)
+    flows.PumpReserved()
+    Assert.Equal(1, finished.Value)
+
+// ---- `PumpReserved` is the only drainer a filled reserve has ----
+// A slot whose reserve holds bytes is not in `bridge.Writers`, so `OnWritable` never reaches
+// `Flows.Pump` for it, and no source can arrive either because the peer is out of credit. The
+// session owner therefore calls `PumpReserved` once per service round. That pass was unexercised
+// beyond one slot, which is exactly a download's shape: several local connections whose readers
+// are slow at the same time.
+[<Fact>]
+let ``PumpReserved alone drains non-adjacent slots in order and fires a pending FIN`` () =
+    // Byte identity is keyed by step, so order inside and across slots is observable.
+    let store =
+        { new ISourceStore with
+            member _.Source(step, _) =
+                let buf = Array.init 64 (fun i -> byte ((int step * 40 + i) &&& 0xFF))
+                ReadOnlySpan<byte>(buf) }
+    let allow = ref 0
+    let accepted = System.Collections.Generic.Dictionary<int, ResizeArray<byte>>()
+    let finished = ResizeArray<int>()
+    let port =
+        { new IFlowPort with
+            member _.Open(_, _) = ()
+            member _.Write(slot, data) =
+                let n = min data.Length (max 0 allow.Value)
+                if n > 0 then
+                    allow.Value <- allow.Value - n
+                    let target =
+                        match accepted.TryGetValue slot with
+                        | true, b -> b
+                        | _ ->
+                            let b = ResizeArray<byte>()
+                            accepted.[slot] <- b
+                            b
+                    for i in 0 .. n - 1 do target.Add data.[i]
+                n
+            member _.Finish slot = finished.Add slot
+            member _.Reset _ = ()
+            member _.Close _ = ()
+            member _.Credit _ = () }
+    let flows = FlowTable(port, store, Action<uint64, int>(fun _ _ -> ()), CreditPolicy.defaults)
+    let env (slot: int) (gen: uint32) (flags: StreamFlags) (offset: uint64) (len: int) : SourceEnvelope =
+        { RealLength = len
+          FlowSlot = byte slot
+          Flags = flags
+          FlowGeneration = gen
+          StreamOffset = offset }
+    let feed step slot gen flags offset len =
+        Assert.True(flows.OnSource(step, 0, env slot gen flags offset len))
+        flows.Pump slot
+    // Slot 1 and slot 200 sit in different 64-slot words: a per-word or per-run scan that stopped
+    // early would leave one of them behind.
+    feed 0UL 1 3u StreamFlags.Open 0UL 0
+    feed 1UL 1 3u StreamFlags.None 0UL 20
+    feed 2UL 1 3u StreamFlags.None 20UL 20
+    feed 3UL 200 4u StreamFlags.Open 0UL 0
+    feed 4UL 200 4u StreamFlags.None 0UL 24
+    feed 5UL 200 4u StreamFlags.Fin 24UL 0
+    Assert.Equal(40, flows.[1].Reserve.Count)
+    Assert.Equal(24, flows.[200].Reserve.Count)
+    Assert.True(flows.HasReserve, "the reserve did not absorb the refused bytes")
+    Assert.Empty(finished)
+    // A reader that still refuses: the drain pass must move nothing and lose nothing.
+    allow.Value <- 0
+    flows.PumpReserved()
+    Assert.Equal(40, flows.[1].Reserve.Count)
+    Assert.Equal(24, flows.[200].Reserve.Count)
+    Assert.Empty(finished)
+    // Partial: eight bytes leave slot 1 only. The pass must keep the rest and must still reach
+    // the later slot on a later pass instead of dropping it.
+    allow.Value <- 8
+    flows.PumpReserved()
+    Assert.Equal(32, flows.[1].Reserve.Count)
+    Assert.Equal(24, flows.[200].Reserve.Count)
+    Assert.Equal<byte>(Array.init 8 (fun i -> byte (56 + i)), (accepted.[1] |> Seq.toArray).[0..7])
+    Assert.Empty(finished)
+    // Full: both slots drain through `PumpReserved` alone, in stream order, and the FIN held for
+    // the reserve fires exactly once.
+    allow.Value <- 4096
+    flows.PumpReserved()
+    Assert.Equal(0, flows.[1].Reserve.Count)
+    Assert.Equal(0, flows.[200].Reserve.Count)
+    Assert.False(flows.HasReserve)
+    Assert.Equal<byte>(
+        Array.append (Array.init 20 (fun i -> byte (56 + i))) (Array.init 20 (fun i -> byte (96 + i))),
+        accepted.[1] |> Seq.toArray)
+    Assert.Equal<byte>(Array.init 24 (fun i -> byte (176 + i)), accepted.[200] |> Seq.toArray)
+    Assert.Equal<int>([| 200 |], finished.ToArray())
+    // Idempotent: a second pass over empty reserves changes nothing and repeats no FIN.
+    flows.PumpReserved()
+    Assert.Equal<int>([| 200 |], finished.ToArray())
