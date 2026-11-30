@@ -127,12 +127,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// queueing behind its own sends, and that is the spec's congestion signal: the loss is
     /// then ours, so adding parity only feeds the queue that causes it.
     let mutable rttRatio = 1.0
-    // No sustainedQueueRounds in window mode: in window mode srtt mixes the
-    // worst previous-hole close delay into every cumulative-ack sample (W2),
-    // so the ratio never distinguishes queueing there. rho only covers
-    // erasures there; congestion is left to the kernel's BBR, which sees the
-    // same path without the repair tail. The legacy (non-window) leg below
-    // still uses rttRatio at its own 2.0x threshold.
+    // No sustainedQueueRounds in window mode: there srtt mixes the worst
+    // previous-hole close delay into every cumulative-ack sample, so the ratio
+    // never distinguishes queueing from waiting on parity. Window rho covers
+    // loss only; delay is the kernel congestion control's business, and it can
+    // see the path without the repair tail. The legacy (non-window) leg below
+    // still gates on rttRatio at its own 2.0x threshold.
     let smooth = 1.0 / float (max 1 fecWindowCells)
     /// Eight adaptation rounds of history. A rise that raises the peer's measured loss is our
     /// own queue, not the wire, and must be taken back; one round is too short to see it.
@@ -226,35 +226,37 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 if lossBase <= 0.0 then lossBase <- peerErasure
                 else lossBase <- lossBase + (peerErasure - lossBase) / 128.0
                 let holeFloor = if wndHoles >= 4.0 then min 0.25 (0.03 * wndHoles) else 0.0
-                // W2: in window mode rttRatio measures srtt over minRtt. srtt is
-                // the smoothed seal-to-cumulative-ack distance, so it carries
-                // the worst previous-hole close delay (the repair round trips),
-                // not queueing. Reading it as queueing halved the erasure
-                // floor and froze the climb exactly when parity was needed, and
-                // the thresholds had drifted between comment and code. In
-                // window mode rho now covers erasures only, and congestion
-                // stays with BBR, which sees the same path without the repair
-                // tail. The snapshot below reports 0.0 there: it is internal
-                // diagnostics, not a claim that the path is uncongested.
+                // Two duties, two different pieces of evidence. This split is the design.
+                //
+                //   Burst duty — "can the code decode right now?": wndHoles, a decayed count
+                //   of the gaps the receiver had to name. It is direct decoder evidence, so it
+                //   may move within a round or two. holeFloor carries it.
+                //
+                //   Sustained-loss duty — "what does this path lose over time?": lossBase, a
+                //   128-round mean of the peer's erasure report. Deliberately slow, because an
+                //   erasure report cannot tell wire loss from a deadline our own parity queue
+                //   created: parity -> queue -> late cells -> "loss" -> higher floor -> more
+                //   parity. The long-horizon anchor is what breaks that loop; a spike cannot
+                //   ratchet the very parity that produced it.
+                //
+                // srtt takes no part here. In window mode a seal-to-cumulative-ack sample
+                // carries the repair round trip, so the ratio cannot separate queueing from
+                // waiting on parity, and gating on it collapsed real-loss throughput. Delay is
+                // the kernel's congestion control's business; this controller covers loss.
                 let queueingIndicator = 0.0
-                // Queueing no longer dampens this floor here: the erasure floor
-                // must cover the loss the peer reports, and window srtt cannot
-                // tell a queued drop from a wire drop. holeFloor is untouched:
-                // actual holes still need coverage. rhoFloor is untouched: the
-                // absolute minimum is inviolable.
                 let erasureFloor =
-                    if peerErasure > 0.01 then min 0.30 (2.0 * peerErasure) else 0.0
+                    if peerErasure > 0.01 then min 0.30 (2.0 * lossBase) else 0.0
                 let floorEff =
                     min rhoMax
                         (max rhoFloor
                             (max holeFloor erasureFloor))
-                // A strict 6 * peerErasure ceiling previously limited recovery at 5.28 %
-                // erasure: throughput fell from 106.7 to 17.6 Mbit/s when bursts needed
-                // more parity. Use the greater of current and sustained loss, with a 0.28
-                // minimum, to leave room for bursts while limiting parity-induced queueing.
-                // The floor takes precedence; the single arbitration below reduces an
-                // exceeded limit by at most 0.02 per round before considering hole growth.
-                let ceiling = min rhoMax (max 0.28 (2.5 * max lossBase peerErasure + 0.08))
+                // Headroom for a burst, on the same anchor as the floor: 2.5 x the long-horizon
+                // loss plus a fixed allowance, never below 0.28. At steady loss this equals the
+                // former 2.5 x instantaneous report + 0.08; it differs only while a report spike
+                // is still being decided, which is exactly when parity must not chase itself.
+                // The floor takes precedence, and the single arbitration below shrinks an
+                // exceeded limit by at most 0.02 per round before hole growth is considered.
+                let ceiling = min rhoMax (max 0.28 (2.5 * lossBase + 0.08))
                 let limit = max floorEff ceiling
                 rhoRounds <- rhoRounds + 1L
                 rhoMean <- mean
@@ -340,21 +342,19 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // the cap (zero-loss e2e: rho pinned at 0.55 on TUN drop-tail holes,
                         // uplink 156 -> 121 Mbit/s). Only errors large enough to matter move rho.
                         rho <- rho + step |> max floorEff |> min limit
-                    // No deadband decay on queueing: queueing no longer drives
-                    // rho in window mode (W2). Self-harm still answers a rise
-                    // that raised the peer's measured loss; the kernel's own
-                    // congestion control answers a self-filled queue. Letting
-                    // srtt inflate while a hole drains is not over-provisioning.
+                    // No deadband decay here: in window mode holes and loss are the
+                    // only evidence, and srtt cannot separate queueing from waiting
+                    // on parity. A rise that raised the peer's measured loss is caught
+                    // by self-harm above; a self-filled queue is the kernel's to answer.
                     wndHoles <- wndHoles * 0.5
                     wndNackReports <- wndNackReports * 0.5
                 else
                     rhoLastBranch <- 6
                     // With insufficient evidence for a hole response, decay toward the
                     // current floor. The floor still protects reported loss and holes.
-                    // No queue-accelerated decay here: in window mode holes and
-                    // losses are the only evidence; a self-filled queue is still
-                    // caught by the floor and by self-harm, which reacts to the
-                    // measured loss rise, not to rttRatio.
+                    // Decay toward the floor: in window mode holes and loss are the
+                    // only evidence. A self-filled queue still shows up as a loss
+                    // rise, which self-harm answers, and the floor bounds the drift.
                     rho <- max floorEff (rho - 0.005)
                 rhoBranches.[rhoLastBranch] <- rhoBranches.[rhoLastBranch] + 1L
                 // decay the accumulators even when below the report threshold, so stale

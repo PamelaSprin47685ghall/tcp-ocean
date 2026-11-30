@@ -68,18 +68,33 @@ let xorIntoScalar (src: ReadOnlySpan<byte>) (dst: Span<byte>) =
     if src.Length <> dst.Length then invalidArg (nameof src) "length mismatch"
     for i = 0 to src.Length - 1 do dst.[i] <- dst.[i] ^^^ src.[i]
 
-/// XOR selected sources. Systematic symbols are sent directly by the caller.
-let encode (sources: byte[][]) (mask: uint64) =
+// Validate a parity row's inputs once and return the symbol size. Fail fast, so the render
+// below needs no per-element check on the hot path.
+let private checkedSymbolSize (sources: byte[][]) (mask: uint64) =
     if isNull (box sources) then nullArg "sources"
     let allowed = validMask sources.Length
     if mask = 0UL || mask &&& ~~~allowed <> 0UL then invalidArg "mask" "invalid coefficients"
     if isNull (box sources.[0]) then invalidArg "sources" "null source"
     let size = sources.[0].Length
     if size = 0 then invalidArg "sources" "empty symbol"
-    let output = Array.zeroCreate<byte> size
-    for i = 0 to sources.Length - 1 do
+    for i = 1 to sources.Length - 1 do
         if isNull (box sources.[i]) || sources.[i].Length <> size then invalidArg "sources" "symbol lengths differ"
-        if mask &&& (1UL <<< i) <> 0UL then xorInto (ReadOnlySpan sources.[i]) (Span output)
+    size
+
+/// Render one parity row in place: clear `dst`, then XOR the sources the mask names.
+/// This is the shape the send path renders in; `encode` is only the allocating convenience
+/// form. Anything that reuses or measures a row comes through here.
+let encodeInto (sources: byte[][]) (mask: uint64) (dst: Span<byte>) =
+    let size = checkedSymbolSize sources mask
+    if dst.Length <> size then invalidArg (nameof dst) "length mismatch"
+    dst.Clear ()
+    for i = 0 to sources.Length - 1 do
+        if mask &&& (1UL <<< i) <> 0UL then xorInto (ReadOnlySpan sources.[i]) dst
+
+let encode (sources: byte[][]) (mask: uint64) =
+    let size = checkedSymbolSize sources mask
+    let output = Array.zeroCreate<byte> size
+    encodeInto sources mask (Span output)
     output
 
 /// Outcome of adding one equation, reported as a struct so the receive path

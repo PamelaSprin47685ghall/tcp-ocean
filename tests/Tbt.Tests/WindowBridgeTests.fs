@@ -355,13 +355,17 @@ let ``window xor encode is cheaper and smaller than a dense gf16 row for the sam
     let count = 64
     let src = Array.init count (fun i -> fill size (i + 1))
     let mask = WindowCodec.coefficients count 4 99UL
+    // Render into a reused buffer, exactly as the send path does. Allocating a fresh output per
+    // row (WindowCodec.encode) would time the convenience wrapper's allocation, not the xor, and
+    // the sparse window row would lose to a dense gf16 row for the wrong reason.
+    let windowDst = Array.zeroCreate<byte> size
     
     // Warmup: eliminate JIT compilation cost from measurement
     let warmupRounds = 5
     let mutable acc = 0
     for _ = 1 to warmupRounds do
-        let encoded = WindowCodec.encode src mask
-        acc <- acc + int encoded.[0]
+        WindowCodec.encodeInto src mask (Span windowDst)
+        acc <- acc + int windowDst.[0]
         let dst = Array.zeroCreate size
         for i = 0 to count - 1 do
             Gf16.mulAddInto 7uy (ReadOnlySpan src.[i]) (Span dst)
@@ -378,8 +382,8 @@ let ``window xor encode is cheaper and smaller than a dense gf16 row for the sam
         // Measure window path
         let watch = Stopwatch.StartNew()
         for _ = 1 to rounds do
-            let encoded = WindowCodec.encode src mask
-            acc <- acc + int encoded.[0]
+            WindowCodec.encodeInto src mask (Span windowDst)
+            acc <- acc + int windowDst.[0]
         watch.Stop()
         windowResults.Add(watch.ElapsedTicks)
         

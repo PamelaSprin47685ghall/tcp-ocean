@@ -1284,10 +1284,10 @@ let ``a bitmap proof short of three decoded steps does not arm`` () =
     tx.OnPeerDecodedBitmap(1UL, 0b110UL, 0UL, 0UL, 0UL)
     Assert.False(tx.RepairWaiting, "two decoded steps are not proof of a frontier hole")
 
-// ---- W2: srtt inflation in window mode must not gate rho ----
+// ---- window mode: srtt inflation must not gate rho ----
 
-let private makeW2 () =
-    // W2 calibration (constructive): makeWithCapacity builds TxHalf with
+let private makeSrttInflated () =
+    // Construction (deliberate): makeWithCapacity builds TxHalf with
     // fecAdaptive=false and rhoFloor=0.0, so adaptRho's window arm never runs
     // on that instance (erasureFloor/floorEff stay 0 and rho never moves).
     // That cannot exercise the mechanism under test. Build the same capacity
@@ -1324,7 +1324,7 @@ let private makeW2 () =
         clock.Time <- clock.Time + int64 sampleMs * 1_000_000L
         tx.OnPeerAck(tx.Head, 8192us)
     seedMinRtt ()
-    // W2 t1 calibration: TxHalf caps each srtt sample at 3x minRtt
+    // t1 construction: TxHalf caps each srtt sample at 3x minRtt
     // (`used = min sample (3L * m)` at both Ack branches), so the
     // previous 150ms seeds could never reach 5x minRtt even with an
     // infinite number of samples. Use saturating 60ms samples (3x 20ms
@@ -1334,7 +1334,7 @@ let private makeW2 () =
 
 [<Fact>]
 let ``t1 window srtt inflation does not halve erasure floor or freeze climb`` () =
-    let tx = makeW2 ()
+    let tx = makeSrttInflated ()
     Assert.Equal(0.0, tx.RhoControl.QueueingIndicator)
     // 2.5x is the honest settle bound: a 3x cap converges as
     // 3 - 2*(7/8)^n, crossing 2.5x at n≈9; 24 samples proves settle.
@@ -1355,7 +1355,7 @@ let ``t1 window srtt inflation does not halve erasure floor or freeze climb`` ()
 
 [<Fact>]
 let ``t2 self-harm rollback survives without any queueing indicator`` () =
-    let tx = makeW2 ()
+    let tx = makeSrttInflated ()
     tx.OnPeerErasure 32768us
     for _ in 1 .. 8 do
         tx.OnPeerErasure 32768us
@@ -1366,11 +1366,11 @@ let ``t2 self-harm rollback survives without any queueing indicator`` () =
 
 [<Fact>]
 let ``t3 short-rtt low-loss behaviour matches old rho shape`` () =
-    let tx = makeW2 ()
+    let tx = makeSrttInflated ()
     tx.OnPeerErasure 0us
     Assert.Equal(0.0, tx.RhoControl.QueueingIndicator)
-    // W2 t3 calibration: the old <0.10 bound was legacy-shape, not window path.
-    // makeW2 constructs TxHalf with rho0 = 0.5 (see makeMode/makeW2), so the
+    // t3 construction: the old <0.10 bound was legacy-shape, not window path.
+    // makeSrttInflated constructs TxHalf with rho0 = 0.5 (see makeMode/makeSrttInflated), so the
     // starting rho is 0.5 before any OnPeerErasure. With holes=0 and erasure=0
     // the window adaptor takes the idle/drift branches (5 or 6): rho drifts
     // down by at most 0.02 per report towards floorEff = rhoFloor = 0.02 and
@@ -1378,7 +1378,7 @@ let ``t3 short-rtt low-loss behaviour matches old rho shape`` () =
     // rho must not exceed rhoMax (0.5, the injected start), the erasure floor
     // must stay at rhoFloor (no climb from a zero-loss report), and with
     // sustained zero-loss reports rho decays monotonically towards the floor.
-    // This still proves the W2 intent: no srtt inflation can freeze rho, and
+    // This still proves the invariant: no srtt inflation can freeze rho, and
     // no loss evidence means no parity climb.
     let rhoAfterFirst = tx.Rho
     // Branch 3 on the first report: rho0=0.5 > limit=0.28, so rho falls to
