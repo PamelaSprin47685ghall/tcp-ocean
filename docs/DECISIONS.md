@@ -288,3 +288,37 @@ spread 可能包含 drain 和调度延迟，不能视为纯路径传播时延差
 没有有效健康快照时，使用 4 KiB 首遍门和不超过配置上限的 16 KiB 探测次遍门。健康有效但速率证据无效时，不使用旧 DeliveryRate；两遍分别使用 4 KiB / 6 KiB 最低值和至多 32 KiB 的 cwnd floor。速率有效但非正时回退探测门。正速率时分别使用 12 ms 与 40 ms 的速率预算，再按代码中的门限、cwnd floor、恢复状态和配置上限约束。
 
 测试：`WriteGateRateTests`。当前采样读取失败或长期不采样时可能保留旧健康值，尚无完整时效保证。
+
+# 生产载体与速度架构裁决
+
+本节记录 clean-break 新协议在当前部署形态下的架构裁决。生产客户端单元均为 `--codec window`、`--paths 4/8`、`--window-clamp 16 MiB`、无 `--pace`、无 `--min-active-paths`；服务端为内核 TCP 监听。结论来自本地 netns 床（kernel 载体）与静态核对，不构成生产 WAN 验收。
+
+## K1 公网路径是内核 TCP，FEC 叠在可靠传输之上
+
+公网每条路径是内核 TCP 套接字（`SocketType.Stream` / `ProtocolType.Tcp`），window+FEC 运行在 TCP 之上。后果：
+
+- kernel 载体上 cell 不会真正丢失，除非 TCP 连接断开；擦除恢复在稳态基本闲置（实测 17 s 内 `er_src` 冻结、`repair_repeats=0`、`spurious_repairs=0`）。
+- 观察到的“擦除”主要是跨路径乱序伪影：某条 TCP 路径因重传停顿，迟到 cell 超过乱序宽限（`clamp(5 ms + 2×spread, 5, 25)`）被判为丢失，`peerErasure` / `cell_loss` 因而高于物理丢包，rho 被推到上限（实测钉在 0.280）。
+- 覆盖率控制律（按窗口二项尾分位数提高 parity 下限）与 NACK 节奏收紧只在 UDP/TUN 载体有意义；kernel 载体上增加 parity 只加深带宽浪费，禁止以此方式部署。
+- 打不赢纯 TCP 代理的直接机制：纯代理无 FEC 开销；本实现在内核 TCP 的 5% 丢包上先被 CUBIC 降窗（聚合约 70 Mbit），再叠加约 28% 基本无用的 parity（约 39 Mbit）。
+- 修复杠杆排序：内核 TCP 拥塞控制选择（per-socket，无需改线格式）> kernel 载体下 parity/乱序语义重设计（本地行为，无需改线格式）> UDP 载体（远期架构，需重新验证可靠性边界）。
+
+## K2 方向不对称是结构性的
+
+上行 `send_control=group`，走信用+parity 引擎，rho 可升到 0.28；下行 `send_control=kernel`，rho 约 0.02、`cell_loss` 近零。5% 丢包下上行约 39 Mbit、下行约 112 Mbit（同床 0% 基线约 163 Mbit）。因此覆盖率/乱序类修正只能通过上行实验判定，不能跨方向套用结论；下行瓶颈在内核套接字恢复，不在 parity 引擎。
+
+## K3 `--rate-group-bdp-exp` 永久拒绝
+
+组 cwnd 取 `max(baseBdp, g×ΣpathBdp)` 只能放大、不能收紧，同构路径下为恒等式（实测 −0.3%）。Σ 的准入要求 `RateValid`（非 app-limited），恰好排除最快的路径，与设计意图相反。组 cwnd 与 `pathBdpSum` 无可观测 stat，任何差异不可归因。故保持默认关闭，不在任何床上重跑，除非先补可观测性并修准入语义。
+
+## K4 16 MiB 单会话内存目标在当前几何下不可达
+
+会话峰值约 24.6 MiB = 上行驻留 `(maxWindows+poolWindows)×64×symbolSize` + 下行解码器 `maxWindows×64×symbolSize` + 空闲解码器 reserve。满足 16 MiB 需要 `capacitySteps×symbolSize ≤ 512 KiB`，而生产几何为 512×1448 ≈ 724 KiB，超出约 45%。这是容量换内存的产品取舍（降低 capacitySteps 直接缩小源窗口与可承载 BDP，与速度目标冲突），不是簿记问题；只能作为显式配置层级并附速度/内存曲线证据，不得作为隐式上限。空闲解码器 reserve 已由“按类型回收”改为 8 个矩阵种子（约 757 KiB），热路径不产生新分配；`ReservedBytes` 仍是配置预分配额度，`IdleReservedCount` 是实时持有量。
+
+## K5 拒绝为发送存储增加驱逐字节预算
+
+`WindowTxStore` 本就严格有界（`windows.Count ≤ maxWindows`、`free.Count ≤ poolCapacity`），每次分配受 `windows.Count >= maxWindows` 门控，每窗口固定 `64×symbolSize`；真实上界即内存账本里那约 11.5 MiB。若在托管帧确认前沿之前驱逐仍在使用的窗口，修复仍可请求的字节会丢失，违反可靠性不变式；按托管前沿驱逐正是 `ReleaseThrough` 已有的行为，字节预算只是更弱的第二触发器。诚实做法是输出上下行驻留字节的可观测项，而非新增会丢数据的预算。
+
+## K6 `minActivePaths` 默认上限 16 与生产无关
+
+生产 `--paths 4/8`，`min(4|8, 16) = 4|8`，与旧的 `min(bundle, 64)` 逐字节相同；该上限只在 `--paths > 16` 的实验室场景改变扩路门可达性，属护栏而非生产行为变更。

@@ -74,3 +74,17 @@ ComputePool 优先级、BufferPool、FrameAdapter)。路径 IO 拆成 4 个 IO �
 >16 路才保留 16 条常驻并留出扩路空间。此前默认 `min(bundle,64)` 使 `scanLimit = n` 恒成立，
 扩路门结构性不可达。饱和下行仍有 ~500 ms 发送侧排队;`cell_loss`
 仍在 0.28–0.36,高于物理丢包;偶发 `JoinTests` 失败未复现;TUN 拒绝 ACK 单发为 `[OPEN]`。
+
+## 更新:内核 TCP 载体架构裁决(2026-12-01)
+
+生产基线取证确认为内核 TCP 监听载体:客户端 7 个单元 `--codec window`、`--paths 4/8`、`--window-clamp 16 MiB`、无 `--pace`/`--min-active-paths`。据此裁定 window+FEC 叠在可靠 TCP 之上带来的机制与杠杆,详见 `docs/DECISIONS.md` K1–K6。
+
+床证据(kernel 载体,HEAD 二进制):
+- 0% 丢包 4 路 20 s:上行约 173 Mbit、下行约 163 Mbit。
+- 5% 丢包 4 路 20 s:上行约 39 Mbit、下行约 112 Mbit;上行 `rho` 钉 0.280、`er_src` 冻结、`repair_repeats=0`、`spurious_repairs=0`。
+- 机制:上行 = CUBIC 降窗(聚合约 70 Mbit)× 约 28% 基本无用 parity;下行 = 内核套接字恢复,无 parity 浪费。此即相对纯 TCP 代理的速度劣势来源。
+- `--rate-group-bdp-exp` 判定永久拒绝(结构性恒等式 + 准入自反 + 无可观测 stat)。
+
+内存:`WindowTxStore` 本就严格有界;16 MiB 单会话目标在生产几何下不可达(需 `capacitySteps×symbolSize ≤ 512 KiB`,实为约 724 KiB)。空闲解码器 reserve 改为按类型回收的 8 种子,热路径零分配。
+
+当前提交 `d9f286d`(900 测试绿,含既有 1 skip)。后续:内核 TCP 拥塞控制选择(per-socket)与 kernel 载体 parity/乱序语义重设计,均为本地行为、不改线格式。
