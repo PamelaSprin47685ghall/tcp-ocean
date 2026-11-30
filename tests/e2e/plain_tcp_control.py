@@ -428,16 +428,43 @@ async def steady(args):
                 await expect(reader, b"G")
                 writer.write(b"B")
                 await writer.drain()
-                data = await reader.readexactly(size)
+                # Sample only on received data, never schedule a timer on the
+                # transfer path. Timestamps are observations, not byte-arrival times.
+                data = bytearray()
+                samples = []
+                sampling_ns = 0
+                next_sample_ns = 0
+                truncated = False
+                interval_ns = args.progress_interval_ms * 1_000_000
+                while len(data) < size:
+                    block = await reader.read(min(65536, size - len(data)))
+                    if not block:
+                        raise EOFError("Measured transfer ended early")
+                    data.extend(block)
+                    before = time.monotonic_ns()
+                    if before >= next_sample_ns:
+                        if len(samples) < 512:
+                            samples.append({'monotonic_ns': before, 'bytes': len(data)})
+                        else:
+                            truncated = True
+                        next_sample_ns = before + interval_ns
+                    sampling_ns += time.monotonic_ns() - before
                 received_ns = time.monotonic_ns()
+                if not samples or samples[-1]['bytes'] != len(data):
+                    samples.append({'monotonic_ns': received_ns, 'bytes': len(data)})
                 digest = hashlib.sha256(data).digest()
                 if not hmac.compare_digest(hashlib.sha256(warm).digest(), digest):
                     raise ValueError("Warmup and measured payload differ")
                 writer.write(digest)
                 await writer.drain()
                 result.set_result({"bytes": size, "completed_paths": 1, "sha256": digest.hex(),
-                                   "received_monotonic_ns": received_ns, "error": None})
-        except (ConnectionError, asyncio.IncompleteReadError, ValueError) as error:
+                                   "received_monotonic_ns": received_ns, "error": None,
+                                   "progress_sampling": {
+                                       "clock": "CLOCK_MONOTONIC", "interval_ns": interval_ns,
+                                       "sampling_wall_ns": sampling_ns, "samples": samples,
+                                       "complete": not truncated,
+                                   }})
+        except (ConnectionError, EOFError, asyncio.IncompleteReadError, ValueError) as error:
             if not result.done():
                 result.set_exception(error)
         finally:
@@ -477,6 +504,8 @@ def main():
     parser.add_argument("--parallel-open", type=int, default=32, help="maximum concurrent TCP handshakes")
     parser.add_argument("--setup", type=int, default=30, help="registration deadline in seconds")
     parser.add_argument("--seconds", type=int, default=20, help="transfer deadline in seconds")
+    parser.add_argument("--progress-interval-ms", type=int, default=100,
+                        help="steady receiver sampling interval in milliseconds (1–60000)")
     parser.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024,
                         help="maximum payload size in push mode")
     args = parser.parse_args()
@@ -485,6 +514,8 @@ def main():
         parser.error("Expected a 16-byte token, 1–256 paths, and 1–256 concurrent handshakes")
     if min(args.setup, args.seconds) < 1 or args.setup + args.seconds + 5 > 60:
         parser.error("Positive registration and transfer deadlines plus 5 seconds must fit in 60 seconds")
+    if not 1 <= args.progress_interval_ms <= 60_000:
+        parser.error("--progress-interval-ms must be between 1 and 60000")
     if args.max_bytes < 1:
         parser.error("--max-bytes must be positive")
     if args.side in ("send", "steady-send") and (not args.peer or not args.file):

@@ -68,8 +68,9 @@ class BenchTests(unittest.TestCase):
             data = bytes(range(256)) * 256
             payload.write_bytes(data)
             common = ['--token-file', str(token), '--paths', '1', '--setup', '3', '--seconds', '3']
-            for listening, dialing in [('steady-send', 'steady-receive'),
-                                       ('steady-push-receive', 'steady-push-send')]:
+            for listening, dialing, interval in [('steady-send', 'steady-receive', None),
+                                                  ('steady-push-receive', 'steady-push-send', 10)]:
+                interval_args = [] if interval is None else ['--progress-interval-ms', str(interval)]
                 listener_args = ['--peer', '127.0.0.1']
                 dialer_args = []
                 if listening == 'steady-send':
@@ -77,11 +78,11 @@ class BenchTests(unittest.TestCase):
                 else:
                     dialer_args += ['--file', str(payload)]
                 with subprocess.Popen([sys.executable, str(script), listening, '127.0.0.1', '0',
-                                       *listener_args, *common], stdout=subprocess.PIPE,
+                                       *listener_args, *common, *interval_args], stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True) as listener:
                     port = json.loads(listener.stdout.readline())['listening']
                     dialer = subprocess.run([sys.executable, str(script), dialing, '127.0.0.1', str(port),
-                                             *dialer_args, *common], capture_output=True, text=True, timeout=8)
+                                             *dialer_args, *common, *interval_args], capture_output=True, text=True, timeout=8)
                     out, err = listener.communicate(timeout=8)
                     self.assertEqual(listener.returncode, 0, err + out)
                     self.assertEqual(dialer.returncode, 0, dialer.stderr + dialer.stdout)
@@ -92,6 +93,40 @@ class BenchTests(unittest.TestCase):
                     self.assertEqual(sender['verified_bytes'], len(data))
                     self.assertEqual(receiver['bytes'], len(data))
                     self.assertGreater(receiver['received_monotonic_ns'], sender['submission_monotonic_ns'])
+                    self.assertEqual(receiver['progress_sampling']['interval_ns'],
+                                     (interval if interval is not None else 100) * 1_000_000)
+
+    def test_invalid_progress_intervals_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / 'token'
+            token.write_text('12' * 16)
+            plain = Path(__file__).with_name('plain_tcp_control.py')
+            bench = Path(__file__).with_name('abbench.py')
+            for value in ('0', '-1', '60001', 'not-a-number'):
+                for command in ([sys.executable, str(plain), 'steady-receive', '127.0.0.1', '1',
+                                 '--token-file', str(token), '--paths', '1'],
+                                [sys.executable, str(bench), '--server', '/unused', '--client', '/unused',
+                                 '--output', str(Path(directory) / 'out')]):
+                    with self.subTest(value=value, command=command[1]):
+                        result = subprocess.run([*command, '--progress-interval-ms', value],
+                                                capture_output=True, text=True, timeout=5)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn('--progress-interval-ms', result.stderr)
+
+    def test_outcome_writer_handles_payload_larger_than_single_argument_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'outcome.json'
+            outcome = {'status': 'complete', 'samples': 'x' * 300_000,
+                       'sha256': 'abc', 'seconds': 1.5}
+            ab.write_outcome(output, outcome, time.monotonic() + 5)
+            self.assertEqual(json.loads(output.read_text()), outcome)
+
+    def test_outcome_writer_fails_when_deadline_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'outcome.json'
+            with self.assertRaises(ab.Incomplete):
+                ab.write_outcome(output, {'status': 'complete'}, time.monotonic() - 1)
+            self.assertFalse(output.exists())
 
     def test_order(self):
         self.assertEqual(ab.order(), ('direct', 'tunnel', 'tunnel', 'direct'))

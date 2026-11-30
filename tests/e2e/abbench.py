@@ -327,6 +327,8 @@ class Bench:
                   '--setup', '3', '--seconds', str(self.args.transfer_seconds)]
         via = arm == 'tunnel'
         steady = getattr(self.args, 'steady', False)
+        if steady:
+            common += ['--progress-interval-ms', str(self.args.progress_interval_ms)]
         peer = '127.0.0.1' if via else '10.200.1.2'
         if direction == 'down':
             listener = ns('far', sys.executable, script, 'steady-send' if steady else 'send', '0.0.0.0', '17000',
@@ -360,8 +362,26 @@ class Bench:
         result = {'direction': direction, 'arm': arm, 'bytes': self.args.size,
                   'sha256': digest, 'seconds': receiver['seconds']}
         if steady:
+            progress = receiver.get('progress_sampling')
+            samples = progress.get('samples') if isinstance(progress, dict) else None
+            valid_progress = (isinstance(progress, dict) and progress.get('complete') is True
+                              and progress.get('clock') == 'CLOCK_MONOTONIC'
+                              and isinstance(samples, list) and bool(samples)
+                              and all(isinstance(s, dict) and type(s.get('monotonic_ns')) is int
+                                      and type(s.get('bytes')) is int for s in samples))
+            if valid_progress:
+                valid_progress = (all(start_ns <= s['monotonic_ns'] <= end_ns
+                                      and 0 < s['bytes'] <= self.args.size for s in samples)
+                                  and all(a['monotonic_ns'] <= b['monotonic_ns']
+                                          and a['bytes'] <= b['bytes']
+                                          for a, b in zip(samples, samples[1:]))
+                                  and samples[-1]['bytes'] == self.args.size)
             result.update(submission_monotonic_ns=start_ns, received_monotonic_ns=end_ns,
-                          timing='sender API submission to receiver completion; same-host monotonic clock')
+                          timing='sender API submission to receiver completion; same-host monotonic clock',
+                          progress_sampling=progress,
+                          progress_sampling_valid=valid_progress,
+                          path_stats_alignment={'valid': False,
+                                                'reason': 'wall-clock logs have no monotonic capture brackets'})
         return result
 
     def cleanup(self):
@@ -419,6 +439,45 @@ def acquire_lock():
     return 9
 
 
+def write_outcome(output, outcome, end):
+    """Write through an owned child; do not pass the outcome in argv."""
+    payload = (json.dumps(outcome, indent=2) + '\n').encode('utf-8')
+    if len(payload) > 64 * 1024 * 1024:
+        raise Incomplete('outcome exceeds 64 MiB')
+    remaining(end)
+    # A memory-backed descriptor avoids both argv limits and a blocking pipe.
+    fd = os.memfd_create('tbt-abbench-outcome', os.MFD_CLOEXEC)
+    writer = None
+    try:
+        view = memoryview(payload)
+        while view:
+            remaining(end)
+            count = os.write(fd, view)
+            if count <= 0:
+                raise Incomplete('outcome staging failed')
+            view = view[count:]
+        os.lseek(fd, 0, os.SEEK_SET)
+        temp = str(output) + '.' + secrets.token_hex(8) + '.tmp'
+        writer = subprocess.Popen([sys.executable, '-c',
+            'import os,shutil,sys; p=sys.argv[1]; '
+            'src=os.fdopen(int(sys.argv[2]),"rb"); '
+            'f=open(p,"xb"); shutil.copyfileobj(src,f); f.close(); src.close(); '
+            'os.replace(p,sys.argv[3])',
+            temp, str(fd), str(output)], pass_fds=(fd,), start_new_session=True)
+        rc = await_exit(writer, end)
+        if not stop_group(writer, end):
+            writer = None
+            raise Incomplete('outcome writer did not stop')
+        writer = None
+        if rc != 0:
+            raise Incomplete('outcome write failed')
+        remaining(end)
+    finally:
+        os.close(fd)
+        if writer is not None:
+            stop_group(writer, min(end, time.monotonic() + 0.5))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', required=True, type=Path)
@@ -435,6 +494,8 @@ def main(argv=None):
     parser.add_argument('--warmups', type=int, default=1)
     parser.add_argument('--transfer-seconds', type=int, default=3)
     parser.add_argument('--steady', action='store_true', help='warm each application stream before the measured transfer; carrier ages differ')
+    parser.add_argument('--progress-interval-ms', type=int, default=100,
+                        help='steady receiver sampling interval in milliseconds (1–60000)')
     parser.add_argument('--block-order', choices=('ABBA', 'BAAB'), default='ABBA',
                         help='trial order, with A=direct and B=tunnel')
     parser.add_argument('--tuple-mbit', type=float)
@@ -442,6 +503,8 @@ def main(argv=None):
     parser.add_argument('--tuple-mode', choices=('shaper', 'policer'))
     parser.add_argument('--tuple-dirs', choices=('both', 'to_far', 'to_near'))
     args = parser.parse_args(argv)
+    if not 1 <= args.progress_interval_ms <= 60_000:
+        parser.error('--progress-interval-ms must be between 1 and 60000')
     if os.geteuid() != 0:
         parser.error('run explicitly as root (sudo must not close the inherited lock)')
     if (not 1 <= args.size <= 64 * 1024 * 1024 or not 0 <= args.loss <= 1
@@ -526,30 +589,16 @@ def main(argv=None):
                             'seed': args.seed, 'carrier_paths': args.paths,
                             'trials_per_direction': args.trials, 'warmups_per_arm': args.warmups,
                             'transfer_seconds': args.transfer_seconds, 'steady': args.steady,
+                            'progress_interval_ms': args.progress_interval_ms,
                             'block_order': args.block_order,
                             'tuple_mbit': args.tuple_mbit, 'tuple_bucket_bytes': args.tuple_bucket_bytes,
                             'tuple_mode': args.tuple_mode, 'tuple_dirs': args.tuple_dirs},
                'trials': results,
                'cpu_sampling': cpu_sampling}
-    # Keep filesystem writes outside the supervisor so a stalled output filesystem
-    # cannot silently turn a timed-out measurement into a completed result.
-    temp = str(args.output) + '.' + secrets.token_hex(8) + '.tmp'
-    writer = None
+    # Keep output filesystem writes in the supervised child.
     try:
-        writer = subprocess.Popen([sys.executable, '-c',
-            'import os,sys; p=sys.argv[1]; f=open(p,"x"); f.write(sys.argv[2]); f.close(); os.replace(p,sys.argv[3])',
-            temp, json.dumps(outcome, indent=2) + '\n', str(args.output)], start_new_session=True)
-        rc = await_exit(writer, bench.end)
-        if not stop_group(writer, bench.end):
-            writer = None
-            raise Incomplete('outcome writer did not stop')
-        writer = None
-        if rc != 0:
-            raise Incomplete('outcome write failed')
-        remaining(bench.end)
+        write_outcome(args.output, outcome, bench.end)
     except (Incomplete, subprocess.TimeoutExpired, OSError) as exc:
-        if writer is not None:
-            stop_group(writer, min(bench.end, time.monotonic() + 0.5))
         print('incomplete: outcome write: ' + str(exc), file=sys.stderr)
         return 1
     return 1 if error else 0

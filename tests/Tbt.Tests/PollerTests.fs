@@ -18,9 +18,9 @@ let private pair () =
     let b = listener.Accept()
     a, b
 
-let private waitRead (p: Poller) (s: Socket) =
+let private waitRead timeoutUs (p: Poller) (s: Socket) =
     p.WatchRead s
-    p.Wait 200_000
+    p.Wait timeoutUs
     p.IsReadable s
 
 let backends = TheoryData<PollerBackend>([ PollerBackend.Epoll; PollerBackend.Poll; PollerBackend.Select ])
@@ -31,13 +31,13 @@ let ``poller: a socket is readable only with input, and writable when it has spa
     let a, b = pair ()
     use a = a
     use b = b
-    Assert.False(waitRead p b)
+    Assert.False(waitRead 0 p b)
     a.Send([| 1uy |]) |> ignore
-    Assert.True(waitRead p b)
+    Assert.True(waitRead 200_000 p b)
     // Level-triggered: still readable while the byte stays unread.
-    Assert.True(waitRead p b)
+    Assert.True(waitRead 200_000 p b)
     b.Receive(Array.zeroCreate<byte> 8) |> ignore
-    Assert.False(waitRead p b)
+    Assert.False(waitRead 0 p b)
     p.WatchWrite a
     p.Wait 200_000
     Assert.True(p.IsWritable a)
@@ -58,7 +58,7 @@ let ``poller: epoll sees a new socket that gets the number of a closed one`` () 
         use p = new Poller(PollerBackend.Epoll)
         let a, b = pair ()
         let fd = int b.Handle
-        Assert.False(waitRead p b)
+        Assert.False(waitRead 0 p b)
         a.Dispose()
         b.Dispose()
         // Open pairs until one end gets the old descriptor number.
@@ -76,7 +76,7 @@ let ``poller: epoll sees a new socket that gets the number of a closed one`` () 
             use writer = writer
             use reader = reader
             writer.Send([| 7uy |]) |> ignore
-            Assert.True(waitRead p reader)
+            Assert.True(waitRead 200_000 p reader)
         for s in spare do s.Dispose()
 
 [<Fact>]
@@ -90,10 +90,10 @@ let ``poller: a socket left out of a round is not reported`` () =
         use c = c
         use d = d
         a.Send([| 1uy |]) |> ignore
-        Assert.True(waitRead p b)
+        Assert.True(waitRead 200_000 p b)
         // Next round watches only d: b's pending input must not end the wait.
         let t0 = Diagnostics.Stopwatch.GetTimestamp()
-        Assert.False(waitRead p d)
+        Assert.False(waitRead 200_000 p d)
         Assert.False(p.IsReadable b)
         Assert.True(Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds >= 150.0)
 
