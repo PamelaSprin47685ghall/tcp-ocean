@@ -237,9 +237,13 @@ let private runCliCapturing (args: string list) =
     psi.RedirectStandardError <- true
     psi.RedirectStandardOutput <- true
     use p = System.Diagnostics.Process.Start psi
-    let err = p.StandardError.ReadToEnd()
-    let _out = p.StandardOutput.ReadToEnd()
+    // Drain both pipes while the child runs. Reading one to the end first serialises the two
+    // reads and can block a child that fills the other pipe; the reads are independent.
+    let errTask = p.StandardError.ReadToEndAsync()
+    let outTask = p.StandardOutput.ReadToEndAsync()
     Assert.True(p.WaitForExit 60000, "the CLI process did not exit within 60 s")
+    let err = errTask.GetAwaiter().GetResult()
+    outTask.GetAwaiter().GetResult() |> ignore
     p.ExitCode, err
 
 [<Fact>]
@@ -252,18 +256,26 @@ let ``top-level help flags exit zero in-process while no arguments still exit tw
 
 [<Fact>]
 let ``top-level help prints usage as a real process while no arguments still exit two`` () =
-    let longRc, longErr = runCliCapturing [ "--help" ]
+    // The three invocations are independent child processes with private pipes, so they run
+    // concurrently: the fact then costs one process start of latency instead of three. Each
+    // keeps its own exit code and text assertions, unchanged and in the same order.
+    let results =
+        [ [ "--help" ]; [ "-h" ]; [] ]
+        |> List.map (fun args -> async { return runCliCapturing args })
+        |> Async.Parallel
+        |> Async.RunSynchronously
+    let longRc, longErr = results.[0]
     Assert.Equal(0, longRc)
     Assert.Contains("usage:", longErr)
     Assert.DoesNotContain("   at ", longErr)
 
-    let shortRc, shortErr = runCliCapturing [ "-h" ]
+    let shortRc, shortErr = results.[1]
     Assert.Equal(0, shortRc)
     Assert.Contains("usage:", shortErr)
     Assert.DoesNotContain("   at ", shortErr)
 
     // The existing CI contract remains: no arguments are an error and still print usage.
-    let bareRc, bareErr = runCliCapturing []
+    let bareRc, bareErr = results.[2]
     Assert.Equal(2, bareRc)
     Assert.Contains("usage:", bareErr)
     Assert.DoesNotContain("   at ", bareErr)

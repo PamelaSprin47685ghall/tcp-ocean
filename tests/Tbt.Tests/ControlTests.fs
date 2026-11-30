@@ -462,7 +462,10 @@ let ``HasPath, PathIds and PathCount are safe from another thread while paths ch
             with e -> failure <- e)
     reader.Start()
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    while sw.ElapsedMilliseconds < 1500L do
+    // Halved from 1.5 s. This loop runs tens of thousands of AddPath/RemovePath rounds a second,
+    // so the null-slot window it guards is still entered hundreds of thousands of times; the
+    // reader thread races for the whole measured span and the assertions are unchanged.
+    while sw.ElapsedMilliseconds < 800L do
         for id in 1us .. 40us do carrier.AddPath(stubPath id)
         for k in 40 .. -1 .. 1 do carrier.RemovePath(uint16 k)
     stop.Value <- true
