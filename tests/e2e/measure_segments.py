@@ -103,6 +103,10 @@ def read_log(path, anchor, gap_s):
 
 AFFECTED = {True: "yes", False: "no", None: "unknown"}
 FREEZE_FILES = ("wanem.stats.freeze", "freeze.jsonl", "freeze-icmp.jsonl")
+# A whole-host stop moves the wall clock but not the monotonic clock, so only the probes
+# that time the host itself can explain a clock jump. The emulated link freeze leaves both
+# clocks of the measuring host running.
+FREEZE_PROBE_FILES = ("freeze.jsonl", "freeze-icmp.jsonl")
 # Only wanem's own lateness says the emulated link stopped. The timer probe sees stalls of
 # its own process (any vCPU stall, mostly not on the testbed's processes); the ICMP probe
 # shares the bottleneck queue. Both are kept as evidence, neither marks a segment.
@@ -161,6 +165,53 @@ def freeze_view(record, detectors, metadata, min_ms):
             "affected": affected, "events": events}
 
 
+def clock_jump_cause(record, detectors, freeze_ms):
+    """Explain a wall-clock jump from probe evidence, without widening any threshold.
+
+    A stopped host advances CLOCK_REALTIME but not CLOCK_MONOTONIC, so the wall-minus-
+    monotonic difference estimates the stop. Only the timer and ICMP probes observe a
+    whole stop; the emulated link freeze leaves the host clocks running. A probe event
+    must both overlap the segment and match the measured difference, so a small pause
+    cannot excuse a large jump.
+    """
+    if "end" not in record:
+        return "unknown"
+    start = record["start"]["unix_ns"] / 1e9
+    end = record["end"]["unix_ns"] / 1e9
+    delta_ms = ((end - start)
+                - (record["end"]["monotonic_ns"] - record["start"]["monotonic_ns"]) / 1e9) * 1000
+    if abs(delta_ms) <= 0:
+        return "unknown"
+    best = None
+    for detector in detectors:
+        if detector["file"] not in FREEZE_PROBE_FILES:
+            continue
+        covered = (detector["start"] is not None and detector["end"] is not None
+                   and detector["start"] <= start and detector["end"] >= end)
+        for event in detector["events"]:
+            if not overlaps(start, end, event):
+                continue
+            ms = number(event.get("ms"))
+            if ms is None or ms < freeze_ms:
+                continue
+            if abs(ms - delta_ms) > max(100.0, 0.25 * abs(delta_ms)):
+                continue
+            steal = number(event.get("steal_cpu_ms"))
+            whole_box = steal is not None and steal >= 0.5 * ms
+            if covered or whole_box:
+                best = "host_freeze"
+    return best or "unknown"
+
+
+def jumped(record, gap_s):
+    """True when this segment's wall and monotonic clocks disagree beyond the gap."""
+    if "end" not in record:
+        return False
+    wall = (record["end"]["unix_ns"] - record["start"]["unix_ns"]) / 1e9
+    elapsed = (record["end"]["monotonic_ns"] - record["start"]["monotonic_ns"]) / 1e9
+    return abs(wall - elapsed) > gap_s
+
+
 def residual_class(bandwidth, metadata, name):
     if name != "bulk_down1" or metadata.get("profile") != "rtt400" or metadata.get("paths") != "8":
         return "not_classed"
@@ -211,7 +262,7 @@ def metrics_from_output(path):
             if key in wanted and number(value) is not None}
 
 
-def classify(record, logs, host_events, evidence_unknown, gap_s):
+def classify(record, logs, host_events, evidence_unknown, gap_s, clock_jump_cause=None):
     unknown = list(evidence_unknown)
     if "end" not in record:
         return {"validity": "unknown", "reasons": ["segment_did_not_finish"], "events": []}
@@ -233,8 +284,14 @@ def classify(record, logs, host_events, evidence_unknown, gap_s):
     wall = end - start
     elapsed = (record["end"]["monotonic_ns"] - record["start"]["monotonic_ns"]) / 1e9
     if abs(wall - elapsed) > gap_s:
-        events.append({"start": start, "end": end, "kind": "segment_clock_jump",
-                       "wall_s": wall, "monotonic_s": elapsed})
+        cause = clock_jump_cause or "unknown"
+        if cause == "host_freeze":
+            # The host stopped: the data is contaminated, but the cause is the environment,
+            # not the product. Keep it out of the product-failure evidence.
+            unknown.append("host_pause:clock_jump")
+        else:
+            events.append({"start": start, "end": end, "kind": "segment_clock_jump",
+                           "wall_s": wall, "monotonic_s": elapsed, "cause": cause})
     return {"validity": "invalid" if events else "unknown" if unknown else "valid",
             "reasons": sorted(set([event["kind"] for event in events] + unknown)), "events": events}
 
@@ -263,9 +320,15 @@ def analyze(work, gap_s=2.5, freeze_ms=50.0):
     sessions = {session: [read_log(work / f"{side}-{session}.log", anchor, gap_s)
                           for side in ("client", "server")] for session in ("mux", "bulk")}
     detectors = read_freezes(work)
+    clock_jumps = {}
     for record in records:
         logs = sessions[record["session"]]
-        record.update(classify(record, logs, host_events, evidence_unknown, gap_s))
+        cause = clock_jump_cause(record, detectors, freeze_ms)
+        record.update(classify(record, logs, host_events, evidence_unknown, gap_s,
+                               clock_jump_cause=cause))
+        record["clock_jump_cause"] = cause
+        if jumped(record, gap_s):
+            clock_jumps[cause] = clock_jumps.get(cause, 0) + 1
         record["freeze"] = freeze_view(record, detectors, metadata, freeze_ms)
         record["freeze_affected"] = record["freeze"]["affected"]
         record["metrics"] = metrics_from_output(work / record["output"])
@@ -283,7 +346,7 @@ def analyze(work, gap_s=2.5, freeze_ms=50.0):
     return {"schema": 1, "work": str(work.resolve()), "metadata": metadata,
             "provenance": provenance, "negotiated": negotiated, "stamp": stamp.splitlines(),
             "wanem_config": config, "requested_options": options, "host_gate": gate,
-            "stats_gap_s": gap_s, "freeze_ms": freeze_ms,
+            "stats_gap_s": gap_s, "freeze_ms": freeze_ms, "clock_jump_causes": clock_jumps,
             "freezes": [{key: d[key] for key in ("file", "start", "end", "malformed")} | {"events": d["events"]}
                         for d in detectors], "records": records}
 
@@ -307,7 +370,8 @@ def main():
               f"reasons={','.join(record['reasons']) or 'none'} "
               f"freeze={record['freeze']['evidence']}:{record['freeze']['count']}"
               f"/max_ms={record['freeze']['max_ms']:g} "
-              f"freeze_affected={AFFECTED[record['freeze_affected']]}")
+              f"freeze_affected={AFFECTED[record['freeze_affected']]} "
+              f"clock_jump={record['clock_jump_cause']}")
     for detector in result.get("freezes", []):
         covered = "yes" if detector["start"] is not None and detector["end"] is not None else "no"
         print(f"freeze: file={detector['file']} complete={covered} events={len(detector['events'])} "

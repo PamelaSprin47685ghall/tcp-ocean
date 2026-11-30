@@ -456,8 +456,17 @@ class MeasurementTests(unittest.TestCase):
     # Freeze detector. Freezes annotate segments; they never change validity.
     def freeze_file(self, events, start=0, end=30, name="wanem.stats.freeze", source="wanem"):
         lines = [{"kind": "freeze_probe_start", "unix": BASE + start}] if start is not None else []
-        lines += [{"kind": "freeze", "source": source, "start": BASE + a, "end": BASE + a + ms / 1000, "ms": ms}
-                  for a, ms in events]
+        for event in events:
+            if isinstance(event, dict):
+                row = {"kind": "freeze", "source": source, **event}
+                at = row.pop("at")
+                row["start"] = BASE + at
+                row["end"] = BASE + at + row["ms"] / 1000
+            else:
+                at, ms = event
+                row = {"kind": "freeze", "source": source, "start": BASE + at,
+                       "end": BASE + at + ms / 1000, "ms": ms}
+            lines.append(row)
         if end is not None:
             lines.append({"kind": "freeze_probe_end", "unix": BASE + end})
         (self.work / name).write_text("".join(json.dumps(line) + "\n" for line in lines))
@@ -562,6 +571,70 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(row["returncode"], 7)
         self.assertIn("case-output", (self.work / row["output"]).read_text())
         self.assertGreater(row["end"]["monotonic_ns"], row["start"]["monotonic_ns"])
+
+    # Clock-jump attribution. A whole-host stop moves the wall clock but not the monotonic
+    # clock, and the freeze probes already record it. Attribute it, never widen the gap
+    # threshold, and never call contaminated data valid.
+
+    def jump_work(self, row):
+        (self.work / "segments").mkdir()
+        (self.work / "segments" / (row["name"] + ".segment.json")).write_text(json.dumps(row))
+        (self.work / "dmesg-end.txt").write_text("[Sun Nov 15 11:50:00 2026] boot complete\n")
+        (self.work / "stamp.txt").write_text("stamp: owd_ms=20 seed=7\n")
+        for side in ("client", "server"):
+            prefix = "paths=4" if side == "client" else "sessions=1"
+            (self.work / f"{side}-mux.log").write_text("".join(
+                f"12:00:{second:02d}.000 stats {prefix} frames_in=1\n" for second in range(10)))
+
+    def test_host_freeze_explains_a_clock_jump_as_environment(self):
+        row = record(1, 3, "bulk_up")
+        row["end"]["unix_ns"] += 3_000_000_000
+        self.jump_work(row)
+        self.freeze_file([{"at": 1, "ms": 3000, "steal_cpu_ms": 2900}],
+                         name="freeze.jsonl", source="timer")
+        result = measure.analyze(self.work)
+        item = result["records"][0]
+        self.assertEqual(item["clock_jump_cause"], "host_freeze")
+        self.assertEqual(item["validity"], "unknown")
+        self.assertIn("host_pause:clock_jump", item["reasons"])
+        self.assertEqual(result["clock_jump_causes"], {"host_freeze": 1})
+
+    def test_clock_jump_without_freeze_evidence_stays_invalid(self):
+        row = record()
+        row["end"]["unix_ns"] += 3_000_000_000
+        self.assertEqual(measure.clock_jump_cause(row, [], 50), "unknown")
+        self.assertEqual(measure.classify(row, [good_log()], [], [], 2.5,
+                                          clock_jump_cause="unknown")["validity"], "invalid")
+        self.assertIn("segment_clock_jump", measure.classify(row, [good_log()], [], [], 2.5)["reasons"])
+
+    def test_small_freeze_cannot_explain_a_large_jump(self):
+        row = record()
+        row["end"]["unix_ns"] += 3_000_000_000
+        detectors = self.freeze_file([{"at": 1, "ms": 200}], name="freeze.jsonl", source="timer")
+        self.assertEqual(measure.clock_jump_cause(row, detectors, 50), "unknown")
+
+    def test_partial_coverage_without_steal_cannot_attribute(self):
+        row = record()
+        row["end"]["unix_ns"] += 3_000_000_000
+        detectors = self.freeze_file([{"at": 1, "ms": 3000}],
+                                     name="freeze.jsonl", source="timer", start=2)
+        self.assertEqual(measure.clock_jump_cause(row, detectors, 50), "unknown")
+
+    def test_whole_box_freeze_attributes_without_full_coverage(self):
+        row = record()
+        row["end"]["unix_ns"] += 3_000_000_000
+        detectors = self.freeze_file([{"at": 1, "ms": 3000, "steal_cpu_ms": 2900}],
+                                     name="freeze-icmp.jsonl", source="icmp", start=2)
+        self.assertEqual(measure.clock_jump_cause(row, detectors, 50), "host_freeze")
+
+    def test_wanem_link_freeze_never_explains_a_host_clock_jump(self):
+        row = record()
+        row["end"]["unix_ns"] += 3_000_000_000
+        detectors = self.freeze_file([{"at": 1, "ms": 3000, "steal_cpu_ms": 2900}])
+        self.assertEqual(measure.clock_jump_cause(row, detectors, 50), "unknown")
+        view = measure.freeze_view(record(1, 3), detectors, {"owd_ms": "20"}, 50)
+        self.assertEqual((view["evidence"], view["affected"], view["max_ms"]),
+                         ("observed", True, 3000))
 
 
 if __name__ == "__main__":
