@@ -745,3 +745,71 @@ let ``the default shallow queue refuses bulk, then a draining path and a peer ac
     Assert.Equal(payload.Length, sent)
     Assert.Equal<byte[]>(payload, pair.ServerPort.Stream(slot).ToArray())
 
+// Queue admission limits (TxQueueCells / OrdinaryQueueCells) are a contract, not a
+// tunable that tolerates nonsense: 0 would silently stop every bulk step, and a
+// negative value is indistinguishable from a typo. Both are rejected where the
+// value enters the system, so a bad config cannot reach a live session.
+
+type private QueueGuardClock() =
+    member val Time = 1_000_000_000L with get, set
+    interface IClock with
+        member x.NowNs() = x.Time
+        member x.FreshNs() = x.Time
+
+/// Build a TxHalf directly: proves the guard lives in the constructor, not only in
+/// Session's config validation. `ordinaryLimit = None` leaves the optional argument
+/// at its default (64), which is the path the CLI-less callers use.
+let private queueGuardTx (queueLimit: int) (ordinaryLimit: int option) =
+    let key = Array.init 32 byte
+    let send = Tbt.Crypto.KeyTable()
+    send.Install(0u, ReadOnlySpan key, 0UL)
+    let sealer = Tbt.Crypto.CellSealer(Direction.Up, 1024, send, Tbt.Crypto.NoHeaderMask())
+    let encoder = WindowStepEncoder(1024, 16) :> Tbt.Codec.ICodecEncoder
+    let clock = QueueGuardClock()
+    match ordinaryLimit with
+    | Some ordinary ->
+        TxHalf(Direction.Up, 1024, CodeField.Gf2, encoder, sealer, 0.5, false, 0.0, 1.0, 0.0, 1.0,
+               64, 4, queueLimit, clock, useWindowCodec = true, ordinaryQueueLimit = ordinary)
+    | None ->
+        TxHalf(Direction.Up, 1024, CodeField.Gf2, encoder, sealer, 0.5, false, 0.0, 1.0, 0.0, 1.0,
+               64, 4, queueLimit, clock, useWindowCodec = true)
+
+[<Theory>]
+[<InlineData(0, 0)>]
+[<InlineData(-1, 0)>]
+[<InlineData(0, -1)>]
+[<InlineData(-1, -1)>]
+let ``Session rejects non-positive queue limits`` (txQueue: int) (ordinary: int) =
+    let config = { SessionConfig.defaults with TxQueueCells = txQueue; OrdinaryQueueCells = ordinary }
+    Assert.Throws<ArgumentException>(fun () -> Pair(config, 1, 0.0, 12) |> ignore) |> ignore
+
+[<Fact>]
+let ``queue limits accept the smallest value one and the shipped defaults`` () =
+    let mutable slot = -1
+    let small = Pair({ SessionConfig.defaults with TxQueueCells = 1; OrdinaryQueueCells = 1 }, 1, 0.0, 4116)
+    Assert.True(small.Client.TryOpenFlow(&slot))
+    Assert.True(small.Client.Tx.FillQueueRoom)
+    // The defaults stay constructible and unchanged: the guard narrows the domain,
+    // it does not retune the shipped policy.
+    Assert.Equal(512, SessionConfig.defaults.TxQueueCells)
+    Assert.Equal(64, SessionConfig.defaults.OrdinaryQueueCells)
+    let defaults = Pair(SessionConfig.defaults, 1, 0.0, 4117)
+    Assert.True(defaults.Client.Tx.FillQueueRoom)
+
+[<Fact>]
+let ``direct TxHalf rejects non-positive queue limits`` () =
+    Assert.Throws<ArgumentException>(fun () -> queueGuardTx 0 None |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> queueGuardTx -1 None |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> queueGuardTx 128 (Some 0) |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> queueGuardTx 128 (Some -1) |> ignore) |> ignore
+
+[<Fact>]
+let ``direct TxHalf accepts the smallest queue limits and the defaults`` () =
+    let smallest = queueGuardTx 1 (Some 1)
+    Assert.True(smallest.FillQueueRoom)
+    let defaults = queueGuardTx 512 (Some 64)
+    Assert.True(defaults.FillQueueRoom)
+    // The omitted optional argument means 64, not "no limit".
+    let implicitOrdinary = queueGuardTx 512 None
+    Assert.True(implicitOrdinary.FillQueueRoom)
+
