@@ -59,9 +59,11 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
     /// trickle) never sets it, and its rounds say nothing about the pipe.
     let mutable backlogged = false
     /// Widen-observation plumbing. Every closed sample bumps `sampleSeq` and records
-    /// whether it was a normal (informed) delivery sample: a steady, backlogged,
-    /// un-limited round. The observer compares the sequence across rounds to tell new
-    /// samples apart, and ignores uninformed ones so an outage or a recovery crawl
+    /// whether it was a normal (informed) delivery sample: a steady, backlogged round
+    /// that delivered bytes. A round the pacer held is still informed — a refusal with a
+    /// bulk queue is demand evidence, the saturated state the observer detects.
+    /// The observer compares the sequence across rounds to tell new samples apart, and
+    /// ignores uninformed ones so an outage or a recovery crawl
     /// never pollutes its baseline. Both are O(1) writes on the sample-close path.
     let mutable sampleSeq = 0L
     let mutable lastSampleInformed = false
@@ -198,7 +200,8 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
 
     /// Close one goodput sample: bump its sequence and record whether it was a normal
     /// (informed) delivery sample for the widen observer. An outage sample and a
-    /// recovery sample are uninformed; only a steady, backlogged, un-limited sample is.
+    /// recovery sample are uninformed; a steady backlogged round is informed, pacer or
+    /// not, because a refusal with a bulk queue is demand evidence.
     let closeSample (informed: bool) =
         sampleSeq <- sampleSeq + 1L
         lastSampleInformed <- informed
@@ -519,7 +522,14 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
                             startup <- true
                             fullBw <- 0.0
                             fullCount <- 0
-                    closeSample (not limited && backlogged)
+                    // A backlogged round is informed whether or not a gate held it: a
+                    // pacer/cwnd/peer-window refusal with a bulk queue IS demand evidence,
+                    // the saturated state this observer exists to detect. Requiring
+                    // `not limited` left the observer with zero samples on a paced
+                    // saturated link, so the widen guard was structurally dead there.
+                    // Delivery is already asserted here (an outage and a recovery round
+                    // close above), so a backlogged round is informed on its own.
+                    closeSample backlogged
                     limited <- false
                     backlogged <- false
                     sampleNs <- now

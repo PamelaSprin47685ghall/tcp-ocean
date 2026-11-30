@@ -618,3 +618,33 @@ let ``an outage sample closes uninformed`` () =
     r.Step(0, 0, 0)
     Assert.Equal(2L, r.Group.SampleSeq)
     Assert.False(r.Group.LastSampleInformed)
+
+/// The widen observer must stay alive on the exact scenario its guard exists for: a paced
+/// shared bottleneck. On a saturated link the pacer refuses every bulk send, so `limited` is
+/// set on every round; `backlogged` is also set because there is a real queue. `informed` is
+/// gated on `backlogged` alone, so those rounds are informed and the observer accumulates a
+/// baseline instead of stalling in AccumulatingPre forever.
+[<Fact>]
+let ``a pacer-limited backlogged round is informed`` () =
+    let r = Rounds(200.0, 20, 1)
+    r.Loaded() // one informed, un-limited sample
+    // Six saturated rounds in a row, the pacer holding each: every one must be informed.
+    for _ in 1 .. 6 do
+        let seq = r.Group.SampleSeq
+        r.Group.NoteLimited()
+        r.StepWith(r.RoundBytes, r.RoundBytes, r.Bdp, true)
+        Assert.Equal(seq + 1L, r.Group.SampleSeq)
+        Assert.True(r.Group.LastSampleInformed, r.Group.Describe())
+
+/// The other half: a gate held the sender but there is no bulk queue (a post-burst 2 ms pacer
+/// hit, a control trickle). That round says nothing about the pipe and must stay uninformed
+/// even though `limited` is set — so the gate is `backlogged`, not `not limited`.
+[<Fact>]
+let ``a limited round with no backlog stays uninformed`` () =
+    let r = Rounds(200.0, 20, 1)
+    r.Loaded()
+    let seq = r.Group.SampleSeq
+    r.Group.NoteLimited()
+    r.StepWith(r.RoundBytes, r.RoundBytes, r.Bdp, false) // backlog not noted
+    Assert.Equal(seq + 1L, r.Group.SampleSeq)
+    Assert.False(r.Group.LastSampleInformed, r.Group.Describe())
