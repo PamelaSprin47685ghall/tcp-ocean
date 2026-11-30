@@ -427,13 +427,19 @@ let private runCore (o: Options) =
                         if refreshBlind then refresher.Due(now, carrier.PathIds, true, sessionIdle)
                         else
                             let degraded = refresher.DueDegraded(now, carrier.SnapshotPathHealth(), true, sessionIdle)
-                            let rotateS = o.Int("path-rotate-s", 60)
-                            if rotateS <= 0 || degraded.Length > 0 then degraded
+                            // Rotation runs on its own tick and never while idle, and it is
+                            // skipped whenever degraded work already filled the pass. On all
+                            // those passes DueRotation returns empty after its own gate, so
+                            // test the gate first: building its inputs means PlateauIds, which
+                            // scans every path on every housekeeping pass.
+                            if rotateS <= 0 || degraded.Length > 0 || sessionIdle
+                               || not (refresher.RotationDue now) then
+                                degraded
                             else
                                 let rotated =
                                     refresher.DueRotation(now, carrier.SnapshotPathHealth(), carrier.PlateauIds(),
                                                           true, sessionIdle, int64 rotateS * 1_000_000_000L,
-                                                          allowAgeFallback = o.Has("path-rotate-s"))
+                                                          allowAgeFallback = rotateAllowAgeFallback)
                                 if rotated.Length > 0 then rotated else degraded
                     for id in due do
                         match pool.Reserve id with

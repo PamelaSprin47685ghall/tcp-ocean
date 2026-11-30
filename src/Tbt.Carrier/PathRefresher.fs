@@ -236,6 +236,13 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
         && h.RttUs > 0u && cv >= 0.0 && cv <= 0.25
         && (h.NotSentBytes > 0 || h.UnackedBytes > 0u)
 
+    /// The tick gate due rotation (and only rotation) obeys, exposed so a caller
+    /// can skip building its inputs on the passes that cannot rotate. Building
+    /// them means PlateauIds, which scans every path; doing that on every housekeeping
+    /// pass bought a decision that cannot change more than once per tick.
+    member this.RotationDue(nowNs: int64) =
+        this.Enabled && nowNs - lastRotateNs >= tickNs
+
     /// Under load, replace a few tuples on a clock even when none is an outlier.
     /// A uniform policer never produces a median outlier, and a fresh 5-tuple often
     /// gets a short burst the old one has already lost. Idle sessions still return
