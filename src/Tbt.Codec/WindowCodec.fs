@@ -307,7 +307,6 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
     let mutable used = 0L
     let reservedCount = defaultArg reserveCount 0
     let free = Stack<Decoder>(maxWindows)
-    let reserved = HashSet<Decoder>()
     do
         if symbolSize < 1 then invalidArg (nameof symbolSize) "must be positive"
         if maxWindows < 1 || maxWindows > WindowSessionCodec.MaxWindows then
@@ -317,17 +316,22 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
 
     let decoderBytes k = decoderPayloadBytes k symbolSize
     let reservedBytes = int64 reservedCount * decoderBytes 64
+    // Every 64-symbol matrix is interchangeable, so a released one always returns to `free`
+    // and the next window reuses it. Recycling only the matrices pre-allocated here would
+    // turn a small reserve into one ~94 KiB large-object allocation per window on a lossy
+    // uplink - the exact churn the reserve exists to avoid.
+    let recyclable (decoder: Decoder) = decoder.AllocatedBytes = decoderBytes 64
     do
         if reservedCount < 0 || reservedCount > maxWindows then invalidArg (nameof reserveCount) "outside window capacity"
         if reservedBytes > maxBytes then invalidArg (nameof maxBytes) "reserved matrices exceed budget"
         for _ = 1 to reservedCount do
-            let decoder = Decoder(64, symbolSize, decoderBytes 64)
-            reserved.Add decoder |> ignore
-            free.Push decoder
+            free.Push(Decoder(64, symbolSize, decoderBytes 64))
 
     member _.Count = windows.Count
     /// Live matrix payload bytes. Reserved idle payload is reported separately.
     member _.AllocatedBytes = used
+    /// Payload bytes this pool was configured to pre-allocate. `IdleReservedCount` reports
+    /// what is actually idle right now, including every released matrix that recycling kept.
     member _.ReservedBytes = reservedBytes
     member _.IdleReservedCount = free.Count
     member _.MaxBytes = maxBytes
@@ -360,7 +364,7 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
         | true, decoder ->
             used <- used - decoder.AllocatedBytes
             decoder.Release()
-            if reserved.Contains decoder then free.Push decoder
+            if recyclable decoder then free.Push decoder
             windows.Remove windowId |> ignore
             true
         | _ -> false
@@ -371,13 +375,13 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
     /// `Clear` are the documented exceptions to "no mutation during enumeration", and the
     /// enumerator is a struct, so this releases without allocating a scratch list and without
     /// keeping one resident either (measured on net10.0: 6 removals, 0 bytes). Nothing else
-    /// inside the loop touches `windows` - `decoder.Release()`, the reserved set and the free
-    /// stack are separate - so the two-pass form bought nothing but a buffer.
+    /// inside the loop touches `windows` - `decoder.Release()` and the free stack are
+    /// separate - so the two-pass form bought nothing but a buffer.
     member _.ReleaseThrough(ackWindow: uint64) =
         for KeyValue(id, decoder) in windows do
             if id <= ackWindow then
                 used <- used - decoder.AllocatedBytes
                 decoder.Release()
-                if reserved.Contains decoder then free.Push decoder
+                if recyclable decoder then free.Push decoder
                 windows.Remove id |> ignore
         if windows.Count = 0 then used <- 0L

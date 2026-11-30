@@ -579,3 +579,22 @@ let ``a reused reserved matrix reports no solved source from the window it held 
     Array.fill dst 0 size 0uy
     Assert.True(next.TryCopyKnown(5, Span dst))
     Assert.Equal<byte[]>(other.[5], dst)
+
+// Recycling must not depend on a matrix having been pre-allocated: with a small reserve the
+// old rule dropped every on-demand matrix and allocated a fresh ~94 KiB row pair for the next
+// window, i.e. large-object churn on exactly the lossy uplink the reserve exists to smooth.
+[<Fact>]
+let ``a released matrix returns to the pool even when no reserve pre-allocated it`` () =
+    let size = 16
+    let one = 64L * 8L + 65L * int64 size
+    let pool = WindowCodec.WindowCodecPool(size, 4, one * 4L)
+    Assert.Equal(0, pool.IdleReservedCount)
+    Assert.True(pool.TryOpen(1UL, 64))
+    let first = pool.TryGet(1UL).Value
+    Assert.Equal(one, pool.AllocatedBytes)
+    Assert.True(pool.Remove(1UL))
+    Assert.Equal(0L, pool.AllocatedBytes)
+    Assert.Equal(1, pool.IdleReservedCount)
+    Assert.True(pool.TryOpen(2UL, 64))
+    Assert.Equal(0, pool.IdleReservedCount)
+    Assert.True(Object.ReferenceEquals(first, pool.TryGet(2UL).Value))

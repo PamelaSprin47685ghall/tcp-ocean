@@ -182,7 +182,16 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
 /// borrowed known source after registering any durable flow references.
 [<Sealed>]
 type WindowSnapshotDecoder(symbolSize: int, maxWindows: int, maxBytes: int64) =
-    let custody = WindowCustody(symbolSize, maxWindows, maxBytes, reserveCount = maxWindows)
+    // Seed a small working set only. The grant margin keeps "any authorized step has a
+    // decoder window" structural through `maxWindows`, not through this pre-allocation, and
+    // the pool recycles every released 64-symbol matrix, so steady state reuses this set
+    // instead of holding 128 idle matrices (~11.5 MiB) for the life of the session. The
+    // clamp keeps a tight matrix budget constructible: reserving beyond the budget must
+    // never be a constructor failure.
+    let reserve =
+        let one = WindowCodec.decoderPayloadBytes 64 symbolSize
+        min (min 8 maxWindows) (int (maxBytes / one))
+    let custody = WindowCustody(symbolSize, maxWindows, maxBytes, reserveCount = reserve)
     let gap = WindowRxGapTracker()
     let known = Queue<struct (uint64 * int * bool)>()
     let recovered = HashSet<struct (uint64 * int)>()
