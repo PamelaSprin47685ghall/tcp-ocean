@@ -213,6 +213,15 @@ Pkg.Revision 27.2.12479018；`PATH` 上 NDK clang 优先，并加上 `DisableUns
 - Windows `SIO_TCP_INFO` 写门控；macOS/iOS `utun` 设备（不只是注入 fd）。
 - 把本地 VPN 捕获接到默认 `tbtun client` CLI（有意未做：默认客户端仍只听本地 TCP）。
 
+## D14 tbt_config.local_port 保留但客户端不读取
+
+`tbt_config.local_port` 是 v1 配置的保留字段：`src/Tbt.NativeLib` 的捕获客户端不读取它
+（捕获地址来自 TUN 上看到的流），服务端由 `server_port` / `host` 决定。保留它是为了不改动
+`tbt_config` 的二进制布局与既有调用方；新增字段只追加在末尾。`src/Tbt.NativeLib/tbt.h`
+的字段注释指向本条。
+
+验证：`grep -r local_port src` 只命中 `tbt.h`；`tbt_start` 不读取该字段。
+
 # 新一代 window 模式实现决议
 
 本节记录当前 window 模式的实现行为，不是 v2.2 线协议互通决议。新协议的正式版本、能力协商、线格式和不匹配对端的拒绝行为仍需核实并决议。下述测试和本地短时实验不构成生产 WAN 验收。

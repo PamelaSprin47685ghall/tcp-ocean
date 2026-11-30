@@ -48,7 +48,7 @@ enum {
 typedef struct tbt_config {
     int32_t version;          /* TBT_CONFIG_VERSION (1 = attach/smoke only) */
     int32_t flags;            /* TBT_FLAG_* */
-    int32_t local_port;       /* unused by the capture client; kept for v1 */
+    int32_t local_port;       /* unused by the capture client; layout reserved, see DECISIONS.md D14 */
     uint32_t local_ipv4;      /* host-order IPv4; 0 → 10.200.3.2 (stats / v1) */
     int32_t window_clamp;     /* 0 → default 600000 */
     int32_t max_connections;  /* 0 → 64 captured flows */

@@ -22,7 +22,7 @@ type IWindowDecoderSnapshot =
     abstract AdvanceAt: int64 -> unit
     abstract TryNackRange: int64 * byref<int> -> bool
 
-/// Experimental adapter. Legacy parity and booster methods cannot represent window metadata.
+/// Window-mode encoder adapter. Legacy parity and booster methods cannot represent window metadata.
 [<Sealed>]
 type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
     do
@@ -178,7 +178,7 @@ type WindowStepEncoder(symbolSize: int, capacitySteps: int) =
         member _.TryRenderBooster(_, _, _, _) = false
         member x.Release(below) = x.Release(below)
 
-/// Experimental authenticated snapshot receiver. The caller must finish each
+/// Window-mode authenticated snapshot receiver. The caller must finish each
 /// borrowed known source after registering any durable flow references.
 [<Sealed>]
 type WindowSnapshotDecoder(symbolSize: int, maxWindows: int, maxBytes: int64) =

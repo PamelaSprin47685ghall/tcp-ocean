@@ -2,8 +2,8 @@ namespace Tbt.Session
 
 open System
 
-/// Experimental owner-thread source scheduler. It does not seal frames, provide
-/// timers or authenticate acknowledgements, and is not connected to a session.
+/// Owner-thread source scheduler. It does not seal frames, provide timers or
+/// authenticate acknowledgements, and is not currently wired into a session.
 [<Sealed>]
 type WindowTxCandidates(symbolSize: int, maxWindows: int, maxRepairSteps: int) =
     let store = WindowTxStore(symbolSize, maxWindows)

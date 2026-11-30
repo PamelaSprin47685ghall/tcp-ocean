@@ -8,7 +8,8 @@
 
 `src/Tbt.Async` 与 `src/Tbt.Carrier/AsyncPaths.fs` 一起构成**全异步多线程路径 IO**：
 每个会话一个线程独占 `Session` 状态机，路径 socket 的 `recv` / `send` 与帧边界切分
-交给一组 IO 线程。同步模式仍是默认路径，`TBTUN_ASYNC_MODE` 是开关。
+交给一组 IO 线程。该页当时异步仍是可选实验路径、默认走同步；现已反转——异步是默认，
+只有显式 `TBTUN_ASYNC_MODE=0|false|off|disabled` 才回到同步（见顶部横幅与 `AsyncMode.fs`）。
 
 ## 线程模型
 

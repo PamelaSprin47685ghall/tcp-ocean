@@ -140,7 +140,9 @@ module WindowBridge =
                   Tail = int meta.Aux }
 
     /// Rebuild coefficients from one authenticated, immutable parity snapshot.
-    /// This experimental API is not wired into WindowReceive or the live protocol.
+    /// Used by WindowSnapshotTracker.TrySnapshot, WindowReceive.TryAddParity,
+    /// WindowCustody.AddParity and WindowTxStore.RenderParity, and by snapshotParity;
+    /// all pass authenticated metadata.
     let trySnapshotParityMask (meta: Meta) =
         if meta.Type <> CellType.Parity || meta.Slot >= 48uy
            || meta.StepId % uint64 StepsPerWindow <> 0UL then ValueNone

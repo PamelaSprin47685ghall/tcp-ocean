@@ -2,6 +2,8 @@
 ///
 /// Async (per-session coordinator + AsyncPollerGroup) is the default; only an
 /// explicit `TBTUN_ASYNC_MODE=0|false|off|disabled` selects the synchronous loop.
+/// Production runs async: the 4 PoP servers and 7 client units set no variable, so
+/// the synchronous loop is an emergency hatch and an A/B arm, not a production path.
 module Tbt.Cli.AsyncMode
 
 open System

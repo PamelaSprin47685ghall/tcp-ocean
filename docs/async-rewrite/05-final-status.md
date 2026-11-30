@@ -35,13 +35,15 @@
   `TreatWarningsAsErrors` 下的 NU1903（`Microsoft.DotNet.ILCompiler` 10.0.12 传递包
   漏洞告警）会中断构建。产品二进制仍走 AOT；e2e 的 AOT 发布显式加
   `-p:NuGetAudit=false`，只影响测试工具自身的构建，不改产品的审计设置。
-- `TBTUN_ASYNC_MODE` 只认 `1` / `true` / `on` / `enabled`（大小写不敏感）。其它值、
-  包括拼写错误，保持同步路径。
+- `TBTUN_ASYNC_MODE` 默认异步：未设置即异步。只有显式 `0` / `false` / `off` / `disabled`
+  （大小写不敏感、去空白）才回到同步；其它值（含 `1` / `true` / `on` / `enabled` 与拼写错误）
+  都是异步。
 - 异步模式在 `--tun` 下不生效：`TunStack` 是共享对象，不能由多个会话线程同时驱动。
 
 ## 回退
 
-`unset TBTUN_ASYNC_MODE` 后重启即回到同步主循环，无需改代码或换二进制。
+同步是异步生产路径的运行时应急舱：设 `TBTUN_ASYNC_MODE=0`（或 `false` / `off` / `disabled`）
+后重启即回到同步主循环，无需改代码或换二进制。注意 `unset` 表示异步，不是回退。
 
 ## 验证命令
 

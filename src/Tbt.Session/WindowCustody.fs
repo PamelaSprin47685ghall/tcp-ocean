@@ -4,12 +4,12 @@ open System
 open Tbt.Codec
 open Tbt.Wire
 
-/// Experimental owner-thread receive custody. The caller authenticates all frames,
-/// reserves capacity before advertising grants, and registers flow references before
-/// calling Advance. Source spans are borrowed: callers must prevent reentrant Advance
-/// or release until each consumer has finished using its span. Budget checks cover
-/// decoder row payload only, not allocations, flow buffers, or operating-system memory.
-/// This type is not connected to Session or to the wire handshake.
+/// Owner-thread receive custody backing WindowSnapshotDecoder in window mode. The caller
+/// authenticates all frames, reserves capacity before advertising grants, and registers
+/// flow references before calling Advance. Source spans are borrowed: callers must prevent
+/// reentrant Advance or release until each consumer has finished using its span. Budget
+/// checks cover decoder row payload only, not allocations, flow buffers, or operating-system
+/// memory.
 [<Sealed>]
 type WindowCustody(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserveCount: int) =
     let receiver = WindowReceive(symbolSize, maxWindows, maxBytes, ?reserveCount = reserveCount)

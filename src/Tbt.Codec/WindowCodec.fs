@@ -1,6 +1,7 @@
-/// Experimental, path-independent systematic GF(2) code for one bounded window.
-/// Not a wire protocol: the caller owns window identifiers, acknowledgements and
-/// source retention. Each window has at most 64 symbols and is reset as a unit.
+/// Path-independent systematic GF(2) code for one bounded window, with its symbol pool
+/// and decoder capacity helpers. The caller owns window identifiers, acknowledgements and
+/// source retention, so this is not a wire protocol by itself. Each window has at most 64
+/// symbols and is reset as a unit.
 module Tbt.Codec.WindowCodec
 
 open System
