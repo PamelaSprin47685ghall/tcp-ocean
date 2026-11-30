@@ -69,5 +69,8 @@ ComputePool 优先级、BufferPool、FrameAdapter)。路径 IO 拆成 4 个 IO �
 `iter_us_max` 9891→27–150 µs。
 
 未完成:定稿控制律(`RhoMax=0.38`、`minActivePaths=16`)尚未与 `bac3c61` 同批做官方
-`run.sh` 全矩阵对照(含 NativeAOT 服务端);饱和下行仍有 ~500 ms 发送侧排队;`cell_loss`
+`run.sh` 全矩阵对照(含 NativeAOT 服务端);其中 `RhoMax=0.38` 是设计意图，clean-break 后代码一直使用 `0.55`，尚无床测证据裁定应保留哪一值。旧鉴别推导不适用于默认 window 模式：该模式不使用 `RhoGain × peerErasure / (1-peerErasure)` 目标值；其 rho 上限由候选 ceiling 控制，在观测擦除率 `L≥0.12` 时开始区分 `0.38` 与 `0.55`，`L≥0.188` 时两者均触及各自上限。需以实测 `peerErasure` 与 rho 验证鉴别样本。`minActivePaths=16` 已落地为 CLI 默认上限：`defaultMinActivePaths None bundle = min(bundle,16)`
+（`src/Tbt.Cli/Common.fs`）。≤16 路时仍等于全宽，因此当前 `--paths 4/8` 部署行为逐字节不变；
+>16 路才保留 16 条常驻并留出扩路空间。此前默认 `min(bundle,64)` 使 `scanLimit = n` 恒成立，
+扩路门结构性不可达。饱和下行仍有 ~500 ms 发送侧排队;`cell_loss`
 仍在 0.28–0.36,高于物理丢包;偶发 `JoinTests` 失败未复现;TUN 拒绝 ACK 单发为 `[OPEN]`。
