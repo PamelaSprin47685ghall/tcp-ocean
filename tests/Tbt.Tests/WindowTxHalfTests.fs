@@ -1310,7 +1310,7 @@ let private runCorrelatedRounds (tx: TxHalf) (rounds: int) =
     for r in 1 .. rounds do
         sealFullStep tx
         tx.OnPeerAck(uint64 (r + 1), 4096us)
-        tx.OnPeerErasure 0us
+        tx.OnPeerErasure 3277us
 
 [<Fact>]
 let ``parity that stops buying custody arms the progress pump`` () =
@@ -1327,7 +1327,7 @@ let ``parity that stops buying custody arms the progress pump`` () =
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
         let before = tx.Rho
-        tx.OnPeerErasure 0us
+        tx.OnPeerErasure 3277us
         if pumpedAt = 0 && tx.RhoControl.LastBranch = 7 then
             pumpedAt <- r
             Assert.True(tx.Rho <= before + 1e-9, "the pump may pull rho down but never raise it")
@@ -1348,7 +1348,7 @@ let ``the progress pump stays idle while custody keeps pace with parity`` () =
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
         tx.OnPeerAck(uint64 (r + 1), 4096us)
-        tx.OnPeerErasure 0us
+        tx.OnPeerErasure 3277us
     Assert.True(tx.RhoControl.BranchCounts.[7] = 0L,
                 "custody keeping pace with parity must never arm the pump")
     Assert.True(tx.RhoControl.Eff > 0.5, sprintf "eff must stay high: %f" tx.RhoControl.Eff)
@@ -1363,7 +1363,7 @@ let ``the progress pump never pulls below its floor across a lossy stall`` () =
     for r in 1 .. 12 do
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
-        tx.OnPeerErasure 0us
+        tx.OnPeerErasure 3277us
         Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
                     sprintf "round %d: rho %f fell under floor %f" r tx.Rho tx.RhoControl.Floor)
         Assert.True(tx.Rho >= 0.0 && tx.Rho <= 1.0, "rho must stay a probability")
@@ -1382,7 +1382,7 @@ let ``the progress pump cannot arm before the eight-round history fills`` () =
     for _ in 1 .. 3 do
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
-        tx.OnPeerErasure 0us
+        tx.OnPeerErasure 3277us
     Assert.True(tx.RhoControl.BranchCounts.[7] = 0L,
                 "a history shorter than eight rounds must not arm the pump")
 

@@ -330,6 +330,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     histFill >= 8
                     && wndHoles >= 4.0
                     && probeCooldown = 0
+                    // Only on a path the peer reports as lossy. Below this the holes are
+                    // queue drop-tail, which the hole/idle branches already drain, and the
+                    // pump there costs lossless goodput: Z0 uplink fell to 0.943x of OFF
+                    // across three reps while rho_mean sat 0.023 against 0.031. The bound is
+                    // the same one erasureFloor uses to decide a path is lossy.
+                    && peerErasure > 0.01
                     && rho > floorEff + 0.02
                     && eff8 > 0.0
                     && eff < eff8 * 0.85

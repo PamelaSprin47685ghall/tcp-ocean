@@ -416,9 +416,16 @@ F6 B3 交互死亡：ping-under-bulk ok=18/200、unrun=181、ontime 0.090、p99 
 
 验收：单测 (t1) 注入 srtt 膨胀但 wndHoles / peerErasure 稳定 → rho 不被冻结、floorEff 由 holeFloor 主导；(t2) 真 selfHarm 场景独立触发回滚，证明安全不依赖 srtt；(t3) 短 RTT 5%（rttRatio ≈ 1.1、holes = 0）与旧行为逐字节一致。床：B3/B4 bulk ±3% 不退且 pingbulk ontime 不退；C 组（asym / 整形，真排队风险面）down ±5% 退化则回退到只解 freeze / decay 的分步方案。
 
-## W4 window rho 需要「进展/字节」抽水项（设计锁定，待实施+床验证）
+## W4 window rho 需要「进展/字节」抽水项（已实施，待床数）
 
-状态：设计锁定（design-locked，待实现与床验证）。未 Implemented（无床数）；信号源已锁定为自有计数 `eff = ΔuniqueAcked / ΔsealedCells`（`uniqueAcked` 为 custody cells，`sealedCells` 为含 parity 的发送计数），不读 srtt/rttRatio。falsifier 预注册见验收段。归属：实现 slice 为 TxHalf window 分支 pump 块 + RhoControl Eff 快照（待 editor 分发），单测 slice 为 WindowTxHalfTests 五例（editor），床 slice 为 L8/R4/Z0 A/B（待 reviewer 床，OFF 锚 fa59e62）。
+状态：已实施（99fd841），待床数。信号源为自有计数 `eff = ΔuniqueAcked / ΔsealedCells`（`uniqueAcked` 为 custody cells，`sealedCells` 为含 parity 的发送计数），不读 srtt/rttRatio。实现 slice 为 TxHalf window 分支 branch 7 + `RhoControlSnapshot.Eff`；单测为 WindowTxHalfTests 五例；床 slice 为 L8/Z0 A/B（OFF 锚 fa59e62）。
+
+实施修正（重要，勿照旧处方重犯）：本节原处方第 2 条要求 `rho > rho8 + 0.02`（8 轮内 rho 上升）
+才允许判定。实测证伪该门：该病症的形态是 rho **停在**上限（L8 下行 0.26–0.28、holes 1800+），
+而在这区间里能移动 rho 的分支只有「保持」与「下压」（branch 2 floor、branch 3 over-limit decel、
+branch 5/6 收敛），因此「上升」永不成立，该分支成为死代码。现判据去掉上升门，改为
+`rho > floorEff + 0.02`（parity 高于地板即可，地板由 hole 证据与上报擦除拥有），其余保持：
+`histFill ≥ 8 && wndHoles ≥ 4 && probeCooldown = 0 && eff8 > 0 && eff < eff8 × 0.85`。
 
 缺口的形式化：rho 上升的唯一正当理由是「解码进展随之上升」。若 rho 升而单位字节换来的步进进展不升，
 多余的 parity 只是挤占 goodput。B3/L8 实测都指向这一点：ON 下行 rho 0.26–0.28 时 holes 仍 1800+，
