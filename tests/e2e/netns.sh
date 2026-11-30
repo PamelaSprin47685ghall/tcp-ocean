@@ -4,6 +4,9 @@
 # far also holds tbt0 (10.200.3.1/24) for the server's user-space TCP at 10.200.3.2.
 #   netns.sh up <workdir>      create namespaces, start wanem (config: <workdir>/wanem.conf)
 #   netns.sh down [workdir]    stop wanem, delete only namespaces recorded for this owned run
+#   netns.sh hetero-watch <workdir>  per-path heterogeneous delay watcher (PATH_OWD_MS)
+#   netns.sh hetero-check      validate PATH_OWD_MS/HETERO_TICK_S, touch no namespace
+#   netns.sh hetero-probe      prove tc netem + u32 work on an already-up testbed
 # Needs root (run with sudo), iproute2 and gcc.
 #
 # Safety (from the v2.2 testbed):
@@ -16,7 +19,7 @@
 #     run.sh holds the same lock for a whole e2e run and sets TBTUN_NETNS_LOCK_HELD=1).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-cmd=${1:?up or down}
+cmd=${1:?up, down, or a hetero subcommand}
 work=${2:-}
 NEAR=tbe_near WAN=tbe_wan FAR=tbe_far
 guard=(python3 "$here/tb_guard.py")
@@ -195,9 +198,215 @@ up() {
     trap - ERR
 }
 
-acquire_lock
+# >>> per-path heterogeneous delay (PATH_OWD_MS)
+# Optional experiment layer. When PATH_OWD_MS is empty nothing below runs and the testbed
+# is byte-identical to the homogeneous setup. When set to comma-separated one-way delays in
+# ms (e.g. "20,80,200,400"), a background watcher gives each newly seen client->server TCP
+# four-tuple its own prio band carrying a netem delay, drawn round-robin from the list and
+# applied to BOTH directions (tbwf: client->far egress, tbwn: far->client egress). The
+# round trip therefore gains twice the listed value.
+#
+# The aggregate wanem shaping on tbe0 stays untouched as the shared bottleneck; this layer
+# only adds per-path RTT heterogeneity on top of it.
+#
+# Why a watcher rather than a one-shot scan: the client's ephemeral source ports do not
+# exist until the session opens its carriers, so there is no stable four-tuple to match
+# before the handshake. The watcher rescans every HETERO_TICK_S seconds, so a reconnect
+# (a new source port) gets its own band within one tick instead of running unshaped for the
+# rest of the run. A source port already seen is never reassigned, so no path's delay can
+# change mid-run; a band is reused only once more than (HETERO_BANDS-1) paths have appeared,
+# and the log records every assignment either way. A watcher that dies does not break the
+# run: traffic simply stays unshaped and the log shows no further assignments.
+HETERO_BANDS=16
+HETERO_TICK_S=${HETERO_TICK_S:-1}
+
+# Validate PATH_OWD_MS and HETERO_TICK_S without touching a namespace. Both hetero-check
+# (run.sh calls it before creating any testbed) and hetero-watch use this one definition,
+# so a bad list can never reach the watcher and quietly leave the bed homogeneous.
+# Elements are non-negative integers of milliseconds; a trailing comma is tolerated (the
+# last element is still checked), an empty or non-numeric element is not.
+hetero_validate() {
+    if [[ -z ${PATH_OWD_MS:-} ]]; then
+        return 0
+    fi
+    local rest=${PATH_OWD_MS//[[:space:]]/} part idx=0
+    if [[ -z $rest ]]; then
+        echo "hetero: PATH_OWD_MS is set but holds no delay values" >&2
+        return 2
+    fi
+    while :; do
+        if [[ $rest == *,* ]]; then
+            part=${rest%%,*}
+            rest=${rest#*,}
+        else
+            part=$rest
+            rest=""
+        fi
+        if [[ ! $part =~ ^[0-9]+$ ]]; then
+            printf 'hetero: PATH_OWD_MS element %s is not a non-negative integer of milliseconds: %q\n' \
+                "$idx" "$part" >&2
+            return 2
+        fi
+        idx=$((idx + 1))
+        [[ -n $rest ]] || break
+    done
+    if [[ ! ${HETERO_TICK_S:-1} =~ ^[0-9]+$ ]] || (( ${HETERO_TICK_S:-1} < 1 )); then
+        printf 'hetero: HETERO_TICK_S must be a positive integer of seconds; got %q\n' \
+            "${HETERO_TICK_S:-}" >&2
+        return 2
+    fi
+    return 0
+}
+
+# Prove once, on an already-up testbed, that the kernel can do what the watcher needs. A
+# missing sch_netem or cls_u32, or a rejected u32 syntax, would otherwise surface as every
+# tc call failing into `|| true` and a run that looks heterogeneous but is not.
+hetero_probe() {
+    local err
+    # Band 2 is a real shaping slot, but this qdisc is removed again below; handle 199
+    # cannot collide with the watcher's 41..56 / 81..96.
+    if ! err=$(ip netns exec "$WAN" tc qdisc replace dev tbwn parent 20:2 handle 199: \
+            netem delay 1ms 2>&1); then
+        printf 'hetero: tc netem is unavailable in %s: %s\n' "$WAN" "$err" >&2
+        return 1
+    fi
+    # A u32 filter for a five-tuple that cannot appear (TEST-NET-1, port 1), under its
+    # own prio so it deletes without touching any per-path filter.
+    if ! err=$(ip netns exec "$WAN" tc filter add dev tbwn parent 20: protocol ip prio 99 \
+            u32 match ip protocol 6 0xff match ip src 192.0.2.1/32 \
+            match ip dport 1 0xffff flowid 20:1 2>&1); then
+        ip netns exec "$WAN" tc qdisc del dev tbwn parent 20:2 2>/dev/null || true
+        printf 'hetero: tc u32 classifier is unavailable in %s: %s\n' "$WAN" "$err" >&2
+        return 1
+    fi
+    ip netns exec "$WAN" tc filter del dev tbwn parent 20: protocol ip prio 99 2>/dev/null || true
+    ip netns exec "$WAN" tc qdisc del dev tbwn parent 20:2 2>/dev/null || true
+    return 0
+}
+
+# Build both prio roots and prove netem/u32 work on them. Idempotent: the watcher calls it
+# once, and run.sh's hetero-probe subcommand calls it on the fresh bed before any carrier
+# exists, so a kernel that cannot shape refuses the run instead of running unshaped.
+hetero_prepare() {
+    hetero_root tbwn 20
+    hetero_root tbwf 10
+    hetero_probe
+}
+
+hetero_root() { # <dev> <handle>
+    # Replace is idempotent, so a restarted watcher rebuilds the same root.
+    ip netns exec "$WAN" tc qdisc replace dev "$1" root handle "$2:" prio bands "$HETERO_BANDS" \
+        priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2>/dev/null || true
+}
+
+hetero_path() { # <srcport> <band> <delay_ms> <server_ip>
+    local sport=$1 band=$2 delay=$3 sip=$4
+    # far -> near (tbwn egress): source is the server, the client's ephemeral port is the dest.
+    ip netns exec "$WAN" tc qdisc replace dev tbwn parent 20:"$band" handle "$((band + 40))": \
+        netem delay "${delay}ms" 2>/dev/null || true
+    # add, not replace: `replace` without a handle can rewrite the first filter of the
+    # prio instead of appending, leaving only the last path shaped. `seen` already
+    # guarantees one add per source port.
+    ip netns exec "$WAN" tc filter add dev tbwn parent 20: protocol ip prio 1 \
+        u32 match ip protocol 6 0xff match ip src "$sip"/32 match ip dport "$sport" 0xffff \
+        flowid 20:"$band" 2>/dev/null || true
+    # near -> far (tbwf egress): source is the client, so its ephemeral port is the source.
+    ip netns exec "$WAN" tc qdisc replace dev tbwf parent 10:"$band" handle "$((band + 80))": \
+        netem delay "${delay}ms" 2>/dev/null || true
+    ip netns exec "$WAN" tc filter add dev tbwf parent 10: protocol ip prio 1 \
+        u32 match ip protocol 6 0xff match ip dst "$sip"/32 match ip sport "$sport" 0xffff \
+        flowid 10:"$band" 2>/dev/null || true
+}
+
+hetero_watch() { # <workdir>
+    local work=${1:?hetero-watch needs a work directory}
+    if [[ -z ${PATH_OWD_MS:-} ]]; then
+        echo "hetero-watch: PATH_OWD_MS is empty; the testbed stays homogeneous" >&2
+        return 0
+    fi
+    # Direct invocation validates too: a bad list must fail, never leave the bed
+    # homogeneous while the log claims per-path delays.
+    hetero_validate || return $?
+    # A long-lived child must never inherit and hold the caller's netns flock.
+    exec 9>&- 2>/dev/null || true
+    local server_ip=${HETERO_SERVER_IP:-10.200.3.2}
+    local server_port=${HETERO_SERVER_PORT:-8443}
+    local rest=${PATH_OWD_MS// /}
+    local -a delays=()
+    while [[ -n $rest ]]; do
+        delays+=("${rest%%,*}")
+        if [[ $rest == *,* ]]; then rest=${rest#*,}; else rest=""; fi
+    done
+    local nd=${#delays[@]}
+    if (( nd == 0 )); then echo "hetero-watch: empty delay list" >&2; return 0; fi
+    local seen="$work/hetero.seen" log="$work/hetero.log"
+    # A seen/log file that cannot persist turns every tick into a full re-install and an
+    # unbounded band shuffle, so a create failure stops the watcher instead of being ignored.
+    if ! : > "$seen" 2>/dev/null; then
+        printf 'hetero-watch: cannot create %s\n' "$seen" >&2
+        return 1
+    fi
+    if ! : > "$log" 2>/dev/null; then
+        printf 'hetero-watch: cannot create %s\n' "$log" >&2
+        return 1
+    fi
+    local assigned=0 slot sport sports sp overflow_warned=0
+    # Refuse to run blind: without netem/u32 every hetero_path would fail silently.
+    hetero_prepare || return 1
+    printf '%s hetero: start delays=[%s] tick=%ss server=%s:%s\n' \
+        "$(date -Iseconds)" "$PATH_OWD_MS" "$HETERO_TICK_S" "$server_ip" "$server_port" >> "$log"
+    trap 'exit 0' TERM INT
+    while :; do
+        sleep "$HETERO_TICK_S" &
+        sp=$!
+        wait "$sp" 2>/dev/null || true
+        sports=$(ip netns exec "$NEAR" ss -tnH state established 2>/dev/null \
+            | awk -v port="$server_port" '{
+                  n = split($NF, peer, ":");
+                  if (peer[n] != port) next;
+                  m = split($(NF - 1), loc, ":");
+                  print loc[m];
+              }' | sort -u) || continue
+        for sport in $sports; do
+            if [[ -z $sport ]]; then continue; fi
+            if grep -qx -- "$sport" "$seen" 2>/dev/null; then continue; fi
+            printf '%s\n' "$sport" >> "$seen"
+            # One band per distinct source port, 15 slots (bands 2..16; band 1 is the
+            # unshaped priomap default). Never re-qdisc a band that already carries a live
+            # path: that would change its delay mid-run and drop its queue. A four-tuple
+            # beyond the last free band stays unshaped and is logged once.
+            if (( assigned >= HETERO_BANDS - 1 )); then
+                if (( ! overflow_warned )); then
+                    printf '%s hetero: all bands 2..%s are in use; further four-tuples stay unshaped\n' \
+                        "$(date -Iseconds)" "$HETERO_BANDS" >> "$log"
+                    overflow_warned=1
+                fi
+                printf '%s hetero: sport=%s unshaped (no free band)\n' \
+                    "$(date -Iseconds)" "$sport" >> "$log"
+                continue
+            fi
+            slot=$(( assigned % (HETERO_BANDS - 1) ))
+            hetero_path "$sport" "$(( slot + 2 ))" "${delays[$(( assigned % nd ))]}" "$server_ip"
+            printf '%s hetero: sport=%s band=%s delay=%sms\n' \
+                "$(date -Iseconds)" "$sport" "$(( slot + 2 ))" "${delays[$(( assigned % nd ))]}" >> "$log"
+            assigned=$(( assigned + 1 ))
+        done
+    done
+}
+# <<< per-path heterogeneous delay
+
 case $cmd in
-    up) up ;;
-    down) down ;;
-    *) echo "usage: netns.sh up|down [workdir]" >&2; exit 2 ;;
+    # Plain argument validation and a one-shot capability probe: neither takes the netns
+    # lock (check touches no namespace; probe expects an already-up testbed).
+    hetero-check) hetero_validate ;;
+    hetero-probe) hetero_prepare ;;
+    hetero-watch) hetero_watch "$work" ;;
+    *)
+        acquire_lock
+        case $cmd in
+            up) up ;;
+            down) down ;;
+            *) echo "usage: netns.sh up|down|hetero-watch|hetero-check|hetero-probe [workdir]" >&2; exit 2 ;;
+        esac
+        ;;
 esac

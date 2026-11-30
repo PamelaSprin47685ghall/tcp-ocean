@@ -32,6 +32,13 @@
 #   PAUSE=stop_s/every_s (e.g. 5/12: SIGSTOP server and client together for stop_s every every_s
 #   while a session is up, like a suspended machine; both clocks jump. Log: pause.log.
 #   docs/cases/clock-jump-cwnd.md).
+#   PATH_OWD_MS="20,80,200,400" (comma-separated one-way ms, default empty): each carrier
+#   four-tuple gets its own netem delay on both WAN egress directions, assigned round-robin
+#   and re-scanned every HETERO_TICK_S (default 1 s) so carriers opened later in the run are
+#   classified. At most 15 paths can hold a delay (prio bands 2..16); a larger paths value
+#   is refused before any testbed work, and a four-tuple beyond the last free band stays
+#   unshaped. The round trip gains twice a listed value. Empty keeps the homogeneous bed.
+#   Log: $work/hetero.log. Used to validate heterogeneous-RTT behaviour (P2).
 #   KEEP_WORK=1 makes the run directory world-readable after the run. Logs are
 #   always kept under /tmp/tbtun-e2e.*; this only removes the root-only 0700 mode.
 # Needs sudo, gcc, python3, iperf3, .NET 10 SDK. Logs go to a temporary directory.
@@ -78,6 +85,11 @@ host_pause_discard=${HOST_PAUSE_DISCARD:-0}
 seed=${SEED:-7}
 ping_count=${PING_COUNT:-200}
 handshake_s=${HANDSHAKE_S:-10}
+# Per-path heterogeneous delay list for the netns bed (comma-separated one-way ms, e.g.
+# "20,80,200,400"). Empty keeps the homogeneous testbed byte-identical; non-empty starts
+# netns.sh hetero-watch so each carrier four-tuple gets its own netem delay. Round trip
+# gains twice a listed value. Used to validate heterogeneous-RTT behaviour (P2).
+path_owd_ms=${PATH_OWD_MS:-}
 host_quiet_s=${HOST_QUIET_S:-60}
 host_min_mem_mib=${HOST_MIN_MEM_MIB:-2560}
 host_quiet_bypass=${HOST_QUIET_BYPASS:-0}
@@ -171,6 +183,14 @@ if [[ ${WANEM_EXTRA:-} == *[[:space:]]* ]]; then
     echo "refuse: WANEM_EXTRA keys must use a literal backslash-n, not spaces; got: ${WANEM_EXTRA}" >&2
     exit 2
 fi
+# Poka-yoke: the watcher gives each distinct client source port one prio band, and the
+# kernel prio qdisc has 16 bands with band 1 as the unshaped default, so at most 15
+# paths can hold a delay. More would either reuse a live band (changing a running path's
+# delay and dropping its queue) or run unshaped; refuse before any testbed work.
+if [[ -n ${PATH_OWD_MS:-} ]] && (( paths > 15 )); then
+    echo "refuse: PATH_OWD_MS shapes at most 15 distinct paths (prio bands 2..16); got paths=$paths" >&2
+    exit 2
+fi
 preflight
 commit=$(git -C "$repo" rev-parse --short HEAD)
 [[ -n $(git -C "$repo" status --porcelain) ]] && commit="$commit-dirty"
@@ -188,7 +208,7 @@ SKIP_ECHO SKIP_IPERF SKIP_REF PING_COUNT HANDSHAKE_S JOIN_CONCURRENCY UPLINK_PAC
 TUPLE_MBIT NEW_REPAIR WANEM_EXTRA WANEM_TUPLE_MODE WANEM_LOSS_POINT
 HOST_PAUSE_DISCARD HOST_QUIET_S HOST_MIN_MEM_MIB HOST_QUIET_BYPASS STATS_GAP_S
 PAUSE TBT_SERVER_EXTRA TBT_CLIENT_EXTRA TBT_TRACE PING_TRACE ECHO_PROBE_LOG RECORD_PROBE_RECEIPT
-FREEZE_MS FREEZE_ICMP""".split()
+FREEZE_MS FREEZE_ICMP PATH_OWD_MS""".split()
 Path(sys.argv[1]).write_text(json.dumps({name: os.environ.get(name) for name in names}, indent=2) + "\n")
 PY
 stamp() { echo "$*" | tee -a "$work/stamp.txt" || true; }
@@ -237,6 +257,7 @@ signal_path() {
 pause_pid=""
 freeze_pid=""
 freeze_icmp_pid=""
+hetero_pid=""
 # stop_freeze: end the freeze detectors so each writes its closing line (coverage proof).
 stop_freeze() {
     if [[ -n $freeze_icmp_pid ]]; then sudo kill -TERM "$freeze_icmp_pid" 2>/dev/null || true; wait "$freeze_icmp_pid" 2>/dev/null || true; freeze_icmp_pid=""; fi
@@ -251,6 +272,13 @@ cleanup() {
     local rc=$?
     stop_pause
     stop_freeze
+    # Stop the per-path delay watcher before teardown so it cannot run against a
+    # half-deleted namespace; the qdiscs disappear with the namespace itself.
+    if [[ -n ${hetero_pid:-} ]]; then
+        kill "$hetero_pid" 2>/dev/null || true
+        wait "$hetero_pid" 2>/dev/null || true
+        hetero_pid=""
+    fi
     for exe in "$work/aot/tbtun" "$work/jit/tbtun"; do signal_path "$exe" TERM || true; done
     # Do not kill by the fixed namespace names. netns.sh down verifies ownership, then
     # signals leftover processes in the recorded namespaces only, then deletes them.
@@ -414,6 +442,33 @@ printf 'client_extra=%q\n' "${TBT_CLIENT_EXTRA:-}" | tee -a "$work/stamp.txt"
 { LC_ALL=C dmesg -T 2>/dev/null || sudo env LC_ALL=C dmesg -T 2>/dev/null || true; } > "$work/dmesg-preflight.txt" || true
 python3 "$here/host_noise.py" "$work" "$host_quiet_s" "$host_min_mem_mib" "$host_quiet_bypass" | tee -a "$work/stamp.txt"
 sudo TBTUN_NETNS_LOCK_HELD=1 "$here/netns.sh" up "$work"
+if [[ -n $path_owd_ms ]]; then
+    # Per-path heterogeneous delays: the watcher rescans the near namespace, so carriers
+    # opened later (each tunnel in this run) are classified within one tick of appearing.
+    # It never holds the netns lock (netns.sh closes fd 9 in that child) and cleanup kills
+    # it before teardown. Empty path_owd_ms starts nothing at all.
+    #
+    # Validate before any testbed work, and prove tc netem/u32 on the live bed before the
+    # watcher starts: a bad list or a kernel without those modules must refuse the run,
+    # not silently leave the bed homogeneous while the log claims per-path delays.
+    # HETERO_TICK_S is passed explicitly because `sudo env` starts from a reset environment.
+    if ! sudo env PATH_OWD_MS="$path_owd_ms" HETERO_TICK_S="${HETERO_TICK_S:-1}" \
+            "$here/netns.sh" hetero-check; then
+        echo "refuse: PATH_OWD_MS/HETERO_TICK_S is invalid; see the message above" >&2
+        exit 2
+    fi
+    if ! sudo env PATH_OWD_MS="$path_owd_ms" HETERO_TICK_S="${HETERO_TICK_S:-1}" \
+            TBTUN_NETNS_LOCK_HELD=1 "$here/netns.sh" hetero-probe; then
+        echo "refuse: the testbed cannot apply per-path netem/u32 delays; see the message above" >&2
+        exit 2
+    fi
+    sudo env PATH_OWD_MS="$path_owd_ms" HETERO_TICK_S="${HETERO_TICK_S:-1}" \
+        HETERO_SERVER_IP="${server_at%:*}" \
+        HETERO_SERVER_PORT="${server_at##*:}" TBTUN_NETNS_LOCK_HELD=1 \
+        "$here/netns.sh" hetero-watch "$work" &
+    hetero_pid=$!
+    stamp "hetero: one-way delays=${path_owd_ms}ms server=$server_at tick=${HETERO_TICK_S:-1}s (round trip gains twice a listed value)"
+fi
 if [[ $freeze_icmp != 0 ]]; then
     sudo ip netns exec tbe_near python3 "$here/freeze_probe.py" "$work/freeze-icmp.jsonl" --min-ms "$freeze_ms" --icmp-target 10.200.2.2 &
     freeze_icmp_pid=$!
