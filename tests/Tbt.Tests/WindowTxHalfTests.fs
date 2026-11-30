@@ -1209,3 +1209,192 @@ let ``the default repair clock is srtt`` () =
         Assert.True(tx.LastRenderedWasRepair)
         tx.NextRepairNs - clock.Time
     Assert.Equal(byDefault (), let c, _, _ = driveRepairCooldown RepairClockMode.Srtt in c)
+
+/// W1: in window mode a bitmap that proves the frontier is a real hole must arm a
+/// window repair through `windowRepairs` — the same evidence the legacy path uses —
+/// after the reorder wait and no sooner. The window is isolated from the tail timer by
+/// choosing a proof time past minRTT + reo_wnd (about 62.5 ms at a 50 ms RTT) but below
+/// the 200 ms tail floor, so a repair that appears can only be the bitmap fast path.
+[<Fact>]
+let ``a proven frontier hole arms a window repair after the reorder wait`` () =
+    let tx, opener, clock = makeWithCapacity 32
+    tx.InitialGrant 8192UL
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let drain () =
+        let cells = ResizeArray<struct (int * int)>()
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+            let meta, _ = openFrame opener frame
+            cells.Add(struct (int meta.StepId, int meta.Slot))
+        cells.ToArray()
+    // Establish a 50 ms RTT sample: step 0 sealed now, acknowledged at +50 ms.
+    add tx 0uy
+    tx.Flush ()
+    drain () |> ignore
+    clock.Time <- clock.Time + 50_000_000L
+    tx.OnPeerAck(1UL, 8192us)
+    Assert.NotEqual(Int64.MaxValue, tx.MinRttNs)
+    // Steps 1..6 sealed and drained but unacknowledged: the frontier is step 1.
+    for s in 1..6 do
+        add tx (byte s)
+        tx.Flush ()
+    drain () |> ignore
+    Assert.Equal(1UL, tx.PeerAck)
+    Assert.False(tx.RepairWaiting, "no repair is pending before the proof arrives")
+    // Four decoded steps above the frontier: bits j = 1..4 name steps 2..5
+    // (t = ackLo + 1 + j), so count = 4 and highest = 5 >= ackLo + 4.
+    tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
+    Assert.False(tx.RepairWaiting, "a proof before the reorder wait must not arm")
+    // 100 ms later: past the reorder wait, below the tail floor. Only the bitmap fast
+    // path can produce the repair that now appears.
+    clock.Time <- clock.Time + 100_000_000L
+    tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
+    Assert.True(tx.RepairWaiting, "the proven frontier hole must arm a window repair")
+    drain () |> ignore
+    Assert.True(tx.LastRenderedWasRepair, "the frontier repair must render as a repair")
+    Assert.True(tx.WindowRepairFrames > 0L, "the repair must come through the window ledger")
+    // Within the cooldown the same hole must not be armed again on the next report.
+    clock.Time <- clock.Time + 10_000_000L
+    tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
+    let again =
+        drain () |> Array.filter (fun struct (st, _) -> st = 1) |> Array.length
+    Assert.Equal(0, again)
+
+/// W1 guard: the legacy fast path needs three decoded steps at least four above the
+/// frontier. Two decoded steps (highest = ackLo + 2) are not proof, so nothing arms.
+[<Fact>]
+let ``a bitmap proof short of three decoded steps does not arm`` () =
+    let tx, _, clock = makeWithCapacity 32
+    tx.InitialGrant 8192UL
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let drain () =
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+    add tx 0uy
+    tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 50_000_000L
+    tx.OnPeerAck(1UL, 8192us)
+    for s in 1..6 do
+        add tx (byte s)
+        tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 100_000_000L
+    // Bits j = 1,2 name steps 2,3: count = 2 < 3 and highest = 3 < ackLo + 4.
+    tx.OnPeerDecodedBitmap(1UL, 0b110UL, 0UL, 0UL, 0UL)
+    Assert.False(tx.RepairWaiting, "two decoded steps are not proof of a frontier hole")
+
+// ---- W2: srtt inflation in window mode must not gate rho ----
+
+let private makeW2 () =
+    // W2 calibration (constructive): makeWithCapacity builds TxHalf with
+    // fecAdaptive=false and rhoFloor=0.0, so adaptRho's window arm never runs
+    // on that instance (erasureFloor/floorEff stay 0 and rho never moves).
+    // That cannot exercise the mechanism under test. Build the same capacity
+    // and window-mode TxHalf with fecAdaptive=true and rhoFloor=0.02 (the
+    // suite's adaptive-path convention), so adaptRho runs and the snapshot
+    // floor is observable. All other parameters match makeMode byte-for-byte.
+    let key = Array.init 32 byte
+    let send = KeyTable()
+    let recv = KeyTable()
+    send.Install(0u, ReadOnlySpan key, 0UL)
+    recv.Install(0u, ReadOnlySpan key, 0UL)
+    let sealer = CellSealer(Direction.Up, 1024, send, NoHeaderMask())
+    let opener = CellOpener(Direction.Up, 1024, recv, NoHeaderMask())
+    let clock = Clock()
+    let enc = WindowStepEncoder(1024, 128)
+    let tx = TxHalf(Direction.Up, 1024, CodeField.Gf2, enc :> ICodecEncoder, sealer, 0.5, true, 0.0, 1.0, 0.02, 1.0, 64, 4, 128, clock, useWindowCodec = true, repairClockMode = RepairClockMode.Srtt)
+    tx.InitialGrant (uint64 128)
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let renderAll () =
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+    let seedMinRtt () =
+        let step0 = tx.PeerAck
+        add tx 1uy
+        tx.Flush()
+        renderAll ()
+        clock.Time <- clock.Time + 20_000_000L
+        tx.OnPeerAck(step0 + 1UL, 8192us)
+        Assert.Equal(20_000_000L, tx.MinRttNs)
+    let inflateLikePrevHole sampleMs =
+        add tx 2uy
+        tx.Flush()
+        renderAll ()
+        clock.Time <- clock.Time + int64 sampleMs * 1_000_000L
+        tx.OnPeerAck(tx.Head, 8192us)
+    seedMinRtt ()
+    // W2 t1 calibration: TxHalf caps each srtt sample at 3x minRtt
+    // (`used = min sample (3L * m)` at both Ack branches), so the
+    // previous 150ms seeds could never reach 5x minRtt even with an
+    // infinite number of samples. Use saturating 60ms samples (3x 20ms
+    // minRtt) and let EWMA (1/8 per sample) settle to >2.5x.
+    for _ in 1 .. 24 do inflateLikePrevHole 60
+    tx
+
+[<Fact>]
+let ``t1 window srtt inflation does not halve erasure floor or freeze climb`` () =
+    let tx = makeW2 ()
+    Assert.Equal(0.0, tx.RhoControl.QueueingIndicator)
+    // 2.5x is the honest settle bound: a 3x cap converges as
+    // 3 - 2*(7/8)^n, crossing 2.5x at n≈9; 24 samples proves settle.
+    // The prior 5x assertion was structurally unreachable for any n.
+    Assert.True(tx.SrttNs > 2.5 * float tx.MinRttNs,
+                sprintf "srtt must settle above 2.5x minRtt under capped 3x inflation, got %f vs minRtt %d"
+                    (tx.SrttNs / float tx.MinRttNs) tx.MinRttNs)
+    // peerErasure is smoothed at 1/64 per report, so a single 32768us (=0.5
+    // report) only moves it 0.05 -> ~0.057 and the floor reads 0.114, not
+    // 0.30. Drive it to steady state first; the floor under test is the
+    // settled erasure floor. Settled: erasureFloor = min 0.30 (2.0*0.5) = 0.30;
+    // holeFloor <= 0.25; floorEff = max(rhoFloor, holeFloor, erasureFloor) >= 0.30.
+    for _ in 1 .. 200 do tx.OnPeerErasure 32768us
+    Assert.Equal(0.0, tx.RhoControl.QueueingIndicator)
+    Assert.True(tx.RhoControl.Floor >= 0.299999,
+                sprintf "erasure floor must stay 0.30 under srtt inflation, got %f" tx.RhoControl.Floor)
+    Assert.True(tx.RhoControl.Limit >= tx.RhoControl.Floor)
+
+[<Fact>]
+let ``t2 self-harm rollback survives without any queueing indicator`` () =
+    let tx = makeW2 ()
+    tx.OnPeerErasure 32768us
+    for _ in 1 .. 8 do
+        tx.OnPeerErasure 32768us
+    Assert.True(tx.Rho > 0.30)
+    let before = tx.Rho
+    tx.OnPeerErasure 32768us
+    Assert.True(tx.Rho < before + 1e-9, "high erasure after a climb must hold or roll back")
+
+[<Fact>]
+let ``t3 short-rtt low-loss behaviour matches old rho shape`` () =
+    let tx = makeW2 ()
+    tx.OnPeerErasure 0us
+    Assert.Equal(0.0, tx.RhoControl.QueueingIndicator)
+    // W2 t3 calibration: the old <0.10 bound was legacy-shape, not window path.
+    // makeW2 constructs TxHalf with rho0 = 0.5 (see makeMode/makeW2), so the
+    // starting rho is 0.5 before any OnPeerErasure. With holes=0 and erasure=0
+    // the window adaptor takes the idle/drift branches (5 or 6): rho drifts
+    // down by at most 0.02 per report towards floorEff = rhoFloor = 0.02 and
+    // never snaps to rhoFloor in one report. The mechanism-honest bounds are:
+    // rho must not exceed rhoMax (0.5, the injected start), the erasure floor
+    // must stay at rhoFloor (no climb from a zero-loss report), and with
+    // sustained zero-loss reports rho decays monotonically towards the floor.
+    // This still proves the W2 intent: no srtt inflation can freeze rho, and
+    // no loss evidence means no parity climb.
+    let rhoAfterFirst = tx.Rho
+    // Branch 3 on the first report: rho0=0.5 > limit=0.28, so rho falls to
+    // max(0.28, 0.5-0.02)=0.48. This is the same first-report//limit drop the
+    // suite's `transient hole evidence decays` test anchors at 0.24 with a
+    // hole floor present; here no holes exist, so limit is the 0.28 ceiling.
+    Assert.True(rhoAfterFirst <= 0.5 - 0.01 && rhoAfterFirst >= 0.28 - 1e-9,
+                sprintf "first zero-loss report must shed towards the 0.28 limit, not climb: got %f" rhoAfterFirst)
+    Assert.Equal(tx.Rho, rhoAfterFirst)
+    let rhoBefore = tx.Rho
+    tx.OnPeerErasure 0us
+    Assert.True(tx.Rho <= rhoBefore + 1e-9,
+                sprintf "sustained zero loss must not increase rho, %f -> %f" rhoBefore tx.Rho)
+    // The floor below only reaches rhoFloor once peerErasure itself settles
+    // under the 0.01 gate (erasureFloor = 0 below it). Single 0us reports
+    // read ~0.097 because peerErasure decays from 0.05 at 1/64 per report.
+    for _ in 1 .. 128 do tx.OnPeerErasure 0us
+    Assert.True(tx.RhoControl.Floor >= 0.019999 && tx.RhoControl.Floor <= 0.020001,
+                sprintf "zero-loss floor must rest at rhoFloor 0.02, got %f" tx.RhoControl.Floor)
