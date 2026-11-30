@@ -1647,7 +1647,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
           .AppendValue(" ev=").AppendValue(evStr)
           .AppendValue(" stalls=").AppendValue(widenObserver.StallsInARow)
           .AppendValue(" prob=").AppendValue(if widenObserver.Probation then 1 else 0)
-          .AppendValue(" widens=").AppendValue(widenObserver.Widens).AppendValue(" preN=").AppendValue(widenObserver.PreSamples).AppendValue(" postN=").AppendValue(widenObserver.PostSamples) |> ignore
+          .AppendValue(" widens=").AppendValue(widenObserver.Widens).AppendValue(" preN=").AppendValue(widenObserver.PreSamples).AppendValue(" postN=").AppendValue(widenObserver.PostSamples).AppendValue(" ophase=").AppendValue(widenObserver.PhaseName) |> ignore
         // DATA seal counts partition into first/retry. Repair first/repeat are a
         // subset of DATA seals; repair-first-data-first is a subset of repair-first.
         // Parity counts equations, not individual source slots. None imply delivery.

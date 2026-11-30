@@ -47,6 +47,31 @@ let ``uninformed samples never enter a window`` () =
     Assert.True(obs.Evidence = WidenEvidence.Inconclusive)
 
 [<Fact>]
+let ``uninformed rounds advance a filled pre window so it can freeze`` () =
+    // A paced saturated link often closes most rounds uninformed (repair traffic keeps the
+    // group recovering) after the pre window has already filled. Time must still advance or
+    // the window never freezes and the widen guard is structurally dead on exactly the link
+    // it targets. OnWiden proves the freeze: it only opens a post window from AwaitingWiden.
+    let obs = WidenObserver(fun () -> 0L)
+    let mutable now = 0L
+    let mutable seq = 0L
+    // Five informed samples fill the window but span only 80 ms (< the 500 ms window).
+    for _ in 1 .. 5 do
+        obs.OnSample(now, seq, 100.0, true, rtt)
+        seq <- seq + 1L
+        now <- now + 20_000_000L
+    Assert.Equal(5, obs.PreSamples)
+    obs.OnWiden(now)
+    Assert.Equal(0, obs.Widens) // not frozen yet: nothing to widen from
+    // Twenty-five uninformed rounds push the clock past the 500 ms window.
+    for _ in 1 .. 25 do
+        obs.OnSample(now, seq, 0.0, false, rtt)
+        seq <- seq + 1L
+        now <- now + 20_000_000L
+    obs.OnWiden(now)
+    Assert.Equal(1, obs.Widens) // the window froze despite the uninformed rounds
+
+[<Fact>]
 let ``idempotent and invalid rtt samples are dropped`` () =
     let obs = WidenObserver(fun () -> 0L)
     // Invalid RTT (MaxValue) and non-positive RTT are rejected.

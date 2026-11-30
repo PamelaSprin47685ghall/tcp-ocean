@@ -145,7 +145,16 @@ type WidenObserver(clockNs : unit -> int64) =
         else
             lastSampleSeq <- seq
             if not informed then
-                ()
+                // An outage, a recovery crawl, or an app-limited round is not a window
+                // sample, but time still passes. On a paced saturated link most rounds can
+                // be uninformed (repair traffic keeps the group recovering) while the pre
+                // window already holds its capacity; without advancing time here the window
+                // never freezes and the observer stays Inconclusive forever. Settle reads
+                // only the values already in the window, never this round's goodput, so an
+                // uninformed round can advance the clock without polluting the baseline.
+                if rttNs <> Int64.MaxValue && rttNs > 0L && nowNs >= lastNowNs then
+                    lastNowNs <- nowNs
+                    this.Settle(nowNs, max WidenObserverConst.minWindowNs (2L * rttNs))
             elif rttNs = Int64.MaxValue || rttNs <= 0L then
                 ()
             else
@@ -204,6 +213,13 @@ type WidenObserver(clockNs : unit -> int64) =
         | Some false -> Stalled
 
     member _.StallsInARow : int = stallsInARow
+    /// Diagnostic: the current window phase, so a bed log can tell a filled-but-unfrozen
+    /// window (pre) from a frozen baseline waiting for a widen (await).
+    member _.PhaseName : string =
+        match phase with
+        | AccumulatingPre -> "pre"
+        | AccumulatingPost -> "post"
+        | AwaitingWiden -> "await"
     member _.CooldownNs : int64 = cooldownNs
     member _.ReopenAtNs : int64 = reopenAtNs
     /// Number of widen events observed (post-widen windows opened). Diagnostic only.
