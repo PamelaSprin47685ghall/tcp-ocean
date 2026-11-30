@@ -86,6 +86,21 @@ type Options(args: string[]) =
         | _ -> fallback
     member _.Has(name: string) = values.ContainsKey name
 
+/// The build's version label, for `--version`. Answering "what am I" needs the assembly
+/// identity, and `GetName()` is the one reflection call NativeAOT cannot trim: the runtime
+/// needs that metadata to load the assembly at all. Nothing else here reads attributes —
+/// `GetCustomAttributesData()` and `GetCustomAttribute<T>` are trimming-sensitive (ILC drops
+/// unreferenced attribute blobs, and the generic overload is RequiresUnreferencedCode), so they
+/// would silently degrade to the fallback in the published AOT image.
+/// This repo bakes no source revision, so the label identifies the version only; per-build
+/// identity stays the sha256 of the artifact. If a revision is ever baked in, extend this from a
+/// build-generated literal, not from attribute reflection. `typeof<Options>` binds this assembly
+/// at compile time, so no `GetEntryAssembly()` (whose result is nullable) is involved.
+let versionLine () =
+    match typeof<Options>.Assembly.GetName().Version with
+    | null -> "tbtun 0.0.0.0"
+    | v -> "tbtun " + v.ToString()
+
 /// --codec legacy|window. Bit 11 and the window record are offered only for "window";
 /// an unknown name is the operator's mistake and must not silently run legacy.
 /// SO_MARK for the carrier sockets: `--mark 1` or `--mark 0x1`. Absent leaves
