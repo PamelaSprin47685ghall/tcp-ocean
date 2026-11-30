@@ -13,6 +13,10 @@
     <Compile Include="FlowBridge.fs" />
     <Compile Include="TunPath.fs" />
     <Compile Include="TunStack.fs" />
+    <!-- UDP carrier (phase 1): the demux binds receive sinks, not path types, so its
+         place relative to UdpPath.fs does not matter. -->
+    <Compile Include="UdpDemux.fs" />
+    <Compile Include="UdpPath.fs" />
     <Compile Include="SessionCarrier.fs" />
   </ItemGroup>
   <ItemGroup>

@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="LivenessTests.fs" />
+    <Compile Include="UdpCarrierTests.fs" />
     <Compile Include="../Tbt.Tests/PathLinkHalfOpenTests.fs" Link="PathLinkHalfOpenTests.fs" />
     <Compile Include="../Tbt.Tests/PollerTests.fs" Link="PollerTests.fs" />
   </ItemGroup>
