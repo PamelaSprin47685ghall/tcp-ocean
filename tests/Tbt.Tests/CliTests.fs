@@ -209,7 +209,16 @@ let ``the spawned CLI is the same configuration and framework as these tests`` (
     Assert.Contains("/src/Tbt.Cli/bin/", declaredUnix)
     Assert.True(System.IO.Directory.Exists declared, "declared CLI output directory does not exist: " + declared)
 
-let private cliDllForHelp () =
+/// Resolve the built CLI through build-time metadata, not through the filesystem.
+///
+/// The test assembly carries `TbtCliOutput` (injected by Tbt.Session.Tests.fsproj as
+/// `$(Configuration)/$(TargetFramework)`), so there is exactly one candidate and it is the
+/// build the tests were compiled against. A recursive search under `src/Tbt.Cli/bin` is not
+/// reproducible: it also matches a stale `Debug` output or a leftover `-r <rid>` publish, and
+/// F# `Seq.sortBy` preserves enumeration order for ties, so which one won would depend on the
+/// filesystem rather than on the code under test. `TBTUN_CLI_DLL` remains the explicit
+/// escape hatch for an unusual output path.
+let private cliDll () =
     let overridePath = System.Environment.GetEnvironmentVariable "TBTUN_CLI_DLL"
     if not (System.String.IsNullOrWhiteSpace overridePath) then
         if System.IO.File.Exists overridePath then overridePath
@@ -236,7 +245,7 @@ let private cliDllForHelp () =
 
 let private runCliCapturing (args: string list) =
     // A child process owns its stderr, so parallel xUnit tests cannot race on Console.Error.
-    let dll = cliDllForHelp ()
+    let dll = cliDll ()
     let psi = System.Diagnostics.ProcessStartInfo "dotnet"
     for a in dll :: args do psi.ArgumentList.Add a
     psi.UseShellExecute <- false
@@ -265,9 +274,14 @@ let ``top-level help prints usage as a real process while no arguments still exi
     // The three invocations are independent child processes with private pipes, so they run
     // concurrently: the fact then costs one process start of latency instead of three. Each
     // keeps its own exit code and text assertions, unchanged and in the same order.
+    // `async { return <sync call> }` only wraps the blocking spawn — it never yields, so the
+    // three children would start one after another. Start each on its own thread instead: three
+    // concurrent process starts cost the wall-clock of one.
     let results =
         [ [ "--help" ]; [ "-h" ]; [] ]
-        |> List.map (fun args -> async { return runCliCapturing args })
+        |> List.map (fun args ->
+            async {
+                return! Async.AwaitTask(System.Threading.Tasks.Task.Run(fun () -> runCliCapturing args)) })
         |> Async.Parallel
         |> Async.RunSynchronously
     let longRc, longErr = results.[0]
@@ -290,54 +304,8 @@ let ``top-level help prints usage as a real process while no arguments still exi
 let ``the real process exits 2 with one readable line for a missing psk-file`` () =
     // In-process `Program.main` cannot prove what the OS sees. This spawns the built CLI, so a
     // regression back to an unhandled exception (abort, exit 134, stack dump) fails here.
-    // Resolve the CLI through build-time metadata, not through the filesystem.
-    //
-    // The test assembly carries `TbtCliOutput` (injected by Tbt.Session.Tests.fsproj as
-    // `$(Configuration)/$(TargetFramework)`), so there is exactly one candidate and it is the
-    // build the tests were compiled against. A recursive search under `src/Tbt.Cli/bin` is not
-    // reproducible: it also matches a stale `Debug` output or a leftover `-r <rid>` publish, and
-    // F# `Seq.sortBy` preserves enumeration order for ties, so which one won would depend on the
-    // filesystem rather than on the code under test. `TBTUN_CLI_DLL` remains the explicit
-    // escape hatch for an unusual output path.
-    let dll =
-        let overridePath = System.Environment.GetEnvironmentVariable "TBTUN_CLI_DLL"
-        if not (System.String.IsNullOrWhiteSpace overridePath) then
-            if System.IO.File.Exists overridePath then overridePath
-            else failwith ("TBTUN_CLI_DLL points at no file: " + overridePath)
-        else
-            let declared =
-                System.Reflection.Assembly.GetExecutingAssembly()
-                    .GetCustomAttributes(typeof<System.Reflection.AssemblyMetadataAttribute>, false)
-                |> Array.map (fun a -> a :?> System.Reflection.AssemblyMetadataAttribute)
-                |> Array.tryFind (fun a -> a.Key = "TbtCliOutput")
-                |> Option.map (fun a -> a.Value)
-            match declared with
-            | None ->
-                failwith
-                    "the test assembly carries no TbtCliOutput metadata; build it from tests/Tbt.Session.Tests \
-                     (or set TBTUN_CLI_DLL)"
-            | Some dir ->
-                let candidate = System.IO.Path.Combine(dir, "tbtun.dll")
-                if not (System.IO.File.Exists candidate) then
-                    failwith (
-                        "no tbtun.dll at "
-                        + candidate
-                        + "; build src/Tbt.Cli in the same configuration, or set TBTUN_CLI_DLL")
-                // `dotnet <dll>` also needs the runtime config beside it; without it the process
-                // starts and dies with a hosting error rather than the behaviour under test.
-                if not (System.IO.File.Exists(System.IO.Path.ChangeExtension(candidate, ".runtimeconfig.json"))) then
-                    failwith ("tbtun.dll at " + candidate + " has no runtimeconfig.json; it cannot be started by `dotnet`")
-                candidate
-    let psi = System.Diagnostics.ProcessStartInfo "dotnet"
-    for a in [ dll; "client"; "--server"; "127.0.0.1:9"; "--listen"; "127.0.0.1:9"; "--psk-file"; missingPath () ] do
-        psi.ArgumentList.Add a
-    psi.UseShellExecute <- false
-    psi.RedirectStandardError <- true
-    psi.RedirectStandardOutput <- true
-    use p = System.Diagnostics.Process.Start psi
-    let err = p.StandardError.ReadToEnd()
-    Assert.True(p.WaitForExit 60000, "the CLI process did not exit within 60 s")
-    Assert.Equal(2, p.ExitCode)
+    let rc, err = runCliCapturing [ "client"; "--server"; "127.0.0.1:9"; "--listen"; "127.0.0.1:9"; "--psk-file"; missingPath () ]
+    Assert.Equal(2, rc)
     Assert.Contains("tbtun: psk-file not found", err)
     Assert.DoesNotContain("   at ", err) // a stack frame means the unhandled-exception path is back
 
@@ -353,7 +321,7 @@ let private freeLoopbackPort () =
 [<Fact>]
 let ``server exits promptly on SIGTERM and logs graceful shutdown`` () =
     withPsk (String.replicate 32 "ab") (fun pskPath ->
-        let dll = cliDllForHelp ()
+        let dll = cliDll ()
         let port = freeLoopbackPort ()
         let psi = ProcessStartInfo "dotnet"
         for a in
