@@ -505,5 +505,15 @@ module WriteGate =
             // 435 ms RTT is 75 KiB/s, which is the starvation above wearing a different hat.
             let floorHere = if caState >= 3 then min cwndFloor 32768 else cwndFloor
             let tightened = if caState >= 3 then min rateBudget2 (min 8192 floorHere) else rateBudget2
-            let pass2 = max floorHere tightened
-            struct (pass1, min configured pass2)
+            let pass2 = min configured (max floorHere tightened)
+            // Pass 1 is the shallower gate, so it must never exceed pass 2: a path that pass 1
+            // admitted must not be refused by pass 2's own bound on the very next check. The two
+            // gates used to be floored by different quantities — pass 1 at cwndFloor, pass 2
+            // (under caState >= 3) at the same floor or the 8 KiB recovery cap — so a path whose
+            // cwnd sat below 8192 was admitted at pass 1 up to its 12 ms budget (say 12 000 B
+            // against a 6 000 B cwnd) and then refused at pass 2, spending one BeginFrame attempt
+            // per frame and reporting it as beginFail.
+            // Capping pass 1 is a one-way narrowing of the shallower gate. Pass 2's recovery bound
+            // is untouched, so the ceiling that keeps 32 paths from queueing 8 MB stays exactly
+            // where it was, and the kernel-cwnd floor still breaks the rate loop for pass 1 too.
+            struct (min pass1 pass2, pass2)

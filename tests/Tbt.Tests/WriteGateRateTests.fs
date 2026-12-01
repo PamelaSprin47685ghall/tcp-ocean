@@ -100,6 +100,30 @@ let ``pass 1 is floored at the kernel cwnd, not only pass 2`` () =
     Assert.Equal(16384, fast1)
 
 [<Fact>]
+let ``pass 1 never exceeds pass 2 when recovery tightens a small cwnd`` () =
+    // caState >= 3 tightens pass 2 down to the kernel cwnd itself. The 12 ms budget could still
+    // lift pass 1 above that floor: with a 6 000 B cwnd and 1 MB/s, pass 1 was 12 000 B while
+    // pass 2 was 6 000 B, so every path with 6 000 < unsent <= 12 000 was admitted at pass 1 and
+    // refused at pass 2 on the next check, spending one BeginFrame attempt per frame and
+    // reporting it as beginFail. Pass 1 is now capped by pass 2.
+    let struct (pass1, pass2) = WriteGate.rateAwareLimits 262144 true true 1_000_000L 3 6000u
+    Assert.Equal(6000, pass2) // recovery still tightens to the kernel floor
+    Assert.Equal(6000, pass1) // the 12 000 B budget is capped by that floor, not added to it
+    Assert.True(pass1 <= pass2)
+    // The same path outside recovery keeps its full 40 ms budget and its uncapped pass 1: the
+    // cap only ever narrows pass 1, never widens pass 2.
+    let struct (healthy1, healthy2) = WriteGate.rateAwareLimits 262144 true true 1_000_000L 0 6000u
+    Assert.Equal(40000, healthy2)
+    Assert.Equal(12000, healthy1)
+    // Above the 8 KiB recovery cap the floor dominates, and pass 1 matches it instead of
+    // sitting above it.
+    let struct (big1, big2) = WriteGate.rateAwareLimits 262144 true true 1_000_000L 3 100_000u
+    Assert.Equal(32768, big2)
+    Assert.Equal(32768, big1)
+    Assert.True(big1 <= big2)
+    Assert.True(big1 > 0)
+
+[<Fact>]
 let ``rateValid=false uses cwndFloor not deliveryRate for ceiling`` () =
     // When rateValid=false (stale sample), the deliveryRate should not create a low ceiling
     // that starves the path. The cwndFloor should dominate instead.
@@ -247,7 +271,8 @@ let ``every branch and boundary of rateAwareLimits matches the four-invariant re
             let floorHere = if caState >= 3 then min cwndFloor 32768 else cwndFloor
             let budget2 = clamp 6144 131072 (bytesFor rateBps 40L)
             let tightened = if caState >= 3 then min budget2 (min 8192 floorHere) else budget2
-            struct (pass1, min configured (max floorHere tightened))
+            let pass2 = min configured (max floorHere tightened)
+            struct (min pass1 pass2, pass2)
 
     let configures = [ 0; 4096; 8192; 16384; 262144; Int32.MaxValue ]
     let cwnds = [ 0u; 1u; 4096u; 20_000u; 32_768u; 407_232u; UInt32.MaxValue ]
@@ -268,8 +293,10 @@ let ``every branch and boundary of rateAwareLimits matches the four-invariant re
                             let ceiling = max SocketTuning.GatePass1Limit configured
                             let where = sprintf "configuredMax=%d cwndBytes=%d caState=%d rate=%d valid=%b rateValid=%b -> (%d, %d) ceiling=%d" configured cwnd caState rate valid rateValid actual1 actual2 ceiling
                             Assert.True(actual1 <= ceiling && actual2 <= ceiling, "Invariant 1 (ceiling) violated: " + where)
-                            // Pass 1 is always a positive admission budget.
-                            Assert.True(actual1 > 0, "Pass 1 must stay positive: " + where)
+                            // Pass 1 is the shallower gate: it must never exceed pass 2, otherwise a
+                            // path that pass 1 admitted is refused by pass 2 on the very next check
+                            // and the attempt is wasted. This is checked on every combination.
+                            Assert.True(actual1 <= actual2, "Pass 1 must not exceed pass 2: " + where)
                             // Invariant 2 (kernel floor): pass 2 is a floor, so recovery narrowing can
                             // descend only to the kernel cwnd floor. That floor is 0 exactly when
                             // TCP_INFO reported nothing, and caState >= 3 also comes from that same
@@ -279,7 +306,10 @@ let ``every branch and boundary of rateAwareLimits matches the four-invariant re
                             let rateSensitive = valid && rateValid && rate > 0L
                             if rateSensitive && caState >= 3 && cwnd = 0u then
                                 Assert.Equal(0, actual2)
+                                // Pass 1 is capped by pass 2, so it descends to the same floor.
+                                Assert.Equal(0, actual1)
                             else
+                                Assert.True(actual1 > 0, "Pass 1 must stay positive: " + where)
                                 Assert.True(actual2 > 0, "Pass 2 must stay positive: " + where)
                             if not valid || (rateValid && rate <= 0L) then
                                 Assert.Equal(SocketTuning.GatePass1Limit, actual1)
