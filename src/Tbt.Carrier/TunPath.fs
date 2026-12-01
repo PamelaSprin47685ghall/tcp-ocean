@@ -1320,13 +1320,16 @@ type TunPath(output: ITunOutput, counters: TunCounters, localIp: uint32, localPo
         member _.Receive(_) = ()
         member _.UnsentBytes = 0
 
-        /// Sound but not complete: only the refusals that need no side effect. Anything that
-        /// drains repairs, catches the clock up, refills tokens or takes the group's permit
-        /// stays inside TryBeginFrame, so this can never promise a frame the send path would
-        /// then refuse.
+        /// Sound; complete for every refusal that needs no side effect (contract: Path.fs
+        /// `CanBeginFrame`). Anything that drains repairs, catches the clock up, refills tokens
+        /// or takes the group's permit stays inside TryBeginFrame, so this can never promise a
+        /// frame the send path would then refuse.
         member _.CanBeginFrame =
-            state = TunState.Established && attached && frameLength <= peerMss
-            && int (sndNxt + uint64 frameLength - sndUna) <= peerWnd
+            WriteGate.canBegin
+                (state = TunState.Established && attached)
+                frameLength
+                peerMss
+                (int (sndNxt + uint64 frameLength - sndUna) <= peerWnd)
 
         member _.TryBeginFrame(frame) =
             // A send stamps the ring with now, so the stall shift must happen first: a frame
@@ -1336,7 +1339,7 @@ type TunPath(output: ITunOutput, counters: TunCounters, localIp: uint32, localPo
             // uplink regression vs main (and vs dropping CachedClock entirely).
             let now = clock.NowNs()
             catchUp now
-            if state <> TunState.Established || not attached || frameLength > peerMss then false
+            if not (WriteGate.canBegin (state = TunState.Established && attached) frameLength peerMss true) then false
             // Waiting repairs go before new frames, but only while they are more than one
             // burst: a queue that never empties (the pacer defers, the hole is on a slow
             // path) must not stop this path from carrying new data, which is what turned a

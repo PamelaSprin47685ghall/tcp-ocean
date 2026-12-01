@@ -265,9 +265,22 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     let keepAliveNs = 1_000_000_000L
     let mutable lastAckLo = 0UL
     let mutable lastGrantLimit = 0UL
+    let mutable lastSeenEnd = 0UL
     let mutable lastAckNs = 0L
     let mutable ackDue = false
     let mutable peerSeen = false
+    /// Last tx.MinRttNs value injected into rx.SetMinRttNs (0 = never fed). Cached so an
+    /// unchanged value costs no call and no reorder-tolerance push. The transmit half
+    /// reports Int64.MaxValue until its first clean sample; that sentinel is filtered
+    /// out here so the receive clock formula can never overflow.
+    let mutable lastFedMinRttNs = 0L
+    /// Window-mode erasure feedback is applied at most once per WIN_ACK period. A data
+    /// frame can arrive thousands of times per second; feeding every header mean would
+    /// collapse the control law's eight-round history and cooldown to a few milliseconds
+    /// and would overwrite the authoritative WIN_ACK p95 tail with the header mean.
+    /// Seeded one period in the past so a virtual clock reading 0 still admits the first
+    /// frame, with no sentinel special case. Owner-thread only.
+    let mutable lastErasureFedNs = -winAckPeriodNs
     let mutable fault = ""
     // Reliable control (spec 6.10a) and the session close transaction (op 7/8).
     let ctrl = ControlLog()
@@ -324,8 +337,18 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     let noteAckSent (now: int64) =
         lastAckLo <- rx.AckStepLo
         lastGrantLimit <- rx.AckStepLo + uint64 rx.Grant
+        lastSeenEnd <- rx.SeenEnd
         lastAckNs <- now
         ackDue <- false
+
+    /// True when the advertisement differs from the last one written. The observed end
+    /// belongs here: a stalled frontier with a young gap is refused a NACK, so without
+    /// this term the receiver answers only the 1 s keep-alive, and the decoded bitmap
+    /// that lets the sender repair a proven hole leaves up to a second late.
+    let ackStateChanged () =
+        rx.AckStepLo <> lastAckLo
+        || rx.AckStepLo + uint64 rx.Grant <> lastGrantLimit
+        || rx.SeenEnd <> lastSeenEnd
 
     let renderWinAck (frame: Span<byte>) (path: uint16) (now: int64) =
         let symbol = frame.Slice(Layout.SymbolOffset, s)
@@ -831,7 +854,18 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
             tx.OnPeerAck(m.AckStepLo, m.RxWinGrant)
             // A valid WIN_ACK normally repeats the header mean in its body. Apply that
             // observation once, with its p95, at the existing body feedback point.
-            if not validWinAck || winAck.ErasureMeanQ16 <> m.ErasureQ16 then
+            if windowMode then
+                // The window control law steps once per observation. A WIN_ACK body is the
+                // authoritative sample (mean and p95); the header mean on a data frame is
+                // only a fallback for when no WIN_ACK is arriving, so it is rate limited to
+                // one per WIN_ACK period. Without this gate a bulk data rate steps the law
+                // thousands of times per second.
+                if not validWinAck then
+                    let now = clock.NowNs()
+                    if now - lastErasureFedNs >= winAckPeriodNs then
+                        tx.OnPeerErasure m.ErasureQ16
+                        lastErasureFedNs <- now
+            elif not validWinAck || winAck.ErasureMeanQ16 <> m.ErasureQ16 then
                 tx.OnPeerErasure m.ErasureQ16
             flows.OnPeerAck tx.PeerAck
             match m.Type with
@@ -848,6 +882,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
                     ctrl.OnAck(h.CtrlAckHi, h.CtrlAckBitmap)
                     tx.OnPeerSeen h.THi
                     tx.OnPeerErasure(h.ErasureMeanQ16, q95 = h.ErasureP95Q16)
+                    if windowMode then lastErasureFedNs <- clock.NowNs()
                     tx.OnPeerDecodedBitmap(h.TLo, h.DecodedBitmap0, h.DecodedBitmap1, h.DecodedBitmap2, h.DecodedBitmap3)
                     if h.NackFlags &&& 1uy <> 0uy then
                         let masks = if h.NackFlags &&& 2uy <> 0uy then h.MissingMasks else 0UL
@@ -1012,7 +1047,16 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
             // SetNewWindowCap does not rewrite an RxLimit already promised.
             flows.SetNewWindowCap(if shrink then CreditPolicy.C0 else Int32.MaxValue)
             windowsShrunk <- shrink
-        let changed = rx.AckStepLo <> lastAckLo || rx.AckStepLo + uint64 rx.Grant <> lastGrantLimit
+        let changed = ackStateChanged ()
+        // Feed the transmit half's per-path minimum RTT into the receive clock so the
+        // erasure deadline and the reorder tolerance judge lateness against the path's
+        // own RTT class instead of a fixed constant (spec: 400 ms carriers otherwise
+        // read every kernel retransmission as loss). Int64.MaxValue is the transmit
+        // half's "no clean sample yet" sentinel and must never reach the formula.
+        let minRtt = tx.MinRttNs
+        if minRtt > 0L && minRtt < Int64.MaxValue && minRtt <> lastFedMinRttNs then
+            rx.SetMinRttNs minRtt
+            lastFedMinRttNs <- minRtt
         if (changed && now - lastAckNs >= winAckPeriodNs) || now - lastAckNs >= keepAliveNs then ackDue <- true
         // A NACK is state: repeat it every 10 ms while the frontier lacks rank (spec 5.8).
         if now - lastNackNs >= winAckPeriodNs then
@@ -1051,7 +1095,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         let stampOr (stamp: int64) (period: int64) = if stamp <= 0L then now + period else stamp + period
         if ackDue then next <- now
         elif peerSeen || rx.AckStepLo > 0UL then
-            let changed = rx.AckStepLo <> lastAckLo || rx.AckStepLo + uint64 rx.Grant <> lastGrantLimit
+            let changed = ackStateChanged ()
             at (stampOr lastAckNs (if changed then winAckPeriodNs else keepAliveNs))
         if nackDeficit > 0 then at (stampOr lastNackNs winAckPeriodNs)
         if credit.Enabled && not flowStateDue then

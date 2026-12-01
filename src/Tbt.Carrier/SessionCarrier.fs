@@ -788,6 +788,17 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
 
     // Credits belong to path instances, not reusable path identifiers.
     let weightedCredits = Dictionary<IPath, int64>(HashIdentity.Reference)
+    /// Frames a path may accumulate in one refill, and simultaneously the borrow floor a
+    /// spillover send may reach. One constant, so the cap and the floor cannot drift.
+    let refillCapFrames = 4L
+    /// Per-batch mirror of weightedCredits, indexed by rank position (not by PathId: a
+    /// path id is reusable and a new instance must never inherit a closed path's balance).
+    /// A rank position is stable for the whole batch because rebuildRanking runs once at
+    /// its head, so the frame loop reads a flat array instead of probing a dictionary.
+    let mutable batchCredit = Array.zeroCreate<int64> 512
+    /// True once this batch has copied weightedCredits into batchCredit, which is the only
+    /// case in which the tail must copy it back.
+    let mutable creditSnapshotted = false
 
     let prune () =
         // Skip entirely when there is nothing to prune: no snapshot, no loop. (`ToArray` on an
@@ -859,14 +870,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             int64 (float h.DeliveryRate * (1.0 - min 1.0 h.RetransRate))
         else 0L
 
-    let refillWeightedCredit (frameLength: int) (maxRate: int64) (link: IPath) (effectiveRate: int64) : unit =
+    let refillWeightedCredit (rankPos: int) (frameLength: int) (maxRate: int64) (effectiveRate: int64) : unit =
         let rate = if effectiveRate > 0L then effectiveRate else max 1L (maxRate / 64L)
         // A quarter-frame floor lets an idle path earn a frame within four rounds.
         let proportional = int64 (float frameLength * (float (min rate maxRate) / float maxRate))
         let quantum = max (max 1L (int64 frameLength / 4L)) proportional
-        let mutable old = 0L
-        weightedCredits.TryGetValue(link, &old) |> ignore
-        weightedCredits.[link] <- min (int64 frameLength * 4L) (old + quantum)
+        batchCredit.[rankPos] <- min (int64 frameLength * refillCapFrames) (batchCredit.[rankPos] + quantum)
 
     let writeBatch (budget0: int) =
         let mutable budget = budget0
@@ -880,6 +889,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             batchNotSent <- Array.zeroCreate<int> grown
             beginFailed <- Array.zeroCreate<bool> grown
             batchRates <- Array.zeroCreate<int64> grown
+            batchCredit <- Array.zeroCreate<int64> grown
         Array.fill beginFailed 0 beginFailed.Length false
         // Rank against one snapshot, then index *that* array. `rankedOrder` holds positions, so
         // reading `paths.[idx]` would apply an old position to a newer array: after a concurrent
@@ -890,6 +900,15 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         if paths.Count > 0 && (rankVersion <> paths.Version || rankedOrder.Length <> rankSnap.Length) then
             rebuildRanking ()
         let live = rankSnap
+        creditSnapshotted <- false
+        // One RTT push per path per batch, never per frame: the sender's repair timers
+        // judge a step by the path that carried its copy. PathHealth.RttUs is microseconds.
+        let rttPaths = min live.Length rankedOrder.Length
+        for k in 0 .. rttPaths - 1 do
+            let link = live.[rankedOrder.[k]]
+            let h = healthOf link
+            if h.Valid && h.RttUs > 0u then
+                session.Tx.SetPathRtt(link.PathId, int64 h.RttUs * 1000L)
         let mutable batchLimited = false
         // Set when every position scanned in a pass had already refused TryBeginFrame in
         // this batch. Nothing can advance then, so the pass loop must stop rather than
@@ -983,9 +1002,16 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     measured <- measured + 1
                     maxRate <- max maxRate e
             let weighted = measured >= 2 && maxRate > 0L
+            if weighted && not creditSnapshotted then
+                // Copy the instance-keyed balances into the rank-indexed mirror once.
+                creditSnapshotted <- true
+                for k in 0 .. min scanLimit live.Length - 1 do
+                    let mutable v = 0L
+                    batchCredit.[k] <-
+                        if weightedCredits.TryGetValue(live.[rankedOrder.[k]], &v) then v else 0L
             if weighted then
                 for k in 0 .. scanLimit - 1 do
-                    refillWeightedCredit fl maxRate live.[rankedOrder.[k]] batchRates.[k]
+                    refillWeightedCredit k fl maxRate batchRates.[k]
             for pass in 1 .. 2 do
               if (pass = 1 || gated || healthSkipBudget <= 0) && not idle then
                 let mutable j = 0
@@ -995,8 +1021,8 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     let idx = rankedOrder.[rankPos]
                     let link = live.[idx]
                     let tier = pathTiers.[idx]
-                    let mutable credit = 0L
-                    let hasCredit = not weighted || (weightedCredits.TryGetValue(link, &credit) && credit >= int64 fl)
+                    let credit = if weighted then batchCredit.[rankPos] else 0L
+                    let hasCredit = not weighted || credit >= int64 fl
                     let skipForHealth = tier >= 2 && not allowDegraded && healthSkipBudget > 0
                     if not hasCredit then
                         // Another path may be blocked while this one is still
@@ -1050,8 +1076,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                 if blocked >= scanLimit then beginBlockedAll <- true
                                 false
                             elif not eligible then false
-                            elif (if pass <= 1 then notSent >= 0 && notSent <= pathPass1
-                                      else notSent < 0 || notSent <= pathPass2) then
+                            elif WriteGate.admitAgainst pathPass1 pathPass2 pass notSent then
                                 true
                             else
                                 if pass = 1 then
@@ -1111,7 +1136,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                 link.CommitFrame()
                                 if charge = 2 && tupleMbit > 0.0 && uniqueDelta > 0L then
                                     Trace.record Trace.PacedSourceCommitted 0UL link.PathId (int uniqueDelta)
-                                if weighted then weightedCredits.[link] <- max 0L (credit - int64 fl)
+                                if weighted then batchCredit.[rankPos] <- max 0L (credit - int64 fl)
                                 framesOut <- framesOut + 1L
                                 budget <- budget - 1
                                 progress <- true
@@ -1146,7 +1171,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     if weighted then
                         for k in prevLimit .. n - 1 do
                             let link = live.[rankedOrder.[k]]
-                            refillWeightedCredit fl maxRate link (effectiveDeliveryRate (healthOf link))
+                            refillWeightedCredit k fl maxRate (effectiveDeliveryRate (healthOf link))
                     expanded <- true
                     overflowInWindow <- true
                     activeTarget <- min n (activeTarget + max 4 (activeTarget / 2))
@@ -1172,7 +1197,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                     // skip, not an admission that fails.
                                     beginFailed.[idx] <- true
                                     false
-                                elif v >= 0 && v <= pathPass1 then true
+                                elif WriteGate.admitFirst pathPass1 v then true
                                 else
                                     gate1Deny <- gate1Deny + 1L
                                     batchLimited <- true
@@ -1217,9 +1242,13 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                     if charge = 2 && tupleMbit > 0.0 && uniqueDelta > 0L then
                                         Trace.record Trace.PacedSourceCommitted 0UL link.PathId (int uniqueDelta)
                                     if weighted then
-                                        let mutable previous = 0L
-                                        weightedCredits.TryGetValue(link, &previous) |> ignore
-                                        weightedCredits.[link] <- max (-int64 fl * 4L) (previous - int64 fl)
+                                        // Chesterton's fence: the spillover probe has no per-frame
+                                        // admission gate, so it may borrow exactly one refill quantum
+                                        // on an otherwise idle path. The pass loop keeps its strict 0L
+                                        // floor because its gate already proved credit >= fl. Both
+                                        // share refillCapFrames so the cap and the floor cannot drift.
+                                        batchCredit.[k] <-
+                                            max (-(refillCapFrames * int64 fl)) (batchCredit.[k] - int64 fl)
                                     framesOut <- framesOut + 1L
                                     budget <- budget - 1
                                     progress <- true
@@ -1237,42 +1266,69 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                         chargePath link.PathId fl
                         k <- k + 1
             if scanLimit > 0 then next <- (next + 1) % scanLimit
+        // Copy the per-batch mirror back onto the instance keys. Doing it here, and only
+        // when a snapshot was taken, keeps a batch that never weighted credits from
+        // zeroing balances it did not touch.
+        if creditSnapshotted then
+            let back = min live.Length rankedOrder.Length
+            for k in 0 .. back - 1 do
+                weightedCredits.[live.[rankedOrder.[k]]] <- batchCredit.[k]
         if pace && batchLimited then group.NoteLimited()
         budget0 - budget
 
-    let readPass (poller: Poller) (interactive: bool) =
+    let markBulkBlocked () =
         let armed = bridge.Armed
         let mutable slot = armed.NextUp -1
-        let mutable readable = 0
         while slot >= 0 do
-            if session.IsInteractive slot = interactive && bridge.WantsRead slot then
-                readable <- readable + 1
+            if not (session.IsInteractive slot) && bridge.WantsRead slot then
+                bridge.BulkAdmissionBlocked.Add slot
             slot <- armed.NextUp slot
-        let quantum = if readable <= 1 then 4096 else FlowBridge.Quantum
-        // `NextUp` does not wrap. A cursor left at maxSlot+1 made the next round
-        // start past every armed flow and then never visit them again.
-        let start = if readable > 1 then bridge.ReadCursor &&& 255 else -1
-        let mutable slot = if start < 0 then armed.NextUp -1 else armed.NextAfter (start - 1)
-        let stop = slot
-        let mutable wrapped = false
-        let mutable visited = 0
-        let mutable firstRead = -1
-        while slot >= 0 && visited < 256 && not (wrapped && slot = stop) do
-            slotVisits <- slotVisits + 1L
-            match bridge.Local slot with
-            | null -> ()
-            | s ->
-                if session.IsInteractive slot = interactive then
-                    if interactive then hot.Add slot
-                    if bridge.WantsRead slot then
-                        if firstRead < 0 then firstRead <- slot
-                        bridge.ReadLimited(slot, quantum)
-            visited <- visited + 1
-            let next = armed.NextAfter slot
-            if next <= slot then wrapped <- true
-            slot <- next
-        if readable > 1 && firstRead >= 0 then
-            bridge.ReadCursor <- (firstRead + 1) &&& 255
+
+    let readPass (poller: Poller) (interactive: bool) =
+        let canFillNow () =
+            if interactive then session.Tx.CanFillUrgent else session.Tx.CanFill
+        if not (canFillNow ()) then
+            // TxHalf cannot accept a source of this class (`CanFill` includes `filled > 0`,
+            // so an open partial step still fills). Skipping avoids millions of zero-byte
+            // `ReadLimited` calls. Preserve `BulkAdmissionBlocked` when the ordinary queue
+            // is full so `Watch` can suppress epoll wake storms while `WaitUs` runs its
+            // finite backpressure retry.
+            if not interactive && not session.Tx.FillQueueRoom then markBulkBlocked ()
+        else
+            let armed = bridge.Armed
+            let mutable slot = armed.NextUp -1
+            let mutable readable = 0
+            while slot >= 0 do
+                if session.IsInteractive slot = interactive && bridge.WantsRead slot then
+                    readable <- readable + 1
+                slot <- armed.NextUp slot
+            let quantum = if readable <= 1 then 4096 else FlowBridge.Quantum
+            // `NextUp` does not wrap. A cursor left at maxSlot+1 made the next round
+            // start past every armed flow and then never visit them again.
+            let start = if readable > 1 then bridge.ReadCursor &&& 255 else -1
+            let mutable slot = if start < 0 then armed.NextUp -1 else armed.NextAfter (start - 1)
+            let stop = slot
+            let mutable wrapped = false
+            let mutable visited = 0
+            let mutable firstRead = -1
+            while slot >= 0 && visited < 256 && canFillNow () && not (wrapped && slot = stop) do
+                slotVisits <- slotVisits + 1L
+                match bridge.Local slot with
+                | null -> ()
+                | _ ->
+                    if session.IsInteractive slot = interactive then
+                        if interactive then hot.Add slot
+                        if bridge.WantsRead slot then
+                            if firstRead < 0 then firstRead <- slot
+                            bridge.ReadLimited(slot, quantum)
+                visited <- visited + 1
+                let next = armed.NextAfter slot
+                if next <= slot then wrapped <- true
+                slot <- next
+            if readable > 1 && firstRead >= 0 then
+                bridge.ReadCursor <- (firstRead + 1) &&& 255
+            if not interactive && not (canFillNow ()) && not session.Tx.FillQueueRoom then
+                markBulkBlocked ()
 
     /// Send within the remaining service budget; revisit interactive input between batches.
     let writeRound budgetLeft =
@@ -1559,8 +1615,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
           .AppendValue(rhoControl.Reports.ToString("F2", Globalization.CultureInfo.InvariantCulture)).AppendValue(':')
           .AppendValue(rhoControl.Floor.ToString("F4", Globalization.CultureInfo.InvariantCulture)).AppendValue('/')
           .AppendValue(rhoControl.Limit.ToString("F4", Globalization.CultureInfo.InvariantCulture)).AppendValue(':')
-          .AppendValue(rhoControl.LastBranch).AppendValue('/')
-          .AppendValue(rhoControl.QueueingIndicator.ToString("F2", Globalization.CultureInfo.InvariantCulture))
+          .AppendValue(rhoControl.LastBranch)
           .AppendValue(" rho_branches=").AppendValue(String.Join("/", rhoControl.BranchCounts))
           .AppendValue(" rho_nack=").AppendValue(rhoControl.PreciseLanes).AppendValue('/')
           .AppendValue(rhoControl.OtherLanes).AppendValue('/').AppendValue(rhoControl.UnknownLanes) |> ignore

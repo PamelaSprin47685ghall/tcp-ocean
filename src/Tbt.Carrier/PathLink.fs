@@ -311,15 +311,20 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
                 if r = IoResult.Closed then this.Close()
 
         member _.UnsentBytes = probe.NotSent socket
-        /// Write gating, judged without side effects: one frame at a time.
-        member this.CanBeginFrame = alive && this.TxIdle
-        /// Write gating (spec 3.14): one frame at a time, and only while the kernel holds
-        /// at most NotSentLimit unsent bytes. The carrier prefers notsent = 0 first.
+        /// Write gating (spec 3.14), judged without side effects: one frame in flight at most.
+        /// Shares `WriteGate.canBegin` with `TryBeginFrame`; the kernel queue ceiling belongs
+        /// to the carrier's single check through `UnsentBytes` (contract: Path.fs).
+        member this.CanBeginFrame =
+            match tx with
+            | null -> false
+            | txBuf -> WriteGate.canBegin alive this.FrameLength txBuf.Length this.TxIdle
+        /// Write gating (spec 3.14): the same `WriteGate.canBegin` predicate as `CanBeginFrame`,
+        /// then take the frame area. The carrier applies its per-path byte gate beforehand.
         member this.TryBeginFrame(frame) =
             match tx with
             | null -> false
             | txBuf ->
-                if alive && this.TxIdle && WriteGate.admits 2 (probe.NotSent socket) then
+                if WriteGate.canBegin alive this.FrameLength txBuf.Length this.TxIdle then
                     txStart <- 0
                     txEnd <- 0
                     frame <- Span(txBuf, 0, this.FrameLength)

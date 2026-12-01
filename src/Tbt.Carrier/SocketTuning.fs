@@ -393,18 +393,33 @@ module SocketTuning =
 
 /// Two-pass write gating for the client uplink (spec 3.14).
 module WriteGate =
-    /// Pass 1 admits notsent ≤ 4 KiB (or a probe that cannot tell). Pass 2, run
-    /// whenever pass 1 gated a path, admits notsent ≤ pass2Limit. The limit is a
-    /// parameter, not a constant, so a session can compare a smaller queue
-    /// without changing the product default.
-    let admitsWith (pass2Limit: int) (pass: int) (notSent: int) =
-        if pass <= 1 then notSent >= 0 && notSent <= SocketTuning.GatePass1Limit
+    /// Pass-1 admission against a caller-supplied bound: the tight queue check a path sees
+    /// first, so a path already backed up is skipped before it is asked to start a frame.
+    let admitFirst (pass1Limit: int) (notSent: int) = notSent >= 0 && notSent <= pass1Limit
+
+    /// Two-pass byte gate against caller-supplied bounds. Pass 1 enforces `admitFirst`;
+    /// pass 2 admits `notSent <= pass2Limit` (or a negative unknown probe so a platform
+    /// without SIOCOUTQNSD does not freeze).
+    let admitAgainst (pass1Limit: int) (pass2Limit: int) (pass: int) (notSent: int) =
+        if pass <= 1 then admitFirst pass1Limit notSent
         elif notSent < 0 then true
         else notSent <= pass2Limit
+
+    /// `admitAgainst` at the fixed pass-1 bound. Kept as the named product default so the
+    /// pass-1 constant has exactly one reader.
+    let admitsWith (pass2Limit: int) (pass: int) (notSent: int) =
+        admitAgainst SocketTuning.GatePass1Limit pass2Limit pass notSent
 
     /// Pass 2 admits notsent ≤ 256 KiB: the product default.
     let admits (pass: int) (notSent: int) =
         admitsWith SocketTuning.GatePass2Limit pass notSent
+
+    /// Pure path-resource half of write admission, shared by every carrier's
+    /// `CanBeginFrame` and `TryBeginFrame` so admission and frame start cannot drift apart.
+    /// Per-path kernel queue ceilings stay outside the path, applied once by the carrier
+    /// through `UnsentBytes` and `admitAgainst` / `admitFirst`.
+    let inline canBegin (ready: bool) (frameLength: int) (maxFrameLength: int) (hasRoom: bool) =
+        ready && frameLength > 0 && frameLength <= maxFrameLength && hasRoom
 
     /// Per-path adaptive pass-2 ceiling scaled to the path's own cwnd so low-BDP
     /// paths do not build 6x self-queueing behind 256 KiB while high-BDP paths

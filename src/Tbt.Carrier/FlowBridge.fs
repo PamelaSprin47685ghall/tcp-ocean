@@ -87,9 +87,9 @@ type FlowBridge(target: EndPoint voption) =
         StageRing.append stage.[slot] stageCap stageHead.[slot] stageLen.[slot] data
         stageLen.[slot] <- stageLen.[slot] + data.Length
         staged.Add slot
-    /// Read-side diagnostics: how often a slot's Read ran, how many bytes it moved, and
-    /// how often the local socket had nothing to give. These separate "the socket is
-    /// empty" from "Read is called too rarely" without changing data-path behaviour.
+    /// Read-side diagnostics: how many local socket data Receive calls ran, how many bytes
+    /// they moved, and how often the local socket returned WouldBlock. Counting only real
+    /// Receive calls keeps backpressure skips from masking actual socket read size.
     let mutable readCalls = 0L
     let mutable readBytes = 0L
     let mutable wouldBlock = 0L
@@ -323,7 +323,6 @@ type FlowBridge(target: EndPoint voption) =
         match locals.[slot] with
         | null -> ()
         | socket ->
-            readCalls <- readCalls + 1L
             let mutable budget = max 1 limit
             let mutable app = Span<byte>.Empty
             let mutable go = true
@@ -331,6 +330,7 @@ type FlowBridge(target: EndPoint voption) =
                 if session.FlowRoom slot > 0 && session.TryBeginSourceFor(slot, &app) then
                     let mutable err = SocketError.Success
                     let room = session.FlowRoom slot
+                    readCalls <- readCalls + 1L
                     let n = socket.Receive((if room < app.Length then app.Slice(0, room) else app), SocketFlags.None, &err)
                     if err = SocketError.WouldBlock then
                         wouldBlock <- wouldBlock + 1L

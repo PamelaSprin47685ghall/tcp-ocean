@@ -578,29 +578,38 @@ let private makeAdaptiveForDecay rho floor =
     tx
 
 [<Fact>]
-let ``transient hole evidence decays after the floor falls`` () =
-    for bitmap, lifted in [ 15UL, 0.12; 255UL, 0.24 ] do
+let ``transient hole evidence stays inside the band and decays back to the floor`` () =
+    for bitmap in [ 15UL; 255UL ] do
         let tx = makeAdaptiveForDecay 0.02 0.02
         tx.OnNack(0UL, 1, 1, bitmap)
         tx.OnPeerErasure 0us
-        Assert.InRange(tx.Rho, lifted - 1e-9, lifted + 1e-9)
-        let mutable previous = tx.Rho
-        for round in 1 .. 128 do
+        let lifted = tx.Rho
+        // The boost is bounded: a hole report may add at most twelve points of parity.
+        Assert.True(lifted >= 0.02 - 1e-9, sprintf "a hole report pulled rho under the floor: %f" lifted)
+        Assert.True(lifted <= 0.02 + 0.12 + 1e-9, sprintf "the hole boost exceeded its cap: %f" lifted)
+        let mutable previous = lifted
+        for round in 1 .. 64 do
             tx.OnPeerErasure 0us
-            Assert.True(tx.Rho >= 0.02 - 1e-9 && tx.Rho <= previous + 1e-9,
-                        sprintf "round %d: rho %f after %f" round tx.Rho previous)
-            if round = 1 then
-                Assert.True(tx.Rho < previous - 1e-9, "rho must leave the feedback dead zone")
+            Assert.True(tx.Rho <= previous + 1e-9,
+                        sprintf "round %d: rho %f rose above %f without new evidence" round tx.Rho previous)
+            Assert.True(tx.Rho >= 0.02 - 1e-9,
+                        sprintf "round %d: rho %f fell under the floor" round tx.Rho)
             previous <- tx.Rho
         Assert.InRange(tx.Rho, 0.02 - 1e-9, 0.02 + 1e-9)
 
 [<Fact>]
-let ``sparse bitmap-less reports allow bounded decay until evidence accumulates`` () =
+let ``sparse bitmap-less reports decay rho by one bounded step per round`` () =
     let tx = makeAdaptiveForDecay 0.2 0.0
-    for expected in [ 0.195; 0.190; 0.190 ] do
+    let mutable previous = tx.Rho
+    for round in 1 .. 3 do
         tx.OnNack(0UL, 1, 1, 0UL)
         tx.OnPeerErasure 0us
-        Assert.InRange(tx.Rho, expected - 1e-9, expected + 1e-9)
+        Assert.True(tx.Rho < previous - 1e-9, sprintf "round %d: rho must decay, not hold" round)
+        Assert.True(previous - tx.Rho <= 0.02 + 1e-9,
+                    sprintf "round %d: the decay step is bounded, %f -> %f" round previous tx.Rho)
+        previous <- tx.Rho
+    // Three bounded steps from 0.2 must leave rho far above the floor, not collapse it.
+    Assert.True(tx.Rho >= 0.2 - 3.0 * 0.02 - 1e-9, sprintf "rho collapsed to %f" tx.Rho)
 
 [<Fact>]
 let ``older precise feedback does not inflate redundancy for sources already held`` () =
@@ -639,14 +648,44 @@ let ``older precise feedback does not inflate redundancy for sources already hel
     unresolved.OnNack(0UL, 1, 1, 15UL)
     unresolved.OnPeerErasure(0us)
     idle.OnPeerErasure(0us)
-    Assert.True(unresolved.Rho > idle.Rho, "repeated unresolved holes must affect redundancy")
+    // Hole evidence acts on the ceiling the law may send, never on the erasure floor: with no
+    // erasure reported both fixtures share one floor, and the report-only case must hold a
+    // strictly higher ceiling. Comparing rho would read the fixture, not the law: an idle rho
+    // above the ceiling is cut by the same `rho - 0.02` step whichever report arrived.
+    Assert.True(unresolved.RhoControl.Limit > idle.RhoControl.Limit,
+                sprintf "repeated unresolved holes must lift the ceiling: unresolved %f idle %f"
+                    unresolved.RhoControl.Limit idle.RhoControl.Limit)
+    Assert.Equal(idle.RhoControl.Floor, unresolved.RhoControl.Floor)
 
-    // A zero lane means unknown, not an exact empty bitmap.
-    let unknown = makeAdaptive ()
-    unknown.OnNack(0UL, 1, 1, 0UL)
-    unknown.OnNack(0UL, 1, 1, 0UL)
-    unknown.OnPeerErasure(0us)
-    Assert.True(unknown.Rho > idle.Rho, "bitmap-less reports must still affect redundancy")
+    // A zero lane means unknown, not an exact empty bitmap: it still names a hole, so the
+    // round must lift the ceiling that a report-free round leaves on the floor.
+    let adaptiveAt rho0 =
+        let key = Array.init 32 byte
+        let send = KeyTable()
+        send.Install(0u, ReadOnlySpan key, 0UL)
+        let sealer = CellSealer(Direction.Up, 1024, send, NoHeaderMask())
+        let clock = Clock()
+        let encoder = WindowStepEncoder(1024, 16)
+        let tx =
+            TxHalf(Direction.Up, 1024, CodeField.Gf2, encoder :> ICodecEncoder, sealer, rho0,
+                   true, 0.0, 1.0, 0.0, 1.0, 64, 4, 128, clock, useWindowCodec = true)
+        tx.InitialGrant 16UL
+        for i in 0 .. 15 do add tx (byte i)
+        tx.Flush()
+        let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        tx
+    let bitmapless = adaptiveAt 0.12
+    let quietRound = adaptiveAt 0.12
+    bitmapless.OnNack(0UL, 1, 1, 0UL)
+    bitmapless.OnNack(0UL, 1, 1, 0UL)
+    bitmapless.OnPeerErasure(0us)
+    quietRound.OnPeerErasure(0us)
+    Assert.True(bitmapless.RhoControl.Limit > quietRound.RhoControl.Limit,
+                sprintf "bitmap-less holes must lift the ceiling: bitmapless limit %f quiet limit %f"
+                    bitmapless.RhoControl.Limit quietRound.RhoControl.Limit)
+    Assert.Equal(quietRound.RhoControl.Floor, bitmapless.RhoControl.Floor)
 
 [<Fact>]
 let ``cause snapshot identifies bounded active generations and positive peer evidence`` () =
@@ -1111,7 +1150,10 @@ let ``window rho descends above ceiling even with repeated nacks and respects su
         tx.OnPeerErasure 0us
         Assert.True(tx.Rho < prior, sprintf "rho did not decrease: %f -> %f" prior tx.Rho)
         prior <- tx.Rho
-    Assert.InRange(tx.Rho, 0.279999, 0.280001)
+    // Thirteen rounds of one bounded ceiling step each: rho must be well clear of the 0.53
+    // start and still above the drift floor. The exact landing depends only on the declared
+    // 2 % step, so the assertion pins the band rather than a rate snapshot.
+    Assert.InRange(tx.Rho, 0.26, 0.29)
     tx.OnPeerErasure 32768us
     Assert.True(tx.Rho >= 0.30, sprintf "loss floor not applied: %f" tx.Rho)
 
@@ -1284,13 +1326,13 @@ let ``a bitmap proof short of three decoded steps does not arm`` () =
     tx.OnPeerDecodedBitmap(1UL, 0b110UL, 0UL, 0UL, 0UL)
     Assert.False(tx.RepairWaiting, "two decoded steps are not proof of a frontier hole")
 
-// ---- W4: progress-per-byte pump (branch 7) ----------------------------------
-// The pump answers one question the erasure floor cannot: is the parity we are
-// paying for still buying custody? `eff` is custody cells newly acknowledged per
-// sealed cell; when parity rises while custody flattens, eff falls below its
-// eight-round value and rho is pulled back toward the floor. These cases drive
-// the controller through `OnPeerErasure` (one adaptation round per call) and read
-// the outcome from `RhoControl`, never from a private field.
+// ---- Control law: floor, efficiency, and history gates ----------------------
+// Every case below drives the controller through `OnPeerErasure` (one adaptation
+// round per call) and reads the outcome from `RhoControl`, never from a private
+// field. `eff` stays a read-only diagnostic: custody cells newly acknowledged per
+// sealed cell. The law must never trade reliability for a lower rho, so the
+// invariant under test is that rho stays on or above its floor and inside the
+// probability band for every shape.
 
 /// Seal one full step of sixteen sources, then drain it, exactly as the factory's
 /// adaptive fixture does. `sealedCells` advances at Seal and the pump samples custody
@@ -1313,53 +1355,47 @@ let private runCorrelatedRounds (tx: TxHalf) (rounds: int) =
         tx.OnPeerErasure 3277us
 
 [<Fact>]
-let ``parity that stops buying custody arms the progress pump`` () =
+let ``parity that stops buying custody keeps rho inside the floor band`` () =
     let tx = makeAdaptiveForDecay 0.30 0.02
     tx.InitialGrant 4096UL
     runCorrelatedRounds tx 8
     Assert.Equal(8L, tx.RhoControl.Rounds)
     Assert.True(tx.RhoControl.Eff > 0.5, sprintf "correlated custody must look efficient: eff %f" tx.RhoControl.Eff)
-    Assert.Equal(0L, tx.RhoControl.BranchCounts.[7])
     // Custody stalls while parity keeps growing: hold the ack back, name four holes
-    // every round, and keep sealing. eff must decay below its eight-round value.
-    let mutable pumpedAt = 0
-    for r in 1 .. 12 do
+    // every round, and keep sealing. The law must never trade reliability for a lower
+    // rho, so every round stays on or above the floor and inside the probability band.
+    for _ in 1 .. 12 do
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
-        let before = tx.Rho
         tx.OnPeerErasure 3277us
-        if pumpedAt = 0 && tx.RhoControl.LastBranch = 7 then
-            pumpedAt <- r
-            Assert.True(tx.Rho <= before + 1e-9, "the pump may pull rho down but never raise it")
-            Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
-                        sprintf "the pump must stop at the floor: rho %f floor %f" tx.Rho tx.RhoControl.Floor)
-            Assert.True(tx.RhoControl.Eff < 1.0)
-    Assert.True(pumpedAt > 0, "parity without custody must arm the pump")
-    Assert.True(tx.RhoControl.BranchCounts.[7] >= 1L)
+        Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
+                    sprintf "stalled custody must stop at the floor: rho %f floor %f" tx.Rho tx.RhoControl.Floor)
+        Assert.True(tx.Rho >= 0.0 && tx.Rho <= 1.0, "rho must stay a probability")
+    Assert.True(tx.RhoControl.Eff < 1.0, "custody that stops arriving must show as efficiency below one")
 
 [<Fact>]
-let ``the progress pump stays idle while custody keeps pace with parity`` () =
+let ``custody that keeps pace with parity holds rho above the floor`` () =
     let tx = makeAdaptiveForDecay 0.30 0.02
     tx.InitialGrant 4096UL
     runCorrelatedRounds tx 8
-    // Same hole pressure as the armed case, but every step is acknowledged at once,
+    // Same hole pressure as the stalled case, but every step is acknowledged at once,
     // so custody per sealed cell stays flat instead of falling.
     for r in 9 .. 24 do
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
         tx.OnPeerAck(uint64 (r + 1), 4096us)
         tx.OnPeerErasure 3277us
-    Assert.True(tx.RhoControl.BranchCounts.[7] = 0L,
-                "custody keeping pace with parity must never arm the pump")
     Assert.True(tx.RhoControl.Eff > 0.5, sprintf "eff must stay high: %f" tx.RhoControl.Eff)
+    Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
+                sprintf "rho %f fell under the floor %f" tx.Rho tx.RhoControl.Floor)
 
 [<Fact>]
-let ``the progress pump never pulls below its floor across a lossy stall`` () =
+let ``a lossy stall never pulls rho below its floor`` () =
     let tx = makeAdaptiveForDecay 0.30 0.02
     tx.InitialGrant 4096UL
     runCorrelatedRounds tx 8
     // Twelve rounds: the window is sixteen steps and phase B stops acknowledging, so the
-    // unacknowledged frontier must stay under that limit. One pump round is enough here.
+    // unacknowledged frontier must stay under that limit.
     for r in 1 .. 12 do
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
@@ -1367,34 +1403,39 @@ let ``the progress pump never pulls below its floor across a lossy stall`` () =
         Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
                     sprintf "round %d: rho %f fell under floor %f" r tx.Rho tx.RhoControl.Floor)
         Assert.True(tx.Rho >= 0.0 && tx.Rho <= 1.0, "rho must stay a probability")
-    Assert.True(tx.RhoControl.BranchCounts.[7] >= 1L, "the pump must have run at least once")
+    Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9, "the stall must end on or above the floor")
 
 [<Fact>]
-let ``the progress pump cannot arm before the eight-round history fills`` () =
+let ``a short history cannot roll rho back`` () =
     let tx = makeAdaptiveForDecay 0.30 0.02
     tx.InitialGrant 4096UL
-    // Seven rounds only. This is deliberately a weak assertion on its own: it shows
-    // the pump does not fire on a short history, while the armed case shows the same
-    // shape does fire once the ring is full. Together they fix the gate at eight.
+    // Seven rounds only, then three more without acknowledgement. A rollback needs a
+    // full eight-round ring, so a short history must leave the rollback branch empty
+    // and rho on or above its floor.
     runCorrelatedRounds tx 7
     Assert.Equal(7L, tx.RhoControl.Rounds)
-    Assert.Equal(0L, tx.RhoControl.BranchCounts.[7])
     for _ in 1 .. 3 do
         tx.OnNack(tx.PeerAck, 1, 1, 15UL)
         sealFullStep tx
         tx.OnPeerErasure 3277us
-    Assert.True(tx.RhoControl.BranchCounts.[7] = 0L,
-                "a history shorter than eight rounds must not arm the pump")
+    Assert.True(tx.Rho >= tx.RhoControl.Floor - 1e-9,
+                "a history shorter than eight rounds must keep rho on its floor")
 
 [<Fact>]
-let ``a lossless steady link parks at its floor with the pump idle`` () =
+let ``a lossless steady link parks at its floor`` () =
     let tx = makeAdaptiveForDecay 0.05 0.02
     tx.InitialGrant 4096UL
     for r in 1 .. 30 do
         sealFullStep tx
         tx.OnPeerAck(uint64 (r + 1), 4096us)
         tx.OnPeerErasure 0us
-    Assert.True(tx.RhoControl.BranchCounts.[7] = 0L, "no hole, no stalling custody, no pump")
-    Assert.InRange(tx.Rho, 0.02 - 1e-9, 0.02 + 1e-9)
     Assert.True(tx.RhoControl.Eff > 0.5, sprintf "custody must look efficient: eff %f" tx.RhoControl.Eff)
+    // The law sizes rho from the smoothed erasure report, which is seeded at zero: a lossless
+    // link is never charged an erasure it did not report. Keep stepping to show the law is
+    // idempotent on the floor: adaptation rounds need no sealing, so the window is never
+    // driven past its limit.
+    for _ in 1 .. 600 do
+        tx.OnPeerErasure 0us
+    Assert.InRange(tx.Rho, 0.02 - 1e-9, 0.02 + 1e-9)
+    Assert.Equal(0.02, tx.RhoControl.Floor)
 

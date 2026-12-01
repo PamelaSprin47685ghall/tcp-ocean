@@ -45,6 +45,48 @@ let private setupWithCapacity capacity =
 
 let private setup () = setupWithCapacity 16
 
+/// Time of the first hole NACK, in whole ms, after steps 0 and 1 are both seen but step 0
+/// is missing slots 1..3. The clock is walked forward one ms at a time so the observed
+/// instant is the gap tracker's reorder tolerance, not a sampling artefact.
+let private firstHoleNackMs (minRttNs: int64) =
+    let _, rx, _, _, _ = setup ()
+    rx.SetMinRttNs minRttNs
+    let start = 1_000_000_000L
+    let payload = Array.zeroCreate<byte> 1024
+    rx.OnCoded(WindowBridge.sourceMeta 0UL 0 4, ReadOnlySpan payload, 0us, start)
+    rx.OnCoded(WindowBridge.sourceMeta 1UL 0 4, ReadOnlySpan payload, 0us, start)
+    let mutable first = -1L
+    let mutable ms = 0L
+    while first < 0L && ms <= 1500L do
+        let mutable span, deficit = 0, 0
+        if rx.TryNack(start + ms * 1_000_000L, &span, &deficit) then first <- ms
+        ms <- ms + 1L
+    first
+
+[<Fact>]
+let ``injected minRtt widens the hole reorder tolerance`` () =
+    // Without a sample the tolerance floor is 90 ms; a 600 ms carrier raises it to
+    // 0.5 * 600 = 300 ms, so the first NACK must arrive strictly later.
+    let floorTol = firstHoleNackMs 0L
+    let carrierTol = firstHoleNackMs 600_000_000L
+    Assert.True(floorTol >= 0L)
+    Assert.True(carrierTol >= 0L)
+    Assert.True(
+        carrierTol > floorTol,
+        sprintf "a 600 ms carrier must NACK later than the 90 ms floor: floor=%dms carrier=%dms" floorTol carrierTol)
+
+[<Fact>]
+let ``an oversized minRtt sample saturates at the deadline ceiling`` () =
+    // The transmit half reports Int64.MaxValue before its first clean sample. That value
+    // must saturate to the 800 ms ceiling (whose 1.5x product is exactly the 1.2 s erasure
+    // cap) rather than overflow 3 * minRttNs, and it must behave exactly like 800 ms.
+    let sentinel = firstHoleNackMs Int64.MaxValue
+    let saturated = firstHoleNackMs 800_000_000L
+    Assert.Equal(saturated, sentinel)
+    Assert.True(
+        sentinel >= 0L && sentinel <= 1200L,
+        sprintf "reorder tolerance must stay inside the 1.2 s ceiling: %dms" sentinel)
+
 let private append (tx: TxHalf) (offset: int) (flags: StreamFlags) value =
     let mutable dst = Span<byte>.Empty
     Assert.True(tx.TryBeginSource(&dst))

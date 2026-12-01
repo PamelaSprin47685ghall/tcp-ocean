@@ -87,6 +87,51 @@ let ``pending window NACK follows receive progress before rendering`` (closeLast
         Assert.True(head.TLo + uint64 head.Span <= head.THi + 1UL)
 
 [<Fact>]
+let ``non-WIN_ACK frames cannot step the window control law faster than the WIN_ACK cadence`` () =
+    // A bulk data rate delivers thousands of cells per second. The window control law must
+    // step on the peer's periodic report, not on every arriving cell: stepping per cell
+    // collapses its eight-round history and cooldown into a few milliseconds, and the header
+    // mean would overwrite the authoritative WIN_ACK p95 tail.
+    let config = { SessionConfig.defaults with FecAdaptive = true }
+    let pair = Pair(config, 1, 0.0, 741, window = true)
+    let sender, receiver = pair.Client, pair.Server
+    let frame = Array.zeroCreate<byte> sender.FrameLength
+    let symbol = sender.SymbolSize
+    let send (step: int) (slot: int) =
+        Array.Clear frame
+        let meta = Tbt.Session.WindowBridge.sourceMeta (uint64 step) slot 2
+        Tbt.Wire.FrameMath.writeChunkHeader symbol (Span frame)
+        Tbt.Wire.Meta.write meta (Span(frame, Layout.MetaOffset, Layout.MetaLength))
+        let offset = step * 2 + slot
+        let flags = if offset = 0 then StreamFlags.Open else StreamFlags.None
+        Tbt.Wire.SourceEnvelope.write
+            { RealLength = 1; FlowSlot = 0uy; Flags = flags; FlowGeneration = 1u
+              StreamOffset = uint64 offset }
+            (Span(frame, Layout.SymbolOffset, symbol))
+        frame.[Layout.SymbolOffset + Layout.EnvelopeLength] <- byte (offset + 1)
+        frame.[frame.Length - 2] <- 13uy
+        frame.[frame.Length - 1] <- 10uy
+        sender.Tx.Seal(Span frame, 0us)
+        Assert.NotEqual(UInt64.MaxValue, receiver.OnFrame(0us, Span frame))
+
+    let rounds () = receiver.Tx.RhoControl.Rounds
+    let start = rounds ()
+    // Five cells at one virtual instant admit at most the single fallback observation.
+    for step in 0 .. 4 do
+        send step 0
+    let burst = rounds () - start
+    Assert.True(burst <= 1L, sprintf "five cells stepped the law %d times at one instant" burst)
+    let afterBurst = rounds ()
+    // Still inside the period: not one more.
+    send 5 0
+    send 5 1
+    Assert.Equal(afterBurst, rounds ())
+    // One WIN_ACK period later the fallback admits exactly one more observation.
+    pair.Clock.Now <- pair.Clock.Now + 10_000_000L
+    send 6 0
+    Assert.Equal(afterBurst + 1L, rounds ())
+
+[<Fact>]
 let ``authenticated WIN_ACK counts matching mean and percentile as one observation`` () =
     // Compare the real receive path to one complete observation on an identical controller.
     let config = { SessionConfig.defaults with FecAdaptive = true }

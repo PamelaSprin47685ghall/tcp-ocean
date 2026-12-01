@@ -30,12 +30,19 @@ type IPath =
     abstract Watch: poller: Poller * sending: bool -> unit
     /// Take what the last wait reported; whole frames go to the owner.
     abstract Receive: poller: Poller -> unit
-    /// Kernel unsent bytes for two-pass gating (spec 3.14): 0 = empty, -1 = unknown.
-    /// TUN paths report 0 so the first pass keeps the existing send checks.
+    /// Unsent bytes for two-pass gating (spec 3.14): 0 = empty, -1 = unknown. This is the
+    /// path's whole backlog, so a carrier with a user-space ring must count that ring as
+    /// well as the kernel queue; a path that keeps at most one frame in flight is already
+    /// complete while that frame is idle. TUN paths report 0 so the first pass keeps the
+    /// existing send checks.
     abstract UnsentBytes: int
-    /// True when TryBeginFrame would take a frame now, judged without side effects. A
-    /// caller must ask this before admitting a path: admitting and then failing began
-    /// beginfail at 97 % of gate1 on a live 5 %-loss run and crowded out healthy carriers.
+    /// Write admission, asked before a frame is offered. `false` guarantees that
+    /// `TryBeginFrame` refuses it now; a caller never admits a path and fails afterwards,
+    /// which began beginfail at 97 % of gate1 on a live 5 %-loss run and crowded out healthy
+    /// carriers. It covers the path's own resources only, derived from `WriteGate.canBegin`
+    /// alongside `TryBeginFrame` so the two cannot drift apart. The per-path queue ceiling
+    /// belongs to the carrier, which applies it once through `UnsentBytes` and
+    /// `WriteGate.admitAgainst` / `WriteGate.admitFirst`; a path must not duplicate it.
     abstract CanBeginFrame: bool
     /// The frame area of the next send, when the path takes one more frame now.
     abstract TryBeginFrame: frame: byref<Span<byte>> -> bool

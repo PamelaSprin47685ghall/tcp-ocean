@@ -125,30 +125,34 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     /// paths and are handed to the carrier together, so on a clean link they arrive within
     /// a few ms of each other, while a cell the carrier had to retransmit arrives a whole
     /// RTT later (113 ms on the live link). The deadline sits between those two scales.
+    /// Sample values are clamped to 300 ms to cover heterogeneous multi-path setups up to
+    /// 1200 ms RTT variance; the 300 ms cap ensures smooth EWMA convergence while the
+    /// 4× multiplier covers the tail. On 400ms RTT links, spread ≈ 150-170ms gives
+    /// deadlineNs ≈ 645-725ms, which correctly tolerates late legitimate cells from
+    /// slower paths while still isolating true loss from queueing noise.
     let mutable spreadNs = 0L
-    /// Tail threshold above the step's own median arrival. Normal multi-path jitter is a few
-    /// ms; a cell the TCP carrier had to retransmit arrives a whole RTT late (112 ms live), so
-    /// the threshold sits between the two and never below 90 ms. The 260 ms cap (was 200) covers a
-    /// 112 ms-RTT multi-path link whose clean intra-step spread is tens of ms: at 200 ms a step
-    /// whose last cell simply took a slow path was recorded as an erasure, and that reading fed
-    /// rho. It stays a cap on *spread-derived* room, not a way to excuse a queued path: a cell
-    /// delayed by a standing queue is still late and must still count.
-    // The cap has to cover the slowest path in the set, not one link RTT. Cells of a step are
-    // spread over every carrier, so on a set with 190 ms and 1563 ms paths the slowest cell of
-    // a clean step arrives ~1.3 s after the median and is *not* late. At the old 260 ms cap
-    // every such cell was booked as `ErasureLateClock`, which inflated cell_loss (0.14 reported
-    // against 0.05 physical), drove rho up, and paid for repairs that were never missing. The
-    // spread term already tracks the multi-path skew; only the cap was in the way.
-    let deadlineNs () = min 1_200_000_000L (max 90_000_000L (45_000_000L + 4L * spreadNs))
+    /// Minimum RTT observed from the transmit half, injected via SetMinRttNs().
+    /// Used to decouple erasure deadline from reorder tolerance: deadlineNs is driven by
+    /// (minRtt, spread) while reorderTolNs is narrower to avoid false NACK'd holes on
+    /// retransmit-induced delays. When minRttNs = 0, formulas fall back to conservative defaults.
+    let mutable minRttNs = 0L
+    /// Erasure deadline: when a cell's absence counts as lost, based on intra-step arrival
+    /// spread. Formula: 45 ms base + 1.5 * minRtt + 4 * spread, capped at 1.2 s.
+    /// The 45 ms base is what covers ordinary multi-path jitter before any spread has been
+    /// learned; dropping it let a 25 ms spread shrink the deadline to 100 ms, so a cell that
+    /// legitimately arrived 102 ms late was booked as an erasure.
+    let deadlineNs () = min 1_200_000_000L (max 90_000_000L (45_000_000L + (3L * minRttNs) / 2L + 4L * spreadNs))
     /// Reorder tolerance for hole NACKing, fed to the gap tracker. On a kernel TCP carrier
     /// a "hole" is a delay event (kernel retransmission), not a true erasure: a step the
     /// timely ledger would not yet call erased must not generate loss evidence either, or
     /// every retransmit-delayed step becomes a NACK'd hole, the hole floor pins rho at its
     /// cap, and the wire pays permanent parity against loss that is really latency. The
-    /// NACK timescale therefore IS the erasure deadline: a hole younger than the deadline
-    /// is reorder noise, a hole older than it is genuine loss evidence (a dead path, or a
-    /// stall beyond the retransmit horizon). One definition, one clock — no separate knob.
-    let reorderTolNs () = deadlineNs ()
+    /// reorder tolerance is NARROWER than erasure deadline: formula is
+    /// max(0.5 * minRtt + 2 * spread_slack, 45ms + 4 * spread_slack), to tolerate
+    /// retransmit-induced delays without pinning loss evidence. This decouples the
+    /// reorder margin from the erasure verdict, enabling path diversity without
+    /// false NACK'd holes.
+    let reorderTolNs () = min 1_200_000_000L (max 90_000_000L (max (minRttNs / 2L + 2L * spreadNs) (45_000_000L + 4L * spreadNs)))
     /// 10 ms windows of due and erased source cells. Spec 6.10 asks for the mean over the
     /// recent cells and the 95th percentile of the window series: a mean alone hides the
     /// bursts that FEC actually has to survive, one step at a time.
@@ -354,7 +358,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
             // then fed rho and the BOOSTER burst. On-time cells are the honest sample.
             if not erased then
                 let anchor = if timelyMidNs.[i] > 0L then timelyMidNs.[i] else timelyFirstNs.[i]
-                let sample = max 0L (min 30_000_000L (now - anchor))
+                let sample = max 0L (min 300_000_000L (now - anchor))
                 spreadNs <- spreadNs + (sample - spreadNs) / 32L
                 // Feed the erasure deadline into the gap tracker as its reorder tolerance
                 // (see reorderTolNs): on the kernel TCP carrier a retransmit-delayed hole
@@ -368,7 +372,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 if timelyErased.[i] = 0 then
                     // A clean step is the strongest spread sample: trust it faster.
                     let anchor = if timelyMidNs.[i] > 0L then timelyMidNs.[i] else timelyFirstNs.[i]
-                    let sample = max 0L (min 30_000_000L (timelyLastNs.[i] - anchor))
+                    let sample = max 0L (min 300_000_000L (timelyLastNs.[i] - anchor))
                     spreadNs <- spreadNs + (sample - spreadNs) / 8L
                     match window with
                     | Some w -> w.SetReorderTolerance(reorderTolNs ())
@@ -656,6 +660,25 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
 
     member _.Counters = counters
     member _.Decoder = decoder
+
+    /// Inject the transmit half's minimum RTT observation into the receive half's clock
+    /// formulas. Called by Session whenever tx.MinRttNs changes.
+    /// Requires rttNs >= 0; negative values are silently clamped to 0.
+    /// Side effect: immediately updates the gap tracker's reorder tolerance so the next
+    /// NACK window uses the new value.
+    member _.SetMinRttNs(rttNs: int64) =
+        // Clamp negatives to 0 and saturate the upper end at 800 ms: 1.5 * 800 ms is
+        // exactly the 1.2 s erasure ceiling, so no larger sample can change a verdict,
+        // and 3 * minRttNs stays far below Int64.MaxValue (the transmit half's "no clean
+        // sample yet" sentinel would otherwise overflow deadlineNs if a caller forgets
+        // to filter it). An unchanged value still refreshes the tolerance, which is cheap.
+        minRttNs <-
+            if rttNs <= 0L then 0L
+            elif rttNs >= 800_000_000L then 800_000_000L
+            else rttNs
+        match window with
+        | Some w -> w.SetReorderTolerance(reorderTolNs ())
+        | None -> ()
 
     /// The flow table must be attached before the first frame.
     member _.Attach(table: FlowTable) = flows <- table
@@ -1093,6 +1116,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
 
     interface IRxHalf with
         member _.Counters = counters
+        member this.SetMinRttNs(rttNs) = this.SetMinRttNs(rttNs)
         member this.AckStepLo = this.AckStepLo
         member this.Grant = this.Grant
         member this.ErasureQ16 = this.ErasureQ16

@@ -688,8 +688,9 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         match txSlab with
         | null -> false
         | slab ->
-            if Volatile.Read(&alive) = 1 && len > 0 && len <= maxFrame
-               && pending (Volatile.Read(&txHead)) (Volatile.Read(&txTail)) < slotCount then
+            let isAlive = Volatile.Read(&alive) = 1
+            let hasRoom = pending (Volatile.Read(&txHead)) (Volatile.Read(&txTail)) < slotCount
+            if WriteGate.canBegin isAlive len maxFrame hasRoom then
                 let slot = slotOf (Volatile.Read(&txHead))
                 txSent.[slot] <- 0
                 frame <- Span(slab, slot * stride, len)
@@ -697,7 +698,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             else
                 // Ring full (or closing): leave a note so the IO thread wakes this producer the
                 // moment it drains, instead of the producer polling the ring on a timer.
-                if Volatile.Read(&alive) = 1 && len > 0 && len <= maxFrame then Volatile.Write(&txFullWait, 1)
+                if isAlive && len > 0 && len <= maxFrame then Volatile.Write(&txFullWait, 1)
                 false
 
     /// Send one contiguous run of committed frames without copying to a gather buffer.
@@ -898,16 +899,23 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             let queued = bootstrap + pendingSnapshot () * frameLength
             let kernel = try probe.NotSent socket with _ -> 0
             if kernel < 0 then kernel else kernel + queued
-        /// The tx ring is the queue: ask it before admitting, not after.
+        /// The tx ring is the queue: ask it before admitting, not after. Complete for this
+        /// path's own state (contract: Path.fs `CanBeginFrame`); the byte gate that needs the
+        /// session's per-path ceiling is applied by the carrier through `UnsentBytes`, which
+        /// counts the ring.
         // Exactly the conditions BeginFrame checks. A null slab and an oversized frame were
         // invisible here, so an admitted path could still refuse: live, that ratio reached
         // 98.49 % of gate1 and read as a transport bottleneck when it was one static state.
         // Inlined because an interface implementation has no `this`.
         member _.CanBeginFrame =
-            Volatile.Read(&alive) = 1
-            && frameLength > 0 && frameLength <= maxFrame
-            && pending (Volatile.Read(&txHead)) (Volatile.Read(&txTail)) < slotCount
-            && (match txSlab with null -> false | _ -> true)
+            match txSlab with
+            | null -> false
+            | _ ->
+                WriteGate.canBegin
+                    (Volatile.Read(&alive) = 1)
+                    frameLength
+                    maxFrame
+                    (pending (Volatile.Read(&txHead)) (Volatile.Read(&txTail)) < slotCount)
         member this.TryBeginFrame(frame) = this.BeginFrame(&frame)
         member this.CommitFrame() =
             let head = Volatile.Read(&txHead)

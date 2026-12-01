@@ -14,6 +14,7 @@
     <Compile Include="WindowRepairDispatch.fs" />
     <Compile Include="WindowParityDispatch.fs" />
     <Compile Include="WindowTxAdapter.fs" />
+    <Compile Include="WindowRedundancy.fs" />
     <Compile Include="TxHalf.fs" />
     <Compile Include="ParityHold.fs" />
     <Compile Include="RxHalf.fs" />

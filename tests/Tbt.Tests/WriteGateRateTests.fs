@@ -167,3 +167,56 @@ let ``stale rate with no cwnd uses minimum gate limits`` () =
     let struct (first, second) = WriteGate.rateAwareLimits 262144 true false 2_000_000L 0 0u
     Assert.Equal(4096, first)
     Assert.Equal(6144, second)
+
+[<Fact>]
+let ``canBegin admits exactly the sound path resource state`` () =
+    // ready, a positive frame length inside the path maximum, and room. Every carrier's
+    // CanBeginFrame and TryBeginFrame share this predicate, so a false result must be a
+    // promise that the frame start would also refuse.
+    Assert.True(WriteGate.canBegin true 100 1000 true)
+    Assert.False(WriteGate.canBegin false 100 1000 true)
+    Assert.False(WriteGate.canBegin true 0 1000 true)
+    Assert.False(WriteGate.canBegin true (-1) 1000 true)
+    Assert.False(WriteGate.canBegin true 1001 1000 true)
+    Assert.False(WriteGate.canBegin true 100 1000 false)
+    // Boundary: a frame exactly at the path maximum is admitted.
+    Assert.True(WriteGate.canBegin true 1000 1000 true)
+    // A zero maximum cannot admit any non-empty frame.
+    Assert.False(WriteGate.canBegin true 1 0 true)
+
+[<Fact>]
+let ``admitFirst refuses a backed up path and an unavailable probe`` () =
+    Assert.True(WriteGate.admitFirst 4096 0)
+    Assert.True(WriteGate.admitFirst 4096 4096)
+    Assert.False(WriteGate.admitFirst 4096 4097)
+    // A negative probe is not an admitted path: pass 1 needs a real backlog reading.
+    Assert.False(WriteGate.admitFirst 4096 (-1))
+    Assert.True(WriteGate.admitFirst 0 0)
+    Assert.False(WriteGate.admitFirst 0 1)
+
+[<Fact>]
+let ``admitAgainst keeps pass one tight and lets pass two survive a missing probe`` () =
+    // Pass 1 is admitFirst at the caller's own bound.
+    Assert.True(WriteGate.admitAgainst 4096 262144 1 4096)
+    Assert.False(WriteGate.admitAgainst 4096 262144 1 4097)
+    Assert.False(WriteGate.admitAgainst 4096 262144 1 (-1))
+    // Pass 2 admits up to its own bound and reads a negative probe as unknown, not as backlog,
+    // so a platform without SIOCOUTQNSD does not freeze.
+    Assert.True(WriteGate.admitAgainst 4096 262144 2 262144)
+    Assert.False(WriteGate.admitAgainst 4096 262144 2 262145)
+    Assert.True(WriteGate.admitAgainst 4096 262144 2 (-1))
+    // A pass at or below one is pass 1, so it inherits the tight check.
+    Assert.True(WriteGate.admitAgainst 4096 262144 0 4096)
+    Assert.False(WriteGate.admitAgainst 4096 262144 0 262144)
+
+[<Fact>]
+let ``admitsWith and admits are admitAgainst at the product bounds`` () =
+    let bounds = [ (-2); (-1); 0; 1; SocketTuning.GatePass1Limit - 1; SocketTuning.GatePass1Limit; SocketTuning.GatePass1Limit + 1 ]
+    for notSent in bounds do
+        for pass in [ 0; 1; 2; 3 ] do
+            let direct = WriteGate.admitAgainst SocketTuning.GatePass1Limit SocketTuning.GatePass2Limit pass notSent
+            Assert.Equal<bool>(direct, WriteGate.admitsWith SocketTuning.GatePass2Limit pass notSent)
+            Assert.Equal<bool>(direct, WriteGate.admits pass notSent)
+    // Pass 2 at the product bound is the documented default ceiling and one byte past it is not.
+    Assert.True(WriteGate.admits 2 SocketTuning.GatePass2Limit)
+    Assert.False(WriteGate.admits 2 (SocketTuning.GatePass2Limit + 1))

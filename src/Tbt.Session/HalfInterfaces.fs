@@ -30,11 +30,9 @@ type RhoControlSnapshot =
       PreciseLanes: int64
       OtherLanes: int64
       UnknownLanes: int64
-      /// Sustained-queueing discriminator: 0.0 = no queueing evidence, 1.0 = full queueing.
-      /// Computed from consecutive rounds of elevated rttRatio; bursty repair-driven
-      /// inflation does not trigger it. Used to dampen the erasure-driven rho floor.
-      QueueingIndicator: float
-      /// Progress-per-byte efficiency EWMA (W4): custody delta per sealed delta.
+      /// Progress-per-byte efficiency EWMA: custody cells newly acknowledged per sealed
+      /// cell. A diagnostic only — the control law reads the physics of the reported loss,
+      /// never a progress heuristic, so parity is not held hostage to a noisy ratio.
       Eff: float }
 
 /// Contract of the sending half; implementations retain ownership of their state.
@@ -97,6 +95,11 @@ type ITxHalf =
     abstract OnPeerErasure: q16: uint16 * ?q95: uint16 -> unit
     abstract SrttNs: float
     abstract MinRttNs: int64
+    /// Smoothed RTT (ns) of one path, pushed by the carrier each batch. Repair timers
+    /// judge a step by the path that actually carried its copy, not by the session
+    /// minimum: on a heterogeneous set the fastest path's minimum declared a healthy
+    /// copy on a 400 ms path a proven hole long before it could arrive.
+    abstract SetPathRtt: path: uint16 * rttNs: int64 -> unit
     abstract RttSkipped: int64
     abstract RepairRepeats: int64
     abstract RepairWaitNs: float
@@ -205,6 +208,12 @@ type IRxHalf =
     abstract FillDecodedBitmap: unit -> struct (uint64 * uint64 * uint64 * uint64)
     abstract MissingBitmaps: uint64 -> uint64
     abstract StepUndelivered: uint64 * int -> unit
+    /// The sending half's windowed minimum RTT in nanoseconds (Int64.MaxValue before the
+    /// first clean sample). The receiver judges "late" and "out of order" against the path's
+    /// own RTT class, not a fixed constant: on a 400 ms carrier every TCP retransmission
+    /// arrives later than any 30 ms-derived deadline, so a constant deadline reads normal
+    /// arrivals as erasures and inflates the report the sender's parity law consumes.
+    abstract SetMinRttNs: rttNs: int64 -> unit
     abstract Release: unit -> unit
     abstract Open: Span<byte> * uint16 -> Meta voption
     /// Open, also reporting the counter the frame authenticated under. The AEAD nonce carries
