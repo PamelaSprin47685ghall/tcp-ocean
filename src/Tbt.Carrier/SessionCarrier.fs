@@ -1012,9 +1012,17 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 // the session stayed at the unknown sentinel for a whole production run
                 // (`minrtt_ms=-`) and every deadline derived from it sat on its floor.
                 if h.Valid then
+                    // `tcpi_min_rtt` reports UInt32.MaxValue when the kernel holds no sample.
+                    // Taking that at face value injected a 4294-second baseline (seen in
+                    // production as `minrtt_ms=4294967`), which pins every repair deadline at
+                    // its ceiling. Accept a kernel minimum only inside a sane WAN bound, and
+                    // bound the final value too so a bogus RttUs cannot slip through either.
+                    let kernelMinUs =
+                        if h.MinRttUs > 0u && h.MinRttUs <= 60_000_000u then h.MinRttUs else 0u
                     let pathMinNs =
-                        (if h.MinRttUs > 0u then int64 h.MinRttUs else int64 h.RttUs) * 1000L
-                    if pathMinNs > 0L && pathMinNs < batchMinRttNs then batchMinRttNs <- pathMinNs
+                        (if kernelMinUs > 0u then int64 kernelMinUs else int64 h.RttUs) * 1000L
+                    if pathMinNs > 0L && pathMinNs <= 60_000_000_000L && pathMinNs < batchMinRttNs then
+                        batchMinRttNs <- pathMinNs
                 let e = effectiveDeliveryRate h
                 batchRates.[k] <- e
                 if e > 0L then

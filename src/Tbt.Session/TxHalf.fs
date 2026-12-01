@@ -1683,7 +1683,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// own per-path minimum. REPLACE semantics, not a monotone minimum: a route change that
     /// raises the floor must be visible. See `ITxHalf.SetCarrierMinRtt`.
     member _.SetCarrierMinRtt(rttNs: int64) =
-        if rttNs > 0L && rttNs < Int64.MaxValue then carrierMinRttNs <- rttNs
+        // Reject the unknown sentinel AND anything above a 60 s WAN bound: the kernel reports
+        // UInt32.MaxValue for "no minimum RTT sample", and a value taken at face value would
+        // pin every repair deadline at its ceiling. Illegal input must not be representable
+        // as a baseline.
+        if rttNs > 0L && rttNs <= 60_000_000_000L then carrierMinRttNs <- rttNs
 
     interface ITxHalf with
         member this.Rho = this.Rho
