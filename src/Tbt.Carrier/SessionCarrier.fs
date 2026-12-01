@@ -64,10 +64,8 @@ type private PathLiveness =
 /// owner sees them. It is the default path, and every production unit sets no variable.
 ///
 /// `TBTUN_PREOPEN=0|false|off|disabled` turns it off, matching the `TBTUN_ASYNC_MODE`
-/// convention. The older `TBT_NO_PREOPEN` escape hatch (any non-empty value) still turns
-/// it off, so units that already set it keep their behaviour; the positive name wins when
-/// both are set. An empty value counts as unset: the e2e harness forwards variables
-/// unconditionally, and an empty `TBT_NO_PREOPEN` must not silently drop pre-open.
+/// convention. An empty value counts as unset: the e2e harness forwards variables
+/// unconditionally, and an empty value must not silently drop pre-open.
 module private PreOpen =
     /// True only for an explicitly set, explicitly disabling value.
     let private disabled (value: string) =
@@ -76,13 +74,9 @@ module private PreOpen =
         | _ -> false
 
     let isDisabled () =
-        let flag name =
-            Environment.GetEnvironmentVariable name
-            |> Option.ofObj
-            |> Option.filter (fun v -> v.Trim() <> "")
-        match flag "TBTUN_PREOPEN" with
-        | Some value -> disabled value
-        | None -> (flag "TBT_NO_PREOPEN").IsSome
+        match Environment.GetEnvironmentVariable "TBTUN_PREOPEN" with
+        | null -> false
+        | value -> value.Trim() <> "" && disabled value
 
 /// Health and class verdicts for ONE path set, published as one immutable value.
 ///
@@ -615,9 +609,14 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// A rank position is stable for the whole batch because rebuildRanking runs once at
     /// its head, so the frame loop reads a flat array instead of probing a dictionary.
     let mutable batchCredit = Array.zeroCreate<int64> 512
-    /// True once this batch has copied weightedCredits into batchCredit, which is the only
-    /// case in which the tail must copy it back.
-    let mutable creditSnapshotted = false
+    /// "This rank's `batchCredit` entry has been loaded from `weightedCredits` in this batch."
+    ///
+    /// The one fact that keeps the three credit domains from drifting apart. A rank is
+    /// loaded on first *use* — a refill, a bulk pass, the interactive lane, or the spillover
+    /// probe — so the set of ranks that may be read is exactly the set that may be written
+    /// back, and a lane that reaches a rank outside the bulk scan cannot read a stale value
+    /// from an earlier batch or hand one to a different path instance.
+    let mutable batchCreditLoaded = Array.zeroCreate<bool> 512
 
     let prune () =
         // Skip entirely when there is nothing to prune: no snapshot, no loop. (`ToArray` on an
@@ -714,12 +713,26 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             int64 (float h.DeliveryRate * (1.0 - min 1.0 h.RetransRate))
         else 0L
 
-    let refillWeightedCredit (rankPos: int) (frameLength: int) (maxRate: int64) (effectiveRate: int64) : unit =
+    let ensureCredit (link: IPath) (rankPos: int) : int64 =
+        if not batchCreditLoaded.[rankPos] then
+            batchCreditLoaded.[rankPos] <- true
+            let mutable v = 0L
+            batchCredit.[rankPos] <-
+                if weightedCredits.TryGetValue(link, &v) then v else 0L
+        batchCredit.[rankPos]
+
+    /// Spend `frameLength` of this rank's batch credit, never below `floor`. Loading first is
+    /// mandatory: a debit on an unloaded rank would silently start from a stale value.
+    let deductCredit (link: IPath) (rankPos: int) (frameLength: int) (floor: int64) : unit =
+        batchCredit.[rankPos] <- max floor (ensureCredit link rankPos - int64 frameLength)
+
+    let refillWeightedCredit (link: IPath) (rankPos: int) (frameLength: int) (maxRate: int64) (effectiveRate: int64) : unit =
         let rate = if effectiveRate > 0L then effectiveRate else max 1L (maxRate / 64L)
         // A quarter-frame floor lets an idle path earn a frame within four rounds.
         let proportional = int64 (float frameLength * (float (min rate maxRate) / float maxRate))
         let quantum = max (max 1L (int64 frameLength / 4L)) proportional
-        batchCredit.[rankPos] <- min (int64 frameLength * refillCapFrames) (batchCredit.[rankPos] + quantum)
+        let current = ensureCredit link rankPos
+        batchCredit.[rankPos] <- min (int64 frameLength * refillCapFrames) (current + quantum)
 
     /// The one send-and-commit body shared by the pass loop and the spillover probe.
     ///
@@ -815,7 +828,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             // pass loop's gate already proved credit >= fl so it floors at 0; the gate-free
             // spillover probe may borrow exactly one refill quantum. Both share
             // `refillCapFrames`, so the cap and the borrow floor cannot drift apart.
-            if weighted then batchCredit.[rankPos] <- max creditFloor (batchCredit.[rankPos] - int64 fl)
+            if weighted then deductCredit link rankPos fl creditFloor
             framesOut <- framesOut + 1L
             budget <- budget - 1
             progress <- true
@@ -929,14 +942,8 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             healthSkipped <- Array.zeroCreate<bool> grown
             batchRates <- Array.zeroCreate<int64> grown
             batchCredit <- Array.zeroCreate<int64> grown
+            batchCreditLoaded <- Array.zeroCreate<bool> grown
             batchHealth <- Array.create grown Unchecked.defaultof<PathHealth>
-        // `Int32.MinValue` means "not sampled in this batch" and cannot collide with a probe
-        // result (a byte count, or -1 for an error). The whole array is cleared, not the live
-        // prefix: `scanLimit` can grow to `n` in the spillover branch mid-batch.
-        Array.fill beginFailed 0 beginFailed.Length false
-        Array.fill healthSkipped 0 healthSkipped.Length false
-        Array.fill batchNotSent 0 batchNotSent.Length Int32.MinValue
-        Array.fill batchDelta 0 batchDelta.Length 0
         // Rank against one snapshot, then index *that* array. `rankedOrder` holds positions, so
         // reading `paths.[idx]` would apply an old position to a newer array: after a concurrent
         // removal that is an out-of-range read or a different path than the ranking described.
@@ -946,7 +953,16 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         if paths.Count > 0 && (rankVersion <> paths.Version || rankedOrder.Length <> rankSnap.Length) then
             rebuildRanking ()
         let live = rankSnap
-        creditSnapshotted <- false
+        // Clear exactly the domain every reader can index this batch: `scanLimit <= n = live.Length`.
+        // `Int32.MinValue` means "not sampled in this batch" and cannot collide with a probe
+        // result (a byte count, or -1 for an error). Tying the fill length to the same `n` the
+        // rank loops use keeps an off-by-one out of the wipe, and an interactive micro-batch of
+        // two or three frames no longer pays a 512-entry wipe.
+        Array.fill beginFailed 0 live.Length false
+        Array.fill healthSkipped 0 live.Length false
+        Array.fill batchNotSent 0 live.Length Int32.MinValue
+        Array.fill batchDelta 0 live.Length 0
+        Array.fill batchCreditLoaded 0 live.Length false
         // One RTT push per path per batch, never per frame: the sender's repair timers
         // judge a step by the path that carried its copy. PathHealth.RttUs is microseconds.
         let rttPaths = min live.Length rankedOrder.Length
@@ -1081,16 +1097,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 session.Tx.SetCarrierMinRtt batchMinRttNs
                 lastCarrierMinRttNs <- batchMinRttNs
             let weighted = measured >= 2 && maxRate > 0L
-            if weighted && not creditSnapshotted then
-                // Copy the instance-keyed balances into the rank-indexed mirror once.
-                creditSnapshotted <- true
-                for k in 0 .. min scanLimit live.Length - 1 do
-                    let mutable v = 0L
-                    batchCredit.[k] <-
-                        if weightedCredits.TryGetValue(live.[rankedOrder.[k]], &v) then v else 0L
             if weighted then
                 for k in 0 .. scanLimit - 1 do
-                    refillWeightedCredit k fl maxRate batchRates.[k]
+                    refillWeightedCredit live.[rankedOrder.[k]] k fl maxRate batchRates.[k]
             // Phase 0.5: interactive cells take the shallowest path BEFORE the bulk passes run.
             //
             // An interactive cell admitted by the bulk passes lands at the tail of a 32-131 KiB
@@ -1127,7 +1136,10 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     // `pos < 0` short-circuits before the credit read, so no negative index is
                     // ever evaluated. No path inside the ceiling, or none with weighted credit
                     // this round, means stop: the lane must not steal bulk's share.
-                    if pos < 0 || (weighted && batchCredit.[pos] < int64 fl) then
+                    // `pos` may lie beyond the bulk scan: `ensureCredit` loads that rank from the
+                    // path's own instance balance on first touch, so the lane never reads a value
+                    // left by an earlier batch or by a different path in this one.
+                    if pos < 0 || (weighted && ensureCredit live.[rankedOrder.[pos]] pos < int64 fl) then
                         sent <- interCap
                     else
                         let link = live.[rankedOrder.[pos]]
@@ -1139,7 +1151,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                             let uniqueDelta = session.Tx.UniqueRendered - uniqueBefore
                             link.CommitFrame()
                             noteQueued rankedOrder.[pos] fl
-                            if weighted then batchCredit.[pos] <- max 0L (batchCredit.[pos] - int64 fl)
+                            if weighted then deductCredit link pos fl 0L
                             framesOut <- framesOut + 1L
                             budget <- budget - 1
                             progress <- true
@@ -1171,7 +1183,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     let idx = rankedOrder.[rankPos]
                     let link = live.[idx]
                     let tier = pathTiers.[idx]
-                    let credit = if weighted then batchCredit.[rankPos] else 0L
+                    let credit = if weighted then ensureCredit link rankPos else 0L
                     let hasCredit = not weighted || credit >= int64 fl
                     let skipForHealth = tier >= 2 && not allowDegraded && healthSkipBudget > 0
                     if not hasCredit then
@@ -1303,7 +1315,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     if weighted then
                         for k in prevLimit .. n - 1 do
                             let link = live.[rankedOrder.[k]]
-                            refillWeightedCredit k fl maxRate (effectiveDeliveryRate (healthOf link))
+                            refillWeightedCredit link k fl maxRate (effectiveDeliveryRate (healthOf link))
                     expanded <- true
                     overflowInWindow <- true
                     activeTarget <- min n (activeTarget + max 4 (activeTarget / 2))
@@ -1352,12 +1364,11 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             // consecutive passes this batch spends with no frame committed, and reset the
             // moment one does. A counter updated once per batch could never do that.
             zeroSentPasses <- if budget = passBudgetStart then zeroSentPasses + 1 else 0
-        // Copy the per-batch mirror back onto the instance keys. Doing it here, and only
-        // when a snapshot was taken, keeps a batch that never weighted credits from
-        // zeroing balances it did not touch.
-        if creditSnapshotted then
-            let back = min live.Length rankedOrder.Length
-            for k in 0 .. back - 1 do
+        // Copy every loaded rank back onto its instance key. A rank that was never loaded keeps
+        // the balance it had in `weightedCredits`, so a batch that touched two of four paths
+        // cannot overwrite the other two — with a stale value or with zero.
+        for k in 0 .. min live.Length rankedOrder.Length - 1 do
+            if batchCreditLoaded.[k] then
                 weightedCredits.[live.[rankedOrder.[k]]] <- batchCredit.[k]
         // One wake per batch. Frames committed with CommitFrameDeferred are published into
         // their rings but their IO threads were never woken; a per-frame wake cost one

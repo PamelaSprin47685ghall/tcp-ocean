@@ -103,6 +103,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let mutable grantLimit = 0UL
     let mutable erasure = 0.05
     let smallParities = Array.init 17 (fun k -> if k = 0 then 0 else SmallStep.parities k 0.05)
+    /// The erasure value `smallParities` was last rebuilt from. Comparing a new estimate
+    /// against the *previous sample* silenced the rebuild forever: `erasure` moves by at most
+    /// `0.45 * smooth` = 0.007 per report, and the threshold was 0.01, so the table never left
+    /// its construction value — two parities on a lossless link, none on a 25 %-loss one. A
+    /// baseline is the only quantity that can cross the threshold after a slow drift.
+    let mutable smallParitiesErasure = erasure
     let mutable cellsSent = 0L
     let mutable windowParityFrames = 0L
     let mutable windowRepairFrames = 0L
@@ -731,9 +737,73 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.FlushUrgent() =
         if filled > 0 && fillingUrgent then seal filled true |> ignore
 
+    /// Karn RTT sampling shared by both acknowledgement paths.
+    ///
+    /// Only a step that was never repaired measures the path: a sample taken behind a repair
+    /// of *that* step measures the wait, not the path, and would stretch later deadlines. Of
+    /// a jump, use the newest never-repaired step, so a repair of a neighbour does not
+    /// silence sampling globally. The walk is bounded to the sixteen newest steps: a BOOSTER
+    /// covers the newest step and occasionally its neighbour, so a two-step walk skipped
+    /// nearly every ack under four-path bulk; sixteen still cannot reach past a blackout
+    /// (where every step was repaired and the sample would measure the gap).
+    ///
+    /// One implementation for both repair modes. The two branches used to carry this state
+    /// machine twice and had already drifted (one guarded the seal instant, the other the
+    /// sample). `sample > 0L` is the correct guard for both: `sentAt` is stamped after
+    /// `sealAt`, so a non-positive `sample` is a cached-clock artefact, never a path RTT.
+    member private _.SampleKarnRtt(now: int64, ack: uint64) =
+        let mutable tSamp = ack
+        let mutable back = 0
+        let mutable foundClean = false
+        let mutable sealAt = 0L
+        while tSamp > peerAck && back < 16 && not foundClean do
+            tSamp <- tSamp - 1UL
+            back <- back + 1
+            let si = int (tSamp % uint64 lastRepairNs.Length)
+            if lastRepairNs.[si] = 0L then
+                foundClean <- true
+                sealAt <- sealNs.[int (tSamp % uint64 sealNs.Length)]
+        if not foundClean then rttSkipped <- rttSkipped + 1L
+        else
+            let sentAt = firstSendNs.[int (tSamp % uint64 firstSendNs.Length)]
+            let sample = now - (if sentAt > 0L then sentAt else sealAt)
+            if sample <= 0L then
+                // `sentAt` is stamped after `sealAt`, so a non-positive sample is a
+                // cached-clock artefact, never a path RTT.
+                ()
+            else
+                let m = min minCurNs minPrevNs
+                // A step sealed before the handshake finished can be acked tens of seconds
+                // later. That seal-to-ack gap is not a path RTT; taking it as the RFC 6298
+                // seed pinned SRTT and MinRtt at 30 s on the live link and made every
+                // deadline absurd.
+                if m = Int64.MaxValue && sample > 2_000_000_000L then
+                    rttSkipped <- rttSkipped + 1L
+                else
+                    let used = if m = Int64.MaxValue then sample else min sample (3L * m)
+                    // RFC 6298 §2.2: the first clean sample becomes SRTT itself, and half of
+                    // it becomes RTTVAR.
+                    if rttvarNs = 0.0 then
+                        srttNs <- float used
+                        rttvarNs <- float used / 2.0
+                    else
+                        let err = float used - srttNs
+                        rttvarNs <- rttvarNs + (abs err - rttvarNs) / 4.0
+                        srttNs <- srttNs + (float used - srttNs) / 8.0
+                    rotateMin now
+                    if m <> Int64.MaxValue && sample > 3L * m then
+                        // Far above the established minimum: the sender's own queue or a
+                        // stall, not path RTT. Do not raise the windowed minimum, so a
+                        // stretch of queueing samples cannot ratchet it (and the group's
+                        // timers with it).
+                        ()
+                    elif sample < minCurNs then
+                        minCurNs <- sample
+                    clampSrttToObservedMin ()
+
     /// Authenticated meta from the peer: its custody frontier and grant (spec 6.9.2, 6.9.3).
     /// ack beyond our head is invalid and changes nothing.
-    member _.OnPeerAck(ack: uint64, grant: uint16) =
+    member this.OnPeerAck(ack: uint64, grant: uint16) =
         if ack <= encoder.Head then
             if ack > peerAck then
                 // Round-trip estimate from seal to custody of the newest acked step.
@@ -768,107 +838,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                             reoExtraNs <- min (minRtt - minRtt / 4L) (reoExtraNs + minRtt / 4L)
                         boostSentNs.[bi] <- 0L
                         tSp <- tSp + 1UL
-                    let mutable tSamp = ack
-                    let mutable back = 0
-                    let mutable foundClean = false
-                    let mutable sealAt = 0L
-                    while tSamp > peerAck && back < 16 && not foundClean do
-                        tSamp <- tSamp - 1UL
-                        back <- back + 1
-                        let si = int (tSamp % uint64 lastRepairNs.Length)
-                        if lastRepairNs.[si] = 0L then
-                            foundClean <- true
-                            sealAt <- sealNs.[int (tSamp % uint64 sealNs.Length)]
-                    if not foundClean then rttSkipped <- rttSkipped + 1L
-                    elif now - sealAt > 0L then
-                        let sentAt = firstSendNs.[int (tSamp % uint64 firstSendNs.Length)]
-                        let sample = now - (if sentAt > 0L then sentAt else sealAt)
-                        let m = min minCurNs minPrevNs
-                        // A step sealed before the handshake finished can be acked
-                        // tens of seconds later. That seal-to-ack gap is not a path
-                        // RTT; taking it as the RFC 6298 seed pinned SRTT and MinRtt
-                        // at 30 s on the live link and made every deadline absurd.
-                        if m = Int64.MaxValue && sample > 2_000_000_000L then
-                            rttSkipped <- rttSkipped + 1L
-                        else
-                            let used =
-                                if m = Int64.MaxValue then sample
-                                else min sample (3L * m)
-                            // RFC 6298 §2.2: the first clean sample becomes SRTT itself,
-                            // and half of it becomes RTTVAR.
-                            if rttvarNs = 0.0 then
-                                srttNs <- float used
-                                rttvarNs <- float used / 2.0
-                            else
-                                let err = float used - srttNs
-                                rttvarNs <- rttvarNs + (abs err - rttvarNs) / 4.0
-                                srttNs <- srttNs + (float used - srttNs) / 8.0
-                            rotateMin now
-                            if m <> Int64.MaxValue && sample > 3L * m then
-                                // Far above the established minimum: the sender's own
-                                // queue or a stall, not path RTT. Do not raise the
-                                // windowed minimum, so a stretch of queueing samples
-                                // cannot ratchet it (and the group's timers with it).
-                                ()
-                            elif sample < minCurNs then minCurNs <- sample
-                            clampSrttToObservedMin ()
-                else
-                    // Main Karn: only a step that was never repaired measures the
-                    // path. Of a jump, use the newest never-repaired step: a repair
-                    // of a neighbour must not silence sampling globally. Checking
-                    // only ack - 1 did exactly that under four-path bulk, where a
-                    // BOOSTER covers the newest step most of the time and
-                    // rtt_skipped ran at ~95/s while SRTT froze.
-                    let mutable tSamp = ack
-                    let mutable back = 0
-                    let mutable foundClean = false
-                    let mutable sealAt = 0L
-                    // Bound the walk to the sixteen newest steps. A BOOSTER covers the
-                    // newest step and occasionally its neighbour, so a two-step walk
-                    // skipped nearly every ack under four-path bulk. Sixteen steps still
-                    // cannot reach past a blackout (where every step was repaired and
-                    // the sample would measure the gap), but leaves enough room to find
-                    // a clean step when a bulk ack advances many steps at once.
-                    while tSamp > peerAck && back < 16 && not foundClean do
-                        tSamp <- tSamp - 1UL
-                        back <- back + 1
-                        let si = int (tSamp % uint64 lastRepairNs.Length)
-                        if lastRepairNs.[si] = 0L then
-                            foundClean <- true
-                            sealAt <- sealNs.[int (tSamp % uint64 sealNs.Length)]
-                    let newestSeal =
-                        if ack > 0UL then sealNs.[int ((ack - 1UL) % uint64 sealNs.Length)]
-                        else 0L
-                    // Karn over the newest step: only "every step in the walk was
-                    // repaired" makes the ack unusable. Comparing repairNs with the
-                    // newest seal cannot work: a NACK in this same WIN_ACK stamps
-                    // repairNs to now, so that test fires on every ack that also
-                    // reports a hole.
-                    if not foundClean then rttSkipped <- rttSkipped + 1L
-                    else
-                        let sentAt = firstSendNs.[int (tSamp % uint64 firstSendNs.Length)]
-                        let sample = now - (if sentAt > 0L then sentAt else sealAt)
-                        if sample > 0L then
-                            let m = min minCurNs minPrevNs
-                            if m = Int64.MaxValue && sample > 2_000_000_000L then
-                                rttSkipped <- rttSkipped + 1L
-                            else
-                                let used =
-                                    if m = Int64.MaxValue then sample
-                                    else min sample (3L * m)
-                                if rttvarNs = 0.0 then
-                                    srttNs <- float used
-                                    rttvarNs <- float used / 2.0
-                                else
-                                    let err = float used - srttNs
-                                    rttvarNs <- rttvarNs + (abs err - rttvarNs) / 4.0
-                                    srttNs <- srttNs + (float used - srttNs) / 8.0
-                                rotateMin now
-                                if m <> Int64.MaxValue && sample > 3L * m then
-                                    // Same guard as the repair branch above.
-                                    ()
-                                elif sample < minCurNs then minCurNs <- sample
-                                clampSrttToObservedMin ()
+                this.SampleKarnRtt(now, ack)
                 peerAck <- ack
                 if ack > 0UL then peerSeenHi <- max peerSeenHi (ack - 1UL)
                 clampSrttToObservedMin ()
@@ -890,14 +860,16 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.OnPeerErasure(q16: uint16, ?q95: uint16) =
         let mean = float q16 / 65536.0
         let burst = float (defaultArg q95 q16) / 65536.0
-        let before = erasure
         // Refresh the queueing ratio the rho controller reads: a real minRtt sample and a
         // srtt above it mean this direction is queueing behind its own sends.
         let minRtt = baselineMinRttNs ()
         if minRtt <> Int64.MaxValue && minRtt > 0L then
             rttRatio <- srttNs / float minRtt
         adaptRho mean burst
-        if abs (erasure - before) > 0.01 then
+        // Rebuild against the last value the table was built from, not against this report's
+        // previous sample. A slow drift (每步 <= 0.007) can never cross a per-step threshold.
+        if abs (erasure - smallParitiesErasure) > 0.01 then
+            smallParitiesErasure <- erasure
             for k in 1 .. 16 do smallParities.[k] <- SmallStep.parities k erasure
 
     member _.SrttNs =
@@ -953,7 +925,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// The peer's selective ack (spec 6.10): bit j of b0..b3 is step t_lo + 1 + j decoded
     /// on its own. Two uses: never repair a step the peer already has, and read the
     /// frontier's hole off the bitmap instead of waiting a whole round trip for a NACK.
-    member this.OnPeerDecodedBitmap(ackLo: uint64, b0: uint64, b1: uint64, b2: uint64, b3: uint64) =
+    member this.OnPeerDecodedBitmap(ackLo: uint64, b0: uint64, b1: uint64, b2: uint64, b3: uint64, suppressArm: bool) =
         if b0 <> 0UL || b1 <> 0UL || b2 <> 0UL || b3 <> 0UL then
             let mutable highest = 0UL
             let mutable count = 0
@@ -972,9 +944,20 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         count <- count + 1
             // Three decoded steps above the frontier prove the frontier's copies are not
             // merely reordered: later cells already crossed the link and decoded.
-            if not newRepair && count >= 3 && highest >= ackLo + 4UL then
+            //
+            // `suppressArm`: this same WIN_ACK also carries an exact missing-slot mask, and
+            // the caller runs `OnNack` on the very next line. Arming here would ask for the
+            // whole step a moment before the precise mask says which slots are actually
+            // missing. The bitmap evidence above (peerDecoded, CancelStep) is already
+            // recorded, which is all that report legitimately proves.
+            if not suppressArm && not newRepair && count >= 3 && highest >= ackLo + 4UL then
                 if windowMode then this.ArmWindowProvenHole(max peerAck ackLo)
                 else this.ArmProvenHole ackLo
+
+    /// Bitmap-only convenience entry for callers with no NACK on the same report and for
+    /// direct tests: `suppressArm = false`, so the proven-hole path may arm as before.
+    member this.OnPeerDecodedBitmap(ackLo: uint64, b0: uint64, b1: uint64, b2: uint64, b3: uint64) =
+        this.OnPeerDecodedBitmap(ackLo, b0, b1, b2, b3, false)
 
     /// Close a proven frontier hole now instead of after the 1.05 x minRTT NACK timer.
     /// Only when the reorder window since the step's first copy has already passed, so a
@@ -1044,10 +1027,21 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 if r > 0L then r else baselineMinRttNs ()
             let sentAt = firstSendNs.[si]
             let reference = if sentAt > 0L then sentAt else sealNs.[si]
+            // The wait must cover the SLOWEST healthy copy, not the fastest. A step's copy
+            // went out one path of a heterogeneous set; `firstSendRttNs` remembers that path,
+            // but a reordered arrival behind a slower sibling is not proof of loss either.
+            // `ReoWndNs` alone is minRTT/4 — 27 ms at a 109 ms floor — while the observed
+            // spread on the same session was 143 - 109 = 34 ms, so ordinary reordering armed
+            // the fast path. Take the larger of SRTT and the observed minimum, and widen the
+            // slack to at least two RTTVAR so the tail of the arrival distribution is inside
+            // the wait. `ReoWndNs` itself is untouched: `DueAt`, `StepDue` and the session
+            // timers read it, and it is their contract, not this shortcut's.
+            let baseRtt = if minRtt = Int64.MaxValue then Int64.MaxValue else max minRtt (int64 srttNs)
+            let reoSlack = max this.ReoWndNs (int64 (2.0 * rttvarNs))
             let waited =
-                minRtt <> Int64.MaxValue
+                baseRtt <> Int64.MaxValue
                 && reference > 0L
-                && now - reference >= minRtt + int64 this.ReoWndNs
+                && now - reference >= baseRtt + reoSlack
             // At most one bitmap-triggered window repair per step per RTT, mirroring
             // `ArmProvenHole`: the bitmap rides every WIN_ACK (10 ms), so without this
             // the same frontier hole is re-armed on every report. The ledger's own
@@ -1057,9 +1051,43 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 || now - lastRepairNs.[si] >= max 100_000_000L minRtt
             if waited && cooled then
                 let k = encoder.StepUsed t
-                let mask = uint16 ((1u <<< k) - 1u) &&& ~~~peerKnownSlots.[si]
-                if mask <> 0us && not (windowRepairs.TryRequest(t, mask)) then
-                    invalidOp "window repair capacity invariant violated"
+                let known = peerKnownSlots.[si]
+                let mask = uint16 ((1u <<< k) - 1u) &&& ~~~known
+                if mask <> 0us then
+                    if known <> 0us || k <= 2 then
+                        // An exact lane already named the absent slots, or the step is so narrow
+                        // that replaying those slots is cheaper than any equation. Ask for them.
+                        if not (windowRepairs.TryRequest(t, mask)) then
+                            invalidOp "window repair capacity invariant violated"
+                    else
+                        // Nothing on the wire says which slots are missing, so a DATA mask here
+                        // is the whole step: 16 frames of 1415 B for one hole. The POC's
+                        // plausible worst case (eight heterogeneous paths, ordinary reordering)
+                        // measured exactly that — `frames_in` 37 % above the source symbols.
+                        // One fresh parity of the step's window is one frame, and it closes a
+                        // single missing source slot as long as the rest of the window is
+                        // already solved. Its index is spent per window, so a run of such needs
+                        // cannot flood: when the index space is gone the loop falls through to
+                        // the precise mask, which is then correct for a peer that really is
+                        // missing slots (the NACK lane would have said so if it could).
+                        let codec = windowEncoder.Value
+                        let p = codec.NextParityIndex(t / 4UL)
+                        // One parity per step per cooldown, whatever the outcome: the arming
+                        // cooldown bounds the *request*, so a fallback that skipped it would let
+                        // every 10 ms WIN_ACK re-ask for the whole step.
+                        if lastRepairNs.[si] > 0L then repairRepeats <- repairRepeats + 1L
+                        lastRepairNs.[si] <- now
+                        if p >= 0 && repairs.Count < repairCapacity then
+                            repairs.Enqueue
+                                { Kind = CellType.Parity; Step = t; Index = byte p; Span = 0uy; Round = 0uy }
+                        else
+                            // The window has spent its parity indices, or the repair queue is
+                            // full: ask the ledger for the exact missing slots instead. The peer
+                            // really is missing them, so the precise mask is the correct ask.
+                            if not (windowRepairs.TryRequest(t, mask)) then
+                                invalidOp "window repair capacity invariant violated"
+                // k <= 2 with an empty mask is not reachable (mask is over the used slots), so
+                // the fall-through above leaves nothing unasked.
 
     /// Deadline for step t: if a later-sealed step has been seen, wait until
     /// that step's seal + minRTT + reo_wnd (it has already been acknowledged,
@@ -1529,11 +1557,17 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         let codec = windowEncoder.Value
                         let p = codec.NextParityIndex(t / 4UL)
                         if p < 0 then
+                            // The window has spent all of its parity indices: fall back to the
+                            // precise missing slots. The head must leave the queue it CAME from,
+                            // and `repairs` is a real source now that the proven-hole path
+                            // enqueues incremental parities there — popping the bulk queue
+                            // instead would delete an unrelated cell and block this one forever.
                             let si = int (t % uint64 peerKnownSlots.Length)
                             let mask = uint16 ((1u <<< k) - 1u) &&& ~~~peerKnownSlots.[si]
                             if mask <> 0us && not (windowRepairs.TryRequest(t, mask)) then
                                 invalidOp "window repair capacity invariant violated"
-                            if fromOverflow then urgentOverflow.Dequeue() |> ignore
+                            if fromRepairs then repairs.Dequeue() |> ignore
+                            elif fromOverflow then urgentOverflow.Dequeue() |> ignore
                             elif fromUrgent then urgent.Dequeue() |> ignore
                             else queue.Dequeue() |> ignore
                             discardedKnownParity <- mask = 0us
@@ -1551,6 +1585,13 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 if not rendered then
                     if windowRepair then windowRepairs.Complete(false, 0L, 0L) |> ignore
                     if discardedKnownParity then pruneQueueHead ()
+                    elif fromRepairs then
+                        // A queue-borne candidate that cannot render must leave the queue. The
+                        // proven-hole path parks incremental parities here, and their window can
+                        // close before they are rendered; keeping one at the head would make
+                        // `HasCandidate` true forever and spin the session at the timer rate.
+                        repairs.Dequeue() |> ignore
+                        pruneQueueHead ()
                     else done' <- true
                 if rendered && TraceGate.On then
                     let kind =
@@ -1861,7 +1902,8 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         member this.BoostersSent = this.BoostersSent
         member this.SpuriousRepairs = this.SpuriousRepairs
         member this.OnPeerSeen(thi) = this.OnPeerSeen(thi)
-        member this.OnPeerDecodedBitmap(a, b, c, d, e) = this.OnPeerDecodedBitmap(a, b, c, d, e)
+        member this.OnPeerDecodedBitmap(a, b, c, d, e, suppressArm) =
+            this.OnPeerDecodedBitmap(a, b, c, d, e, suppressArm)
         member this.OnNack(t, span, deficit, masks) = this.OnNack(t, span, deficit, masks)
         member this.HeartbeatDue = this.HeartbeatDue
         member this.NextHeartbeatNs = this.NextHeartbeatNs

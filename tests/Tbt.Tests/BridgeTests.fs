@@ -1273,6 +1273,55 @@ let ``write batch keeps equal shares when path rates are unknown`` () =
     Assert.InRange(ratio, 0.8, 1.25)
     bridge.CloseAll()
 
+[<Fact>]
+let ``credit stays per-instance when the active set is narrower than the path count`` () =
+    // `scanLimit` can be smaller than the live path count: the bulk passes then scan one or two
+    // ranks while four paths are joined, and the interactive lane plus the spillover probe reach
+    // rank positions outside that scan. Before every access went through one loader, those sites
+    // read a mirror entry left by an earlier batch and wrote it back onto whichever path sat at
+    // that rank now, so a path could inherit another path's balance.
+    //
+    // The defect has no public accessor, so this test pins the observable consequences: two
+    // consecutive batches of identical shape must both commit frames (a stale zero would stall
+    // one), and the measured rate split must survive a narrow active set.
+    use listener = listen ()
+    let struct (session, bridge) = clientOnBridge ()
+    let struct (app, local) = loopPair listener
+    use app = app
+    Assert.True(bridge.TryAdd local)
+    let slot = bridge.Opened.NextUp -1
+    Assert.Equal(60000, app.Send(Array.create 60000 3uy))
+    drainQueuedUntil session bridge local slot 40
+    Assert.True(session.Tx.Queued >= 40)
+    let carrier = SessionCarrier(session, bridge, minActivePaths = 1)
+    let paths =
+        [| RatePath(0us, 4_000_000L)
+           RatePath(1us, 1_000_000L)
+           RatePath(2us, 200_000L)
+           RatePath(3us, 200_000L) |]
+    for p in paths do carrier.AddPath p
+    let snapshot () = paths |> Array.map (fun p -> p.Frames)
+    for _ in 1 .. 20 do carrier.WriteBatch 256 |> ignore
+    let first = snapshot ()
+    for _ in 1 .. 20 do carrier.WriteBatch 256 |> ignore
+    let second = snapshot ()
+    Assert.True(Array.sum first > 0, "first batch group committed nothing")
+    Assert.True(Array.sum second > 0, "second batch group committed nothing: a rank lost its balance")
+    let fast = first.[0] + second.[0]
+    let slow = first.[1] + second.[1]
+    Assert.True(fast > 0 && slow > 0)
+    // A stale mirror value could starve a rank (a stale zero) or hand it another path's
+    // balance. Both are observable as a joined path that commits nothing, so pin the
+    // per-path property instead of a band on the split: every path must commit on its own
+    // account, and the 4x-faster path must still outcommit the 1x one.
+    for i in 0 .. paths.Length - 1 do
+        Assert.True(
+            first.[i] + second.[i] > 0,
+            sprintf "path %d committed nothing across two identical batch groups" i
+        )
+    Assert.True(fast > slow, sprintf "rate ordering lost: fast=%d slow=%d" fast slow)
+    bridge.CloseAll()
+
 let private longWeightedSessions fastRate slowRate =
     let mutable fastTotal = 0
     let mutable slowTotal = 0

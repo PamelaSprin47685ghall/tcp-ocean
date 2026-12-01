@@ -69,6 +69,67 @@ let ``a queued tail repair does not invalidate a clean RTT sample`` () =
     Assert.False(tx.RepairWaiting)
 
 [<Fact>]
+let ``a repaired step is never sampled by Karn even though the walk finds it`` () =
+    // Karn's rule: a sample behind a repair of *that* step measures the wait, not the path.
+    // With one step sealed and then repaired, every step the walk can see was repaired, so
+    // the ack must be skipped and must not seed MinRtt or SRTT.
+    let tx, _, _ = makeWithClock ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    add tx 9uy
+    tx.Flush()
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    tx.OnNack(0UL, 1, 1, 1UL)
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair)
+    Assert.Equal(0L, tx.RttSkipped)
+    tx.OnPeerAck(1UL, 16us)
+    Assert.True((tx.RttSkipped = 1L), "a repaired step must not measure the path")
+    Assert.Equal(Int64.MaxValue, tx.MinRttNs)
+    Assert.False(tx.HasMinRttNs)
+
+[<Fact>]
+let ``a sample far above the observed minimum is capped at three times it`` () =
+    // 3 x minRtt keeps one queueing stretch (or a stall) from ratcheting SRTT and every
+    // deadline with it. The cap is exact, so the assertion pins a value and not a band.
+    let tx, _, clock = makeWithClock ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let render () =
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    add tx 1uy
+    tx.Flush()
+    render ()
+    clock.Time <- clock.Time + 100_000_000L
+    tx.OnPeerAck(1UL, 16us)
+    Assert.Equal(100_000_000L, tx.MinRttNs)
+    Assert.Equal(100_000_000.0, tx.SrttNs, 3)
+    add tx 2uy
+    tx.Flush()
+    render ()
+    // 400 ms is above the 3 x 100 ms cap, so 300 ms enters RFC 6298 smoothing.
+    clock.Time <- clock.Time + 400_000_000L
+    tx.OnPeerAck(2UL, 16us)
+    Assert.True((tx.MinRttNs = 100_000_000L), "a capped sample must not raise the minimum")
+    Assert.Equal(125_000_000.0, tx.SrttNs, 3)
+
+[<Fact>]
+let ``an ack of a pre-handshake seal cannot seed the minimum`` () =
+    // A step sealed before the handshake finished can be acked seconds later. That gap is
+    // not a path RTT; seeding from it pinned SRTT and MinRtt at 30 s on the live link.
+    let tx, _, clock = makeWithClock ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    add tx 3uy
+    tx.Flush()
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    clock.Time <- clock.Time + 3_000_000_000L
+    tx.OnPeerAck(1UL, 16us)
+    Assert.Equal(1L, tx.RttSkipped)
+    Assert.Equal(Int64.MaxValue, tx.MinRttNs)
+    Assert.False(tx.HasMinRttNs)
+
+[<Fact>]
 let ``a cooling repair is invisible to wait queries but wakes on its own deadline`` () =
     let tx, _, clock = makeWithClock ()
     let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
@@ -1316,8 +1377,13 @@ let ``the default repair clock is srtt`` () =
 /// W1: in window mode a bitmap that proves the frontier is a real hole must arm a
 /// window repair through `windowRepairs` — the same evidence the legacy path uses —
 /// after the reorder wait and no sooner. The window is isolated from the tail timer by
-/// choosing a proof time past minRTT + reo_wnd (about 62.5 ms at a 50 ms RTT) but below
-/// the 200 ms tail floor, so a repair that appears can only be the bitmap fast path.
+/// choosing a proof time past the arrival budget but below the 200 ms tail floor, so a
+/// repair that appears can only be the bitmap fast path.
+///
+/// The arrival budget is `max minRtt srtt + max ReoWndNs (2*rttvar)`: a copy must be
+/// given at least the slowest healthy sibling's round trip, not the fastest path's
+/// minimum. With a 50 ms first sample that is 50 ms + max(12.5, 50) ms = 100 ms, so the
+/// two probes below sit at +140 ms and +150 ms, clear of the boundary by a full buffer.
 [<Fact>]
 let ``a proven frontier hole arms a window repair after the reorder wait`` () =
     let tx, opener, clock = makeWithCapacity 32
@@ -1348,9 +1414,9 @@ let ``a proven frontier hole arms a window repair after the reorder wait`` () =
     // (t = ackLo + 1 + j), so count = 4 and highest = 5 >= ackLo + 4.
     tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
     Assert.False(tx.RepairWaiting, "a proof before the reorder wait must not arm")
-    // 100 ms later: past the reorder wait, below the tail floor. Only the bitmap fast
-    // path can produce the repair that now appears.
-    clock.Time <- clock.Time + 100_000_000L
+    // 150 ms later: past the 100 ms arrival budget, below the 200 ms tail floor. Only the
+    // bitmap fast path can produce the repair that now appears.
+    clock.Time <- clock.Time + 150_000_000L
     tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
     Assert.True(tx.RepairWaiting, "the proven frontier hole must arm a window repair")
     drain () |> ignore
@@ -1600,4 +1666,213 @@ let ``seal width counters report step width and fragmentation rate`` () =
     Assert.Equal(2L, tx.SealedSteps)
     Assert.Equal(1L, tx.SmallSteps)
     Assert.Equal(17L, tx.SealedSources)
+
+// ---- Wave 6D: proven-hole root fixes -----------------------------------------
+//
+// Three defects compounded into a whole-step blind retransmission on a
+// heterogeneous network: the bitmap fast path armed with no per-slot evidence
+// (all 16 slots requested for one hole), the wait undercut ordinary inter-path
+// reordering (minRTT + minRTT/4 against a 34 ms RTT spread), and the same
+// WIN_ACK's exact NACK — which names the holes precisely — was not allowed to
+// stop the arm. The fixes below are the contracts that keep all three shut.
+
+// W2: a full-width (k = 16) step with no precise lane evidence and a genuine
+// hole must NOT be replayed as 16 DATA cells. One fresh window parity closes a
+// single unknown missing slot, and the arming cooldown stops 10 ms WIN_ACKs
+// from re-arming the same hole.
+[<Fact>]
+let ``an unknown-mask full-step hole arms one incremental parity not sixteen data cells`` () =
+    let tx, opener, clock = makeWithCapacity 32
+    tx.InitialGrant 8192UL
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let drain () =
+        let cells = ResizeArray<struct (int * int)>()
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+            let meta, _ = openFrame opener frame
+            cells.Add(struct (int meta.StepId, int meta.Slot))
+        cells.ToArray()
+    // Establish a 50 ms RTT sample on step 0, then an un-acked full step 1 (k = 16).
+    add tx 0uy
+    tx.Flush ()
+    drain () |> ignore
+    clock.Time <- clock.Time + 50_000_000L
+    tx.OnPeerAck(1UL, 8192us)
+    for i in 0 .. 15 do add tx (byte (i + 2))
+    tx.Flush ()
+    drain () |> ignore
+    // Steps 2..7 so the later bitmap can name decoded steps above the frontier.
+    for s in 2 .. 7 do
+        add tx (byte s)
+        tx.Flush ()
+    drain () |> ignore
+    // A few decoded steps above the frontier: bits j = 2..5 name steps 3..6.
+    // First the arrival budget must elapse (baseRtt + reoSlack = 100 ms here).
+    clock.Time <- clock.Time + 50_000_000L
+    tx.OnPeerDecodedBitmap(1UL, 0b111100UL, 0UL, 0UL, 0UL)
+    Assert.False(tx.RepairWaiting, "reordering inside the arrival budget must not arm anything")
+    // 60 ms later: past the 100 ms budget, still well below the 200 ms tail floor so the
+    // tail-repair path in `Prepare` cannot claim the single active ledger slot first.
+    clock.Time <- clock.Time + 60_000_000L
+    tx.OnPeerDecodedBitmap(1UL, 0b111100UL, 0UL, 0UL, 0UL)
+    Assert.True(tx.RepairWaiting, "past the budget the hole must arm")
+    let wp0 = tx.WindowParityFrames
+    let cells =
+        let acc = ResizeArray<struct (int * int * byte)>()
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+            let meta, _ = openFrame opener frame
+            acc.Add(struct (int meta.StepId, int meta.Slot, byte meta.Type))
+        acc.ToArray()
+    let parities = cells |> Array.filter (fun struct (_, _, ty) -> ty = byte CellType.Parity)
+    let dataCells = cells |> Array.filter (fun struct (_, _, ty) -> ty = byte CellType.Data)
+    // The whole fix: one parity frame, not sixteen DATA cells. A parity frame carries the
+    // window origin in `StepId` (WindowBridge.parityMeta), so discriminate on the cell type,
+    // which is exact, instead of on the step number.
+    Assert.Equal(1, parities.Length)
+    Assert.Equal(0, dataCells.Length)
+    Assert.Equal(1, cells.Length)
+    Assert.True(tx.LastRenderedWasRepair, "the incremental parity is a solicited repair")
+    Assert.Equal<int64>(0L, tx.WindowRepairFrames)
+    Assert.True(tx.WindowParityFrames = wp0 + 1L, "exactly one window parity must be sent")
+    Assert.False(tx.RepairWaiting, "one render must not leave a repair pending")
+
+// W3: the arrival budget is driven by the slowest healthy sibling, not the
+// fastest path's minimum. Between minRTT + ReoWndNs and max(minRtt, srtt) +
+// max(ReoWndNs, 2·rttvar) a healthy copy on a slower path is still arriving and
+// nothing may arm.
+[<Fact>]
+let ``a heterogeneous-path copy is not declared lost inside its arrival budget`` () =
+    let tx, _, clock = makeWithCapacity 32
+    tx.InitialGrant 8192UL
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let drain () =
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+    add tx 0uy
+    tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 50_000_000L
+    tx.OnPeerAck(1UL, 8192us)
+    // Two more samples raise srtt to 100 ms while minRtt stays at 50 ms; rttvar
+    // follows at |100 - 50| / 2 = 25 ms.
+    add tx 9uy
+    tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 100_000_000L
+    tx.OnPeerAck(2UL, 8192us)
+    // Frontier is step 2 (peerAck = 2 after the second ack).
+    for i in 0 .. 3 do add tx (byte (20 + i))
+    tx.Flush ()
+    drain ()
+    // Steps 3..8 so the bitmap can name decoded steps above the frontier.
+    for s in 3 .. 8 do
+        add tx (byte s)
+        tx.Flush ()
+    drain ()
+    // decoded steps 3..6, arm threshold: count >= 3 and highest >= ackLo + 4.
+    let baseRtt = max (tx.MinRttNs) (int64 tx.SrttNs)
+    let slack = max tx.ReoWndNs (int64 (2.0 * tx.RttVarNs))
+    let budget = baseRtt + slack
+    Assert.True(tx.MinRttNs < int64 tx.SrttNs, "setup must separate minRtt from srtt")
+    clock.Time <- clock.Time + (budget / 2L)
+    tx.OnPeerDecodedBitmap(2UL, 0b11110UL, 0UL, 0UL, 0UL)
+    Assert.False(tx.RepairWaiting, "a proof inside the slowest-sibling budget must not arm")
+    clock.Time <- clock.Time + budget
+    tx.OnPeerDecodedBitmap(2UL, 0b11110UL, 0UL, 0UL, 0UL)
+    Assert.True(tx.RepairWaiting, "past the slowest-sibling budget the hole arms")
+
+// W4: a WIN_ACK that carries both a decoded bitmap AND an exact NACK lanes mask
+// must not arm the whole step. The bitmap evidence is recorded (peerDecoded), but
+// the NACK names the one missing slot and `OnNack` alone asks for it.
+[<Fact>]
+let ``a bitmap plus exact NACK in one WIN_ACK repairs only the named slot`` () =
+    let tx, _, clock = makeWithCapacity 32
+    tx.InitialGrant 8192UL
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let drain () =
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+    add tx 0uy
+    tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 50_000_000L
+    tx.OnPeerAck(1UL, 8192us)
+    // A narrow step (k = 4): With a precise lane the known-mask is nonempty and
+    // only the named missing slot is asked for.
+    for i in 0 .. 3 do add tx (byte (i + 5))
+    tx.Flush ()
+    drain ()
+    // Steps 2..7 so the bitmap below has real steps to name.
+    for s in 2 .. 7 do
+        add tx (byte s)
+        tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 150_000_000L
+    // Bitmap proves the hole (bits j = 2..5 name steps 3..6). suppressArm must
+    // hold the whole-step arm, so the NACK that follows is the only thing armed.
+    tx.OnPeerDecodedBitmap(1UL, 0b111100UL, 0UL, 0UL, 0UL, true)
+    Assert.False(tx.RepairWaiting, "an exact NACK in the same report makes the bitmap arm refuse")
+    // Now the NACK itself: one precise missing slot.
+    let wp0 = tx.WindowParityFrames
+    let wr0 = tx.WindowRepairFrames
+    tx.OnNack(1UL, 1, 1, 1UL)
+    Assert.True(tx.RepairWaiting, "the exact lane must become one precise repair")
+    drain ()
+    Assert.Equal<int64>(1L, tx.WindowRepairFrames - wr0)
+    Assert.Equal<int64>(0L, tx.WindowParityFrames - wp0)
+
+// W5: the same report WITHOUT suppressArm (the bare 5-arg overload) must still
+// show the old behaviour — it arms. This keeps the suppression explicit instead
+// of changing the meaning of the existing call.
+[<Fact>]
+let ``a bare bitmap still arms while a suppressed one does not`` () =
+    let tx, _, clock = makeWithCapacity 32
+    tx.InitialGrant 8192UL
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    let drain () =
+        while tx.HasCandidate do
+            Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 8192us, 0us))
+    add tx 0uy
+    tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 50_000_000L
+    tx.OnPeerAck(1UL, 8192us)
+    for s in 1 .. 6 do
+        add tx (byte s)
+        tx.Flush ()
+    drain ()
+    clock.Time <- clock.Time + 150_000_000L
+    tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL, true)
+    Assert.False(tx.RepairWaiting, "suppressArm must hold the whole-step arm")
+    tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
+    Assert.True(tx.RepairWaiting, "the bare 5-arg form keeps the arm")
+
+// W6: slow drift in the reported erasure must rebuild the small-step parity
+// table. The old guard compared against the previous sample (change < 0.01
+// forever) so `smallParities` stayed at its 0.05 construction values for the
+// session's life.
+[<Fact>]
+let ``erasure drifting slowly down rebuilds the small-step parity table`` () =
+    let tx, _, _ = makeWithClock ()
+    // Down: 0.05 -> ~0 in small increments, each << 0.01. Under the old guard the
+    // rebuild never fired and a k=1 step still carried `parities 1 0.05 = 2` parities.
+    for _ in 1 .. 600 do
+        tx.OnPeerErasure 0us
+    Assert.Equal(0, SmallStep.parities 1 0.0001)
+    add tx 1uy
+    tx.Flush()
+    let pi = tx.ParityInitial
+    drain tx
+    // rho has decayed to its floor, so a k=1 step carries ceil(rho) = 1 parity at
+    // most; the stale table would have forced 2.
+    Assert.True(tx.ParityInitial - pi <= 1L)
+    // Up: rising erasure must rebuild too, adding parities for the same step width.
+    for _ in 1 .. 120 do
+        tx.OnPeerErasure 16384us
+    add tx 7uy
+    tx.Flush()
+    let pi2 = tx.ParityInitial
+    drain tx
+    Assert.True(tx.ParityInitial - pi2 >= 3L)
 

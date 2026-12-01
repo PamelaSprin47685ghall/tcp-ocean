@@ -148,7 +148,12 @@ type ITxHalf =
     abstract BoostersSent: int64
     abstract SpuriousRepairs: int64
     abstract OnPeerSeen: uint64 -> unit
-    abstract OnPeerDecodedBitmap: uint64 * uint64 * uint64 * uint64 * uint64 -> unit
+    /// `suppressArm` states that the same WIN_ACK also carries an exact missing-slot mask
+    /// (NACK bit 1 with a nonzero span). The decoded-bitmap evidence is still recorded —
+    /// the peer facts it brings are unconditional — but the proven-hole fast path must not
+    /// arm on it: the NACK that follows this call names the holes precisely, and arming here
+    /// would ask for a whole step in the same breath. See `Session.onWinAck`.
+    abstract OnPeerDecodedBitmap: uint64 * uint64 * uint64 * uint64 * uint64 * bool -> unit
     abstract OnNack: tLo: uint64 * span: int * deficit: int * missingMasks: uint64 -> unit
     abstract HeartbeatDue: bool
     abstract NextHeartbeatNs: int64

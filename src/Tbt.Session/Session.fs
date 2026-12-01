@@ -892,7 +892,13 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
                     tx.OnPeerSeen h.THi
                     tx.OnPeerErasure(h.ErasureMeanQ16, q95 = h.ErasureP95Q16)
                     if windowMode then lastErasureFedNs <- clock.NowNs()
-                    tx.OnPeerDecodedBitmap(h.TLo, h.DecodedBitmap0, h.DecodedBitmap1, h.DecodedBitmap2, h.DecodedBitmap3)
+                    // This WIN_ACK may carry an exact missing-slot mask on the next line. When
+                    // it does, the bitmap evidence is still recorded here (the peer facts are
+                    // unconditional) but the proven-hole path must not arm: `OnNack` names the
+                    // holes precisely, and arming in the same breath asked for a whole step.
+                    tx.OnPeerDecodedBitmap(
+                        h.TLo, h.DecodedBitmap0, h.DecodedBitmap1, h.DecodedBitmap2, h.DecodedBitmap3,
+                        h.NackFlags &&& 1uy <> 0uy && h.Span > 0uy)
                     if h.NackFlags &&& 1uy <> 0uy then
                         let masks = if h.NackFlags &&& 2uy <> 0uy then h.MissingMasks else 0UL
                         // Authenticated inbound request, before the transmit half decides:
