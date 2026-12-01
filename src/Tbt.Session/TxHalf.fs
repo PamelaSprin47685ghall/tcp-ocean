@@ -311,10 +311,21 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let urgent = Queue<Candidate>(64)
     static let urgentLimit = 64
     static let reserveSteps = 16UL
+    /// Interactive cells go first for at most this many consecutive renders while a repair
+    /// also waits. Symmetric to RepairSendOrder on the unpaced path: a ping is not held
+    /// behind an unbroken repair stream, and a new-flow burst cannot starve the frontier.
+    static let urgentBeforeRepair = 3
+    let mutable urgentSinceRepair = 0
     let mutable fillingUrgent = false
     let mutable urgentFull = 0L
     let mutable urgentSteps = 0L
     let mutable urgentSources = 0L
+    /// Seals by width: total steps, partial steps, and the sources they carried.
+    /// `sealedSources / sealedSteps` is the mean step width and `smallSteps / sealedSteps`
+    /// the fragmentation rate, so a stats line can name the reason goodput is short.
+    let mutable sealedSteps = 0L
+    let mutable smallSteps = 0L
+    let mutable sealedSources = 0L
     let mutable boostersSent = 0L
     /// Byte-conservation counters: cells the peer_ack passed before a path took them,
     /// and the high-water mark of the cell queues.
@@ -351,8 +362,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let dueQ = PriorityQueue<uint64, int64>()
     /// Steps sealAt as interactive (for the opt-in latency trace).
     let traced: bool[] = Array.zeroCreate capacity
-    /// Bulk-queue steps that hold interactive sources spilled from a full reserve.
-    let spilled: bool[] = Array.zeroCreate capacity
+    /// Interactive steps the full urgent reserve pushed out of `urgent`. They keep their own
+    /// queue so render seats them ahead of bulk without a per-step bitmap lookup, and so
+    /// `InteractiveWaiting` is a queue fact rather than a peek into the bulk head.
+    let urgentOverflow = Queue<Candidate>(64)
     let mutable spillPending = false
     let mutable srttNs = 100_000_000.0
     /// Jacobson/Karels EWMA of |sample − SRTT|; used with SRTT for the repair deadline.
@@ -463,14 +476,19 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         while urgent.TryPeek(&c) && (obsolete c || alreadySent c) do
             if obsolete c then droppedAcked <- droppedAcked + 1L
             urgent.Dequeue() |> ignore
+        while urgentOverflow.TryPeek(&c) && (obsolete c || alreadySent c) do
+            if obsolete c then droppedAcked <- droppedAcked + 1L
+            urgentOverflow.Dequeue() |> ignore
         while queue.TryPeek(&c) && (obsolete c || alreadySent c) do
             if obsolete c then droppedAcked <- droppedAcked + 1L
             queue.Dequeue() |> ignore
 
     let seal (k: int) (small: bool) =
-        let target = if fillingUrgent then urgent else queue
         let wasUrgent = fillingUrgent
-        if fillingUrgent then
+        // An interactive spill keeps its step out of the bulk queue: it is interactive work,
+        // and render must not have to look it up by step to seat it ahead of bulk.
+        let target = if wasUrgent then urgent elif spillPending then urgentOverflow else queue
+        if wasUrgent then
             urgentSteps <- urgentSteps + 1L
             urgentSources <- urgentSources + int64 k
         fillingUrgent <- false
@@ -478,8 +496,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         traced.[index t] <- wasUrgent
         if wasUrgent then Trace.record Trace.Seal t 0us k
         let si = int (t % uint64 sealNs.Length)
-        spilled.[index t] <- spillPending && not wasUrgent
         spillPending <- false
+        sealedSteps <- sealedSteps + 1L
+        if small then smallSteps <- smallSteps + 1L
+        sealedSources <- sealedSources + int64 k
         renderedData.[si] <- 0us
         repairEmitted.[si] <- 0us
         peerDecoded.[si] <- false
@@ -519,7 +539,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         for s in 0 .. k - 1 do target.Enqueue { Kind = CellType.Data; Step = t; Index = byte s; Span = 0uy; Round = 0uy }
         for p in 0 .. m - 1 do target.Enqueue { Kind = CellType.Parity; Step = t; Index = byte p; Span = 0uy; Round = 0uy }
         sealedCells <- sealedCells + int64 (k + m)
-        let qn = queue.Count + urgent.Count
+        let qn = queue.Count + urgent.Count + urgentOverflow.Count
         if qn > queueHigh then queueHigh <- qn
         filled <- 0
         t
@@ -539,29 +559,35 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
           Eff = eff }
     member _.SymbolSize = symbolSize
     /// Bytes still sitting in the send queues. Credit grants are not included.
-    member _.QueuedBytes = int64 (queue.Count + urgent.Count + repairs.Count) * int64 symbolSize
+    member _.QueuedBytes =
+        int64 (queue.Count + urgent.Count + urgentOverflow.Count + repairs.Count) * int64 symbolSize
     /// Backing-array capacity, excluding managed headers. Symbols belong to the encoder.
     member _.QueueMemoryBytes =
-        let candidates = queue.EnsureCapacity(0) + repairs.EnsureCapacity(0) + urgent.EnsureCapacity(0)
+        let candidates =
+            queue.EnsureCapacity(0) + repairs.EnsureCapacity(0) + urgent.EnsureCapacity(0)
+            + urgentOverflow.EnsureCapacity(0)
         int64 candidates * int64 (System.Runtime.CompilerServices.Unsafe.SizeOf<Candidate>())
         + int64 (dueQ.EnsureCapacity(0)) * int64 (System.Runtime.CompilerServices.Unsafe.SizeOf<ValueTuple<uint64, int64>>())
     member _.PeerAck = peerAck
     member _.GrantLimit = grantLimit
     member _.Head = encoder.Head
-    member _.Queued = queue.Count + urgent.Count
+    member _.Queued = queue.Count + urgent.Count + urgentOverflow.Count
+    /// Cells in the URGENT queue alone. The overflow queue is a separate capacity domain: it
+    /// borrows the bulk queue's ordinary budget (see `FillQueueRoom`), so counting it here
+    /// would report one reserve twice and let a spill read as a full urgent queue.
     member _.UrgentQueued = urgent.Count
     /// Interactive sources that took the bulk path because the interactive reserve was full.
     member _.UrgentFull = urgentFull
     member _.NoteUrgentFull() =
         urgentFull <- urgentFull + 1L
         spillPending <- true
-    /// True when the next data cell is interactive: the urgent queue, or a bulk
-    /// step that only exists because the interactive reserve was full.
-    member _.InteractiveWaiting =
-        if urgent.Count > 0 then true
-        else
-            let mutable c = Unchecked.defaultof<Candidate>
-            queue.TryPeek(&c) && spilled.[index c.Step]
+    /// True when an interactive cell waits: the urgent queue, or a step the full reserve
+    /// pushed into overflow. A queue fact, not a peek into the bulk head, so the carrier's
+    /// interactive preemption cannot miss an overflowed ping.
+    member _.InteractiveWaiting = urgent.Count > 0 || urgentOverflow.Count > 0
+    member _.SealedSteps = sealedSteps
+    member _.SmallSteps = smallSteps
+    member _.SealedSources = sealedSources
     member _.UrgentSteps = urgentSteps
     member _.UrgentSources = urgentSources
     member _.CellsSent = cellsSent
@@ -625,7 +651,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         encoder.HeldSteps + min (int reserveSteps) (encoder.Capacity / 8) < encoder.Capacity
 
     /// Both limits gate new ordinary steps. A step already open can exceed them when sealed.
-    member _.FillQueueRoom = queue.Count < queueLimit && queue.Count < ordinaryLimit
+    /// Overflow interactive steps count against the same ordinary budget: they are cells in
+    /// this half's memory, and exempting them would let a burst exceed the soft limit.
+    member _.FillQueueRoom =
+        let ordinaryQueued = queue.Count + urgentOverflow.Count
+        ordinaryQueued < queueLimit && ordinaryQueued < ordinaryLimit
 
     /// True when a new bulk source can go into the current step now (window and peer grant).
     /// A new step also waits while the ordinary soft limit is reached: local input stays in
@@ -694,6 +724,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// Seal a partly filled step (input paused: 0-wait flush).
     member _.Flush() =
         if filled > 0 then seal filled true |> ignore
+
+    /// Seal a partly filled INTERACTIVE step now, leaving an open bulk step untouched. The
+    /// carrier calls this the moment a round's interactive bytes are read, so a ping is not
+    /// held behind the rest of the round's bulk intake.
+    member _.FlushUrgent() =
+        if filled > 0 && fillingUrgent then seal filled true |> ignore
 
     /// Authenticated meta from the peer: its custody frontier and grant (spec 6.9.2, 6.9.3).
     /// ack beyond our head is invalid and changes nothing.
@@ -871,6 +907,8 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         if observed <> Int64.MaxValue && srttNs < float observed then float observed else srttNs
     /// Smallest RTT this direction has evidence for (Int64.MaxValue before any sample).
     member _.MinRttNs = baselineMinRttNs ()
+    /// True when a baseline RTT sample exists; `MinRttNs` is Int64.MaxValue until then.
+    member _.HasMinRttNs = baselineMinRttNs () <> Int64.MaxValue
     /// RTT samples skipped by the Karn rule.
     member _.RttSkipped = rttSkipped
     /// Times a step was repaired again after its last-repair wait ran out.
@@ -1270,7 +1308,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// every 50 ms carries tx_head_step.
     member _.HeartbeatDue =
         let now = clock.NowNs()
-        peerAck < encoder.Head && encoder.Head > 0UL && queue.Count = 0 && urgent.Count = 0 && repairs.Count = 0
+        peerAck < encoder.Head && encoder.Head > 0UL && queue.Count = 0 && urgent.Count = 0 && urgentOverflow.Count = 0 && repairs.Count = 0
         && (not windowMode || not (windowRepairs.HasReady || windowRepairs.HasHeld))
         && now - lastSourceNs >= 50_000_000L && now - lastHeartbeatNs >= 50_000_000L
 
@@ -1309,7 +1347,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// polling to discover that the heartbeat is due.
     member this.NextHeartbeatNs =
         let heartbeat =
-            if peerAck < encoder.Head && encoder.Head > 0UL && queue.Count = 0 && urgent.Count = 0 && repairs.Count = 0
+            if peerAck < encoder.Head && encoder.Head > 0UL && queue.Count = 0 && urgent.Count = 0 && urgentOverflow.Count = 0 && repairs.Count = 0
                && (not windowMode || not (windowRepairs.HasReady || windowRepairs.HasHeld)) then
                 max lastSourceNs lastHeartbeatNs + 50_000_000L
             else Int64.MaxValue
@@ -1369,7 +1407,8 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
 
     /// True when a cell waits. No queue mutation: `Prepare` is the step that drains.
     member this.HasCandidate =
-        repairs.Count > 0 || urgent.Count > 0 || queue.Count > 0 || (windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld))
+        repairs.Count > 0 || urgent.Count > 0 || urgentOverflow.Count > 0 || queue.Count > 0
+        || (windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld))
 
     /// Seal a rendered frame with the next counter of this direction (one counter seals
     /// one plaintext only).
@@ -1407,6 +1446,16 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// queue or window repair), not merely attempted one that Prepare had already invalidated.
     member val LastRenderedWasRepair = false with get, set
 
+    /// True when the last TryRenderNext actually rendered an interactive cell. Set from the
+    /// same origin split that chooses the dequeue, so the carrier can charge the frame to the
+    /// interactive reserve without re-inspecting queue state after the fact.
+    member val LastRenderedWasInteractive = false with get, set
+
+    /// Sources in the step that is open right now; zero unless a step is half filled. Exposed
+    /// so a wait query can notice intake that `HasCandidate` cannot see, and so the tail cells
+    /// of a burst are not left behind while the round sleeps on a long timer.
+    member _.OpenStepCells = filled
+
     /// Render the next queued DATA or PARITY cell for path into frame and seal it.
     /// ackLo, grant and erasureQ16 are this end's receive state. False when nothing waits.
     member this.TryRenderNext(frame: Span<byte>, path: uint16, ackLo: uint64, grant: uint16, erasureQ16: uint16, ?allowRepair: bool) =
@@ -1417,25 +1466,54 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         // Reset before the loop so a call with no candidate cannot expose an earlier
         // call's result to a reader that only checks the property.
         this.LastRenderedWasRepair <- false
+        this.LastRenderedWasInteractive <- false
         this.Prepare()
         while not done' && this.HasCandidate do
             let mutable repairStep = 0UL
             let mutable repairSlot = 0
-            let windowRepair = windowMode && allowRepair && windowRepairs.TryBegin(&repairStep, &repairSlot)
-            if not allowRepair && repairs.Count > 0 && urgent.Count = 0 && queue.Count = 0 then
+            let hasUrgent = urgent.Count > 0 || urgentOverflow.Count > 0
+            let repairReady =
+                allowRepair
+                && (repairs.Count > 0 || (windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld)))
+            // Bounded preemption, symmetric to RepairSendOrder on the unpaced path: while a
+            // repair also waits, interactive cells go first for at most urgentBeforeRepair
+            // consecutive renders. A lossy bulk session therefore cannot hold a ping behind
+            // an unbroken repair stream, and a new-flow burst cannot starve the frontier.
+            let preferUrgent = hasUrgent && (not repairReady || urgentSinceRepair < urgentBeforeRepair)
+            let windowRepair =
+                windowMode && allowRepair && not preferUrgent && windowRepairs.TryBegin(&repairStep, &repairSlot)
+            if not allowRepair && repairs.Count > 0 && not hasUrgent && queue.Count = 0 then
                 done' <- true
-            elif not allowRepair && windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld) && urgent.Count = 0 && queue.Count = 0 then
+            elif not allowRepair && windowMode && (windowRepairs.HasReady || windowRepairs.HasHeld) && not hasUrgent && queue.Count = 0 then
                 done' <- true
             else
-                // Whether this cell came from the solicited repair queue, so a rendered repair
-                // can be recorded as such instead of being indistinguishable from baseline
-                // parity or an ordinary retransmission.
+                // Which queue the head came from: its removal must take from that queue even
+                // when several are non-empty, and an overflow interactive cell is not a bulk
+                // cell. `fromRepairs` also marks a solicited repair for accounting.
                 let mutable fromRepairs = false
-                c <- if windowRepair then { Kind = CellType.Data; Step = repairStep; Index = byte repairSlot; Span = 0uy; Round = 0uy }
-                     elif allowRepair && repairs.Count > 0 then
-                         fromRepairs <- true
-                         repairs.Peek()
-                     elif urgent.Count > 0 then urgent.Peek() else queue.Peek()
+                let mutable fromUrgent = false
+                let mutable fromOverflow = false
+                c <-
+                    if windowRepair then
+                        { Kind = CellType.Data; Step = repairStep; Index = byte repairSlot; Span = 0uy; Round = 0uy }
+                    elif preferUrgent && urgent.Count > 0 then
+                        fromUrgent <- true
+                        urgent.Peek()
+                    elif preferUrgent then
+                        fromUrgent <- true
+                        fromOverflow <- true
+                        urgentOverflow.Peek()
+                    elif allowRepair && repairs.Count > 0 then
+                        fromRepairs <- true
+                        repairs.Peek()
+                    elif urgent.Count > 0 then
+                        fromUrgent <- true
+                        urgent.Peek()
+                    elif urgentOverflow.Count > 0 then
+                        fromUrgent <- true
+                        fromOverflow <- true
+                        urgentOverflow.Peek()
+                    else queue.Peek()
                 let t = c.Step
                 let k = encoder.StepUsed t
                 let symbol = frame.Slice(Layout.SymbolOffset, symbolSize)
@@ -1455,7 +1533,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                             let mask = uint16 ((1u <<< k) - 1u) &&& ~~~peerKnownSlots.[si]
                             if mask <> 0us && not (windowRepairs.TryRequest(t, mask)) then
                                 invalidOp "window repair capacity invariant violated"
-                            if urgent.Count > 0 then urgent.Dequeue() |> ignore else queue.Dequeue() |> ignore
+                            if fromOverflow then urgentOverflow.Dequeue() |> ignore
+                            elif fromUrgent then urgent.Dequeue() |> ignore
+                            else queue.Dequeue() |> ignore
                             discardedKnownParity <- mask = 0us
                             false
                         else
@@ -1464,6 +1544,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     elif c.Kind = CellType.Booster then encoder.TryRenderBooster(t, int c.Span, int c.Index, symbol)
                     else encoder.TryRenderParity(t, int c.Index, field, false, symbol)
                 this.LastRenderedWasRepair <- rendered && (fromRepairs || windowRepair)
+                // `fromUrgent` covers the overflow queue too (the origin split sets it for
+                // both), so one flag names every interactive render the carrier must charge to
+                // the interactive reserve instead of to bulk.
+                this.LastRenderedWasInteractive <- rendered && fromUrgent
                 if not rendered then
                     if windowRepair then windowRepairs.Complete(false, 0L, 0L) |> ignore
                     if discardedKnownParity then pruneQueueHead ()
@@ -1495,8 +1579,15 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     frame.[frame.Length - 1] <- 10uy
                     this.Seal(frame, path)
                     if fromRepairs then repairs.Dequeue() |> ignore
-                    elif urgent.Count > 0 then urgent.Dequeue() |> ignore
+                    elif fromOverflow then urgentOverflow.Dequeue() |> ignore
+                    elif fromUrgent then urgent.Dequeue() |> ignore
                     else queue.Dequeue() |> ignore
+                    // Interactive work consumed a slot while a repair also waited: a bounded
+                    // run of three, then the repair gets its turn (see preferUrgent).
+                    urgentSinceRepair <-
+                        if windowRepair || fromRepairs then 0
+                        elif fromUrgent then (if repairReady then urgentSinceRepair + 1 else 0)
+                        else urgentSinceRepair
                     boostersSent <- boostersSent + 1L
                     let nowB = clock.NowNs()
                     for j in 0 .. int c.Span - 1 do
@@ -1566,8 +1657,14 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                             else max 200_000_000L wait
                         windowRepairs.Complete(true, now, cooldown) |> ignore
                     elif fromRepairs then repairs.Dequeue() |> ignore
-                    elif urgent.Count > 0 then urgent.Dequeue() |> ignore
+                    elif fromOverflow then urgentOverflow.Dequeue() |> ignore
+                    elif fromUrgent then urgent.Dequeue() |> ignore
                     else queue.Dequeue() |> ignore
+                    // See preferUrgent: three interactive renders, then one repair.
+                    urgentSinceRepair <-
+                        if windowRepair || fromRepairs then 0
+                        elif fromUrgent then (if repairReady then urgentSinceRepair + 1 else 0)
+                        else urgentSinceRepair
                     let first =
                         if c.Kind <> CellType.Data then true
                         else
@@ -1703,6 +1800,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         member this.UrgentFull = this.UrgentFull
         member this.UrgentSteps = this.UrgentSteps
         member this.UrgentSources = this.UrgentSources
+        member this.InteractiveWaiting = this.InteractiveWaiting
+        member this.SealedSteps = this.SealedSteps
+        member this.SmallSteps = this.SmallSteps
+        member this.SealedSources = this.SealedSources
         member this.CellsSent = this.CellsSent
         member this.WindowParityFrames = this.WindowParityFrames
         member this.WindowRepairFrames = this.WindowRepairFrames
@@ -1721,6 +1822,8 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         member this.UniqueArrived = this.UniqueArrived
         member this.UniqueRendered = this.UniqueRendered
         member this.LastRenderedWasRepair = this.LastRenderedWasRepair
+        member this.LastRenderedWasInteractive = this.LastRenderedWasInteractive
+        member this.OpenStepCells = this.OpenStepCells
         member this.CanFill = this.CanFill
         member this.CanFillUrgent = this.CanFillUrgent
         member this.CanFillClose = this.CanFillClose
@@ -1733,11 +1836,13 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         member this.TryBeginSource(symbol: byref<Span<byte>>, interactive, ?forClose) = this.TryBeginSource(&symbol, interactive, ?forClose = forClose)
         member this.CommitSource(e, interactive) = this.CommitSource(e, interactive)
         member this.Flush() = this.Flush()
+        member this.FlushUrgent() = this.FlushUrgent()
         member this.OnPeerAck(ack, grant) = this.OnPeerAck(ack, grant)
         member this.InitialGrant(limit) = this.InitialGrant(limit)
         member this.OnPeerErasure(q16, ?q95) = this.OnPeerErasure(q16, ?q95 = q95)
         member this.SrttNs = this.SrttNs
         member this.MinRttNs = this.MinRttNs
+        member this.HasMinRttNs = this.HasMinRttNs
         member _.SetPathRtt(path, rttNs) =
             // Pushed once per path per batch by the carrier. Ignore the unknown sentinel
             // (Int64.MaxValue before a clean sample) and anything non-positive: a zero

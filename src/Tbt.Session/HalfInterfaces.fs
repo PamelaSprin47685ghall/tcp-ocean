@@ -50,6 +50,16 @@ type ITxHalf =
     abstract UrgentFull: int64
     abstract UrgentSteps: int64
     abstract UrgentSources: int64
+    /// True while an interactive cell still waits: the urgent queue, or a step the full
+    /// reserve pushed into overflow. A queue fact, not a peek into the bulk head.
+    abstract InteractiveWaiting: bool
+    /// Steps sealed; how many were partial (`small`) steps; the source symbols those seals
+    /// carried. `SealedSources / SealedSteps` is the mean step width and `SmallSteps /
+    /// SealedSteps` the fragmentation rate, each from an O(1) counter bumped in `seal`, so a
+    /// stats line can say why goodput is short without a second instrumented build.
+    abstract SealedSteps: int64
+    abstract SmallSteps: int64
+    abstract SealedSources: int64
     abstract CellsSent: int64
     abstract WindowParityFrames: int64
     abstract WindowRepairFrames: int64
@@ -76,6 +86,18 @@ type ITxHalf =
     /// queue or window repair). A repair attempt that Prepare invalidated and that fell through
     /// to ordinary DATA reports false, so the unpaced repair budget is not reset by it.
     abstract LastRenderedWasRepair: bool
+    /// True when the last TryRenderNext rendered an INTERACTIVE cell (the urgent queue or its
+    /// overflow). The carrier charges such a frame to the interactive reserve and to the
+    /// interactive byte counters; a call that Prepare invalidated, or one whose candidate the
+    /// urgent path emptied into bulk DATA, reports false. Same shape as
+    /// `LastRenderedWasRepair`: the producer states what it produced, so the caller never has
+    /// to infer a frame's class from queue state it can no longer observe.
+    abstract LastRenderedWasInteractive: bool
+    /// Sources in the step that is open right now, 0 when no step is half filled. An open step
+    /// cannot render, so it is neither a candidate nor part of `WantsToSend`; a wait query that
+    /// would otherwise report a long sleep must consult this and stay short, or the last cells
+    /// of a burst wait out a whole timer before they are sealed.
+    abstract OpenStepCells: int
     abstract CanFill: bool
     abstract CanFillUrgent: bool
     abstract CanFillClose: bool
@@ -90,11 +112,19 @@ type ITxHalf =
     abstract TryBeginSource: symbol: byref<Span<byte>> * interactive: bool * ?forClose: bool -> bool
     abstract CommitSource: SourceEnvelope * bool -> uint64
     abstract Flush: unit -> unit
+    /// Seal a partly filled INTERACTIVE step now, leaving an open bulk step untouched. The
+    /// carrier calls this the moment a round's interactive bytes are read, so a ping is not
+    /// held behind the rest of the round's bulk intake.
+    abstract FlushUrgent: unit -> unit
     abstract OnPeerAck: uint64 * uint16 -> unit
     abstract InitialGrant: uint64 -> unit
     abstract OnPeerErasure: q16: uint16 * ?q95: uint16 -> unit
     abstract SrttNs: float
     abstract MinRttNs: int64
+    /// True when a baseline RTT sample exists. `MinRttNs` returns Int64.MaxValue as its
+    /// "no clean sample" sentinel; every consumer that compared against that literal asks
+    /// this instead, so the sentinel has exactly one definition.
+    abstract HasMinRttNs: bool
     /// Smoothed RTT (ns) of one path, pushed by the carrier each batch. Repair timers
     /// judge a step by the path that actually carried its copy, not by the session
     /// minimum: on a heterogeneous set the fastest path's minimum declared a healthy

@@ -1063,7 +1063,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         // read every kernel retransmission as loss). Int64.MaxValue is the transmit
         // half's "no clean sample yet" sentinel and must never reach the formula.
         let minRtt = tx.MinRttNs
-        if minRtt > 0L && minRtt < Int64.MaxValue && minRtt <> lastFedMinRttNs then
+        if tx.HasMinRttNs && minRtt > 0L && minRtt <> lastFedMinRttNs then
             rx.SetMinRttNs minRtt
             lastFedMinRttNs <- minRtt
         if (changed && now - lastAckNs >= winAckPeriodNs) || now - lastAckNs >= keepAliveNs then ackDue <- true
@@ -1255,6 +1255,12 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     member this.Flush(?sealPartial: bool) =
         this.FlushPendingResets()
         if defaultArg sealPartial true then tx.Flush()
+
+    /// Seal a partly filled interactive step now, leaving an open bulk step untouched. The
+    /// carrier calls this as soon as a round's interactive bytes are read, so a ping is not
+    /// held behind the rest of the round's bulk intake. No optional-argument object is
+    /// allocated on this path.
+    member _.FlushInteractive() = tx.FlushUrgent()
 
     /// Drain pending RSTs only, without the optional-argument call of `Flush`. The carrier
     /// calls this once per service pass: `Flush()` allocates its optional-argument object on

@@ -1471,3 +1471,104 @@ let ``a lossless steady link parks at its floor`` () =
     Assert.InRange(tx.Rho, 0.02 - 1e-9, 0.02 + 1e-9)
     Assert.Equal(0.02, tx.RhoControl.Floor)
 
+let private addInteractive (tx: TxHalf) (value: byte) (flowSlot: byte) =
+    let mutable slot = Span<byte>.Empty
+    Assert.True(tx.TryBeginSource(&slot, true))
+    slot.[Layout.EnvelopeLength] <- value
+    tx.CommitSource({ RealLength = 1; FlowSlot = flowSlot; Flags = StreamFlags.None
+                      FlowGeneration = 1u; StreamOffset = 0UL }, true) |> ignore
+
+let private drain (tx: TxHalf) =
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    while tx.HasCandidate do
+        if not (tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us)) then
+            Assert.True(false, "a waiting candidate must render or clear")
+
+[<Fact>]
+let ``FlushUrgent seals an interactive step but leaves an open bulk step alone`` () =
+    let tx, _, _ = makeWithClock ()
+    // The carrier calls FlushUrgent every round, right after interactive intake: sealing an
+    // open bulk step there would fragment every bulk step into the small-step parity regime.
+    add tx 1uy
+    Assert.True(tx.FillStepOpen)
+    // An open step is invisible to `HasCandidate`; `OpenStepCells` is what a wait query must
+    // consult so the burst's tail is not left to age behind a long timer.
+    Assert.True(tx.OpenStepCells = 1, sprintf "one source must be open: %d" tx.OpenStepCells)
+    tx.FlushUrgent()
+    Assert.True(tx.FillStepOpen, "FlushUrgent must not seal an open bulk step")
+    Assert.False(tx.InteractiveWaiting)
+    // A partly filled INTERACTIVE step is sealed at once and its cells wait in urgent.
+    addInteractive tx 2uy 2uy
+    tx.FlushUrgent()
+    Assert.False(tx.FillStepOpen, "an interactive step must seal on FlushUrgent")
+    Assert.True(tx.OpenStepCells = 0, sprintf "the interactive seal must close the step: %d" tx.OpenStepCells)
+    Assert.True(tx.InteractiveWaiting, "the sealed interactive cells must read as interactive")
+
+[<Fact>]
+let ``an interactive spill keeps its own queue ahead of bulk`` () =
+    let tx, _, _ = makeWithClock ()
+    // A bulk step is open and an interactive source could not take the urgent reserve:
+    // NoteUrgentFull marks the spill, and the next seal must land in the overflow queue, not
+    // the bulk queue, so render and InteractiveWaiting can see it without a per-step lookup.
+    add tx 1uy
+    tx.NoteUrgentFull()
+    tx.Flush()
+    Assert.True(tx.InteractiveWaiting, "a spilled interactive step must still read as interactive")
+    Assert.True(tx.HasCandidate, "an overflow interactive cell must be a candidate")
+    // The overflow queue is its own capacity domain: it borrows the bulk queue's ordinary
+    // budget, so it must not be reported as urgent-queue occupancy. What makes the cell
+    // interactive is that it waits and renders ahead of bulk, not which counter holds it.
+    Assert.True(tx.UrgentQueued = 0, sprintf "the overflow queue is its own domain: %d" tx.UrgentQueued)
+    Assert.True(tx.InteractiveWaiting, "the overflow step must read as interactive waiting")
+
+[<Fact>]
+let ``an interactive cell precedes a waiting repair for three renders then yields`` () =
+    let tx, _, clock = makeWithClock ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    // One bulk step, rendered and acked-into-tail so the tail timer can raise a repair.
+    add tx 1uy
+    tx.Flush()
+    drain tx
+    clock.Time <- 1_200_000_000L
+    tx.Prepare()
+    Assert.True(tx.RepairWaiting, "the tail timer must arm a repair for this test to mean anything")
+    // One interactive step now waits beside that repair.
+    addInteractive tx 5uy 5uy
+    tx.FlushUrgent()
+    Assert.True(tx.InteractiveWaiting)
+    // Bounded preemption: interactive cells go first, but not without limit. A ping cannot be
+    // held behind an unbroken repair stream, and a burst cannot starve the custody frontier.
+    for _ in 1 .. 3 do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+        Assert.False(tx.LastRenderedWasRepair, "interactive cells must go first while a repair waits")
+        Assert.True(tx.LastRenderedWasInteractive, "these renders are interactive cells")
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.True(tx.LastRenderedWasRepair, "the repair must get its turn after three interactive cells")
+    // The two facts are disjoint: a frame is charged to exactly one reserve, so a caller that
+    // reads both can never double-count it.
+    Assert.False(tx.LastRenderedWasInteractive, "a solicited repair is not an interactive cell")
+
+[<Fact>]
+let ``HasMinRttNs turns true exactly when a baseline sample exists`` () =
+    let tx, _, _ = makeWithClock ()
+    Assert.False(tx.HasMinRttNs)
+    Assert.Equal(Int64.MaxValue, tx.MinRttNs)
+    tx.SetCarrierMinRtt(80_000_000L)
+    Assert.True(tx.HasMinRttNs)
+    Assert.Equal(80_000_000L, tx.MinRttNs)
+
+[<Fact>]
+let ``seal width counters report step width and fragmentation rate`` () =
+    let tx, _, _ = makeWithClock ()
+    add tx 1uy
+    tx.Flush()
+    Assert.Equal(1L, tx.SealedSteps)
+    Assert.Equal(1L, tx.SmallSteps)
+    Assert.Equal(1L, tx.SealedSources)
+    // A full step is not a small step, so the fragmentation rate falls as steps fill: this is
+    // the counter pair that separates "input keeps sealing half steps" from a send-side gate.
+    for i in 0 .. 15 do add tx (byte i)
+    Assert.Equal(2L, tx.SealedSteps)
+    Assert.Equal(1L, tx.SmallSteps)
+    Assert.Equal(17L, tx.SealedSources)
+

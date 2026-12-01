@@ -502,6 +502,11 @@ let ``a flow's ordered delivery is traced with its slot, generation and stream o
 [<Fact>]
 let ``the trace is off by default, costs no allocation off, and writes its records on`` () =
     Assert.False(TraceGate.On)
+    // Warm the generic instantiation first. The initial call JIT-compiles Trace.record for this
+    // signature and bills the code heap to the calling thread, so measuring from a cold start
+    // reports that one-time cost as if it were per-record. The contract under test is that the
+    // loop below allocates nothing; one warm record keeps the JIT out of the measured window.
+    Trace.record Trace.Seal 0UL 0us 1
     let b0 = GC.GetAllocatedBytesForCurrentThread()
     for i in 0 .. 9999 do Trace.record Trace.Seal (uint64 i) 0us 1
     Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - b0)
