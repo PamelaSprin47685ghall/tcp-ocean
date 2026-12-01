@@ -1383,7 +1383,8 @@ let ``the default repair clock is srtt`` () =
 /// The arrival budget is `max minRtt srtt + max ReoWndNs (2*rttvar)`: a copy must be
 /// given at least the slowest healthy sibling's round trip, not the fastest path's
 /// minimum. With a 50 ms first sample that is 50 ms + max(12.5, 50) ms = 100 ms, so the
-/// two probes below sit at +140 ms and +150 ms, clear of the boundary by a full buffer.
+/// two probes below sit at exactly +99 ms (one millisecond short) and +101 ms (one
+/// millisecond past): the deadline itself, not a slack buffer around it.
 [<Fact>]
 let ``a proven frontier hole arms a window repair after the reorder wait`` () =
     let tx, opener, clock = makeWithCapacity 32
@@ -1414,9 +1415,13 @@ let ``a proven frontier hole arms a window repair after the reorder wait`` () =
     // (t = ackLo + 1 + j), so count = 4 and highest = 5 >= ackLo + 4.
     tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
     Assert.False(tx.RepairWaiting, "a proof before the reorder wait must not arm")
-    // 150 ms later: past the 100 ms arrival budget, below the 200 ms tail floor. Only the
-    // bitmap fast path can produce the repair that now appears.
-    clock.Time <- clock.Time + 150_000_000L
+    // One millisecond short of the exact 100 ms arrival budget: still inside the wait.
+    clock.Time <- clock.Time + 99_000_000L
+    tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
+    Assert.False(tx.RepairWaiting, "a proof one millisecond before the budget must not arm")
+    // Two milliseconds more: one millisecond past the boundary, still below the 200 ms
+    // tail floor. Only the bitmap fast path can produce the repair that now appears.
+    clock.Time <- clock.Time + 2_000_000L
     tx.OnPeerDecodedBitmap(1UL, 0b11110UL, 0UL, 0UL, 0UL)
     Assert.True(tx.RepairWaiting, "the proven frontier hole must arm a window repair")
     drain () |> ignore
