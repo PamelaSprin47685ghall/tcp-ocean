@@ -13,6 +13,9 @@ type WindowRepairDispatch(maxSteps: int) =
     let cursors = Dictionary<uint64, int>(maxSteps)
     let heap = ResizeArray<struct (int64 * uint64 * int)>()
     let indices = Dictionary<struct (uint64 * int), int>()
+    // Reused scratch for AdvanceAck/Clear so the ack path never allocates a per-call list.
+    // Owner-thread only: removeBits/removeHeap never re-enter either member while it enumerates this.
+    let scratchSteps = ResizeArray<uint64>(maxSteps)
     let mutable active = false
     let mutable activeStep = 0UL
     let mutable activeSlot = 0
@@ -183,16 +186,17 @@ type WindowRepairDispatch(maxSteps: int) =
     member _.AdvanceAck(exclusiveStep: uint64) =
         if exclusiveStep < ack then false
         else
-            let old = ResizeArray<uint64>()
+            scratchSteps.Clear()
             for step in tracked.Keys do
-                if step < exclusiveStep then old.Add step
-            for step in old do removeBits step UInt16.MaxValue
+                if step < exclusiveStep then scratchSteps.Add step
+            for step in scratchSteps do removeBits step UInt16.MaxValue
             ack <- exclusiveStep
             ready.AdvanceAck exclusiveStep
 
     member _.Clear() =
-        let old = ResizeArray<uint64>(tracked.Keys)
-        for step in old do removeBits step UInt16.MaxValue
+        scratchSteps.Clear()
+        for step in tracked.Keys do scratchSteps.Add step
+        for step in scratchSteps do removeBits step UInt16.MaxValue
 
     member _.CanReleaseThrough(exclusiveStep: uint64) =
         if exclusiveStep > ack then false

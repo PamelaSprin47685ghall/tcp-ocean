@@ -43,6 +43,24 @@ let socketTimeoutMs (rttMs: int) (loss: float) =
     let wait = rto0 * ((1 <<< k) - 1) + max 0 rttMs
     min MaxTimeoutMs (max MinTimeoutMs wait)
 
+/// Per-attempt socket timeout for a JOIN issued while the session is recovering (`rejoin`).
+/// One attempt must finish well inside both the client's no-path cap and the server's pending
+/// deadline, so several independent attempts fit before either side gives up. The initial
+/// handshake keeps `socketTimeoutMs`; this budget only bounds a recovery attempt.
+///
+/// Invariant (what makes recovery possible rather than a 30 s hang):
+///   rejoinTimeoutMs srtt cap pending <= cap / 3  and  < pending
+/// At the design point (cap 30 s, pending 15 s) that is at most 10 s, and 5.2 s at 400 ms RTT.
+let rejoinTimeoutMs (srttMs: int) (capMs: int) (serverPendingMs: int) =
+    let baseBudget =
+        if srttMs > 0 then min 10_000 (max 4_000 (8 * srttMs + 2_000))
+        else 8_000
+    let pendingCap =
+        if serverPendingMs > 0 then max 2_000 (serverPendingMs - 2_000) else 10_000
+    let capThird =
+        if capMs > 0 then max 2_000 (capMs / 3) else 10_000
+    min baseBudget (min pendingCap capThird)
+
 /// How many bootstrap attempts (the first plus retries) for one path.
 let maxAttempts (loss: float) =
     if loss >= 0.2 then 5 elif loss >= 0.05 then 4 else 3

@@ -223,6 +223,18 @@ type ServerOffer(psks: byte[][], entropy: IEntropy, grant0: uint16, maxPaths: in
                 i <- i + 1
             result
 
+/// Classification of one authenticated JOIN_ACK. The status is the point: a server that is
+/// closing the session answers with a MAC'd refusal, and the client must be able to act on
+/// that instead of retrying it exactly like an unauthenticated or transient failure.
+/// Field mismatches on an otherwise authenticated frame are `Invalid`, never a status: the
+/// reply then came from something that is not this session's peer.
+[<Struct>]
+type JoinReply =
+    | Accepted of ack: Join.JoinAck
+    | SessionClosing
+    | Rejected of status: Join.JoinStatus
+    | Invalid
+
 /// Client side of one path join (spec 6.5.7). The JOIN is rendered once (frozen).
 [<Sealed>]
 type JoinOffer(kPath: byte[], entropy: IEntropy, sessionId: Guid, symbol: int, caps: uint16, maxPaths: int,
@@ -240,13 +252,23 @@ type JoinOffer(kPath: byte[], entropy: IEntropy, sessionId: Guid, symbol: int, c
     member _.TryOpen(frame: ReadOnlySpan<byte>) =
         Join.tryOpenAck (ReadOnlySpan kPath) (ReadOnlySpan nonce) (ReadOnlySpan jth) frame
 
-    /// Check JOIN_ACK field by field (spec 6.5.7.3). ValueNone closes the new path.
-    member _.TryAccept(frame: ReadOnlySpan<byte>) =
+    /// Classify an authenticated JOIN_ACK for this request (single source for both the
+    /// accept check and the refusal statuses). `Invalid`: not ours, tampered, or a field
+    /// mismatch — never actionable, so it cannot become a DoS oracle.
+    member _.TryClassify(frame: ReadOnlySpan<byte>) : JoinReply =
         match Join.tryOpenAck (ReadOnlySpan kPath) (ReadOnlySpan nonce) (ReadOnlySpan jth) frame with
-        | ValueSome a when a.Status = Join.JoinStatus.Accept && a.Role = request.Role && a.Suite = suite
-                           && a.SessionId = sessionId && a.PathId = pathId && a.Incarnation = incarnation
-                           && int a.Symbol = symbol && int a.MaxPaths = maxPaths && a.Caps = caps
-                           && a.MssClient = request.MssClient && a.MssServer > 0us -> ValueSome a
+        | ValueSome a when a.SessionId = sessionId && a.PathId = pathId && a.Incarnation = incarnation ->
+            if a.Status = Join.JoinStatus.SessionClosing then JoinReply.SessionClosing
+            elif a.Status <> Join.JoinStatus.Accept then JoinReply.Rejected a.Status
+            elif a.Role = request.Role && a.Suite = suite && int a.Symbol = symbol && int a.MaxPaths = maxPaths
+                 && a.Caps = caps && a.MssClient = request.MssClient && a.MssServer > 0us then JoinReply.Accepted a
+            else JoinReply.Invalid
+        | _ -> JoinReply.Invalid
+
+    /// Check JOIN_ACK field by field (spec 6.5.7.3). ValueNone closes the new path.
+    member this.TryAccept(frame: ReadOnlySpan<byte>) =
+        match this.TryClassify frame with
+        | JoinReply.Accepted a -> ValueSome a
         | _ -> ValueNone
 
 /// Server side of a path join: does this bootstrap frame carry a JOIN for kPath?

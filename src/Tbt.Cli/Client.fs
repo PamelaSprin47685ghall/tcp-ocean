@@ -24,6 +24,16 @@ type private PathEvent =
     /// A refresh JOIN (higher incarnation of a live id) succeeded or failed.
     | PathRefreshed of uint16 * IPath
     | PathRefreshFailed of uint16 * string
+    /// The peer answered with an authenticated `SessionClosing`: this session id is dead,
+    /// so another JOIN cannot be accepted. Retrying would only spend the recovery window
+    /// on refusals the peer has already refused.
+    | PathSessionClosing of uint16
+
+/// One rejoin attempt's outcome. `SessionClosing` is authenticated and terminal, so it
+/// must never be laundered into a generic failure and retried.
+type private JoinOnceOutcome =
+    | JoinLanded of IPath
+    | JoinSessionClosing
 
 type private TimerEvent =
     | RefreshWake
@@ -37,9 +47,6 @@ let private tryExtractBootstrapReply (link: PathLink) (failed: byref<bool>) : by
     let mutable reply = Span<byte>.Empty
     if link.TryTakeHead(&failed) && link.TryTakeFrame(&reply) then reply.ToArray()
     else null
-
-let private tryAcceptJoinReply (join: JoinOffer) (ack: byte[]) =
-    (join.TryAccept(ReadOnlySpan ack)).IsSome
 
 /// Connect, send head and bootstrap frame, wait for the reply head and bootstrap frame
 /// without blocking OS threads or thread-pool workers. `timeoutMs` bounds the full attempt.
@@ -349,40 +356,73 @@ let private runCore (o: Options) =
             match rxChannel with
             | Some ch -> ch.Wake()
             | None -> ()
+        // An authenticated `SessionClosing` is terminal for this session id: further attempts
+        // cannot succeed. Owner-thread state; never written from a JOIN task.
+        let mutable peerSessionClosing = false
+        let noPathCapMs = max 0 (o.Int("no-path-cap-s", 30)) * 1000
+        // Owner-thread timing for one rejoin wave. The per-attempt bound must fit inside the
+        // recovery window several times over: the NoPathWatch cap, the server's no-path grace
+        // and its 15 s pending deadline all bound how long a refusal can stay invisible.
+        // Reading the measured srtt here keeps it on the owner thread.
+        let rejoinTiming () =
+            let srttMs = if session.Tx.HasMinRttNs then int (session.Tx.SrttNs / 1_000_000.0) else 0
+            let attemptMs = JoinBootstrap.rejoinTimeoutMs srttMs noPathCapMs 15_000
+            let budgetMs = if noPathCapMs > 0 then noPathCapMs else 3 * attemptMs
+            struct (attemptMs, budgetMs)
         // Non-blocking async JOIN: no LongRunning OS threads, no Thread.Sleep backoff.
-        let joinOnceAsync (id: uint16) (inc: uint32) : Task<IPath> =
+        // `attemptMs` bounds the whole attempt: connect, send and reply share one deadline,
+        // so a stalled SYN or a silent blackhole can never outlive it.
+        let joinOnceAsync (id: uint16) (inc: uint32) (attemptMs: int) : Task<JoinOnceOutcome> =
             task {
                 let join = JoinOffer(p.Keys.PathKey, entropy, p.Keys.SessionId, p.Symbol, p.Caps, maxPaths, id, inc, mss, p.Keys.Suite)
                 let! struct (link, ack) =
-                    if carrierUdp then udpBootstrapAsync (nextServer ()) join.Frame timeoutMs joinCts.Token
-                    else tcpBootstrapAsyncAsPath (nextServer ()) host join.Frame windowClamp notsentLowat userTimeoutMs timeoutMs joinCts.Token
-                if tryAcceptJoinReply join ack then
+                    if carrierUdp then udpBootstrapAsync (nextServer ()) join.Frame attemptMs joinCts.Token
+                    else tcpBootstrapAsyncAsPath (nextServer ()) host join.Frame windowClamp notsentLowat userTimeoutMs attemptMs joinCts.Token
+                match join.TryClassify(ReadOnlySpan ack) with
+                | JoinReply.Accepted _ ->
                     link.PathId <- id
                     // Incarnation is only read back for kernel paths (TCP_INFO export).
                     match box link with
                     | :? PathLink as pl -> pl.Incarnation <- inc
                     | :? UdpClientPath as up -> up.Incarnation <- inc
                     | _ -> ()
-                    return link
-                else
+                    return JoinLanded link
+                | JoinReply.SessionClosing ->
+                    link.Close()
+                    return JoinSessionClosing
+                | JoinReply.Rejected _
+                | JoinReply.Invalid ->
                     link.Close()
                     return failwith "join refused"
             }
-        let joinOneAsync (id: uint16) (baseInc: uint32) : Task =
+        let joinOneAsync (id: uint16) (baseInc: uint32) (attemptMs: int) (budgetMs: int) : Task =
             task {
                 let mutable acquired = false
+                // Hoisted above the try so the cancellation handlers can release the pool
+                // reservation: an attempt cancelled mid-flight never reaches the normal
+                // `if not joined` epilogue, and a leaked reservation would keep the pool
+                // believing a join is still in flight forever.
+                let mutable joined = false
                 try
                     do! joinSem.WaitAsync joinCts.Token
                     acquired <- true
+                    let startedMs = Environment.TickCount64
                     let mutable attempt = 0
-                    let mutable joined = false
                     let mutable lastErr = ""
-                    while not joined && attempt < attempts && not joinCts.IsCancellationRequested do
+                    // Keep whole attempts inside the budget: a wave that overruns the cap could
+                    // never report success in time, and the server has already given up on it.
+                    while not joined && attempt < attempts && not joinCts.IsCancellationRequested
+                          && int (Environment.TickCount64 - startedMs) + attemptMs <= budgetMs do
                         let mutable retryDelay = 0
                         try
-                            let! link = joinOnceAsync id (baseInc + uint32 attempt)
-                            events.Enqueue(PathJoined(id, link))
-                            joined <- true
+                            let! outcome = joinOnceAsync id (baseInc + uint32 attempt) attemptMs
+                            match outcome with
+                            | JoinLanded link ->
+                                events.Enqueue(PathJoined(id, link))
+                                joined <- true
+                            | JoinSessionClosing ->
+                                events.Enqueue(PathSessionClosing id)
+                                joined <- true
                         with ex ->
                             lastErr <- ex.Message
                             attempt <- attempt + 1
@@ -393,18 +433,24 @@ let private runCore (o: Options) =
                     if not joined then
                         events.Enqueue(PathFailed(id, lastErr))
                 with
-                | :? OperationCanceledException -> ()
-                | :? ObjectDisposedException -> ()
+                | :? OperationCanceledException ->
+                    // Cancelled mid-attempt: the pool still holds this id's reservation, so
+                    // report the failure exactly once. `joined` is hoisted for this check.
+                    if not joined then events.Enqueue(PathFailed(id, "cancelled"))
+                | :? ObjectDisposedException ->
+                    if not joined then events.Enqueue(PathFailed(id, "cancelled"))
                 if acquired then
                     try joinSem.Release() |> ignore with _ -> ()
                 wakeCoordinator ()
             }
         // One attempt: on failure the old connection simply stays.
-        let refreshOneAsync (id: uint16) (inc: uint32) : Task =
+        let refreshOneAsync (id: uint16) (inc: uint32) (attemptMs: int) : Task =
             task {
                 try
-                    let! link = joinOnceAsync id inc
-                    events.Enqueue(PathRefreshed(id, link))
+                    let! outcome = joinOnceAsync id inc attemptMs
+                    match outcome with
+                    | JoinLanded link -> events.Enqueue(PathRefreshed(id, link))
+                    | JoinSessionClosing -> events.Enqueue(PathSessionClosing id)
                 with ex ->
                     events.Enqueue(PathRefreshFailed(id, ex.Message))
                 wakeCoordinator ()
@@ -449,6 +495,13 @@ let private runCore (o: Options) =
                     pool.Joined id
                     refreshDone id
                     refresher.OnFailed(id, clock.FreshNs())
+                | PathSessionClosing id ->
+                    // Authenticated and terminal: this session id is dead, so another JOIN
+                    // cannot be accepted. Stop the in-flight and future attempts; the only
+                    // useful work left is draining what the live paths still carry.
+                    peerSessionClosing <- true
+                    pool.Failed(id, clock.FreshNs())
+                    if not joinCts.IsCancellationRequested then joinCts.Cancel()
             let mutable timer = Unchecked.defaultof<TimerEvent>
             while timerEvents.TryDequeue(&timer) do
                 match timer with
@@ -457,11 +510,13 @@ let private runCore (o: Options) =
         let attachJoined () =
             if pending.Count > 0 then
                 for link in pending do
-                    // A refresh replaces the live connection of the same id; the server
-                    // already swapped it when it accepted the higher incarnation.
+                    // A refresh replaces the live connection of the same id; the server already
+                    // swapped it when it accepted the higher incarnation, so the local swap must
+                    // be just as atomic: the incumbent keeps serving until the replacement is
+                    // published, then it is closed exactly once.
                     let refresh = carrier.HasPath link.PathId
-                    if refresh then carrier.RemovePath link.PathId
-                    carrier.AddPath link
+                    if refresh then carrier.ReplacePath link
+                    else carrier.AddPath link
                     applying.Add link.PathId |> ignore
                     if not refresh || not readyLogged then
                         log ("path " + string link.PathId + " joined, paths=" + string carrier.PathCount)
@@ -488,11 +543,14 @@ let private runCore (o: Options) =
             for id in applying do s.Add id |> ignore
             s
         let plan () =
-            if not session.Closed && stopDeadline () = 0L then
+            // A terminal SessionClosing makes every further JOIN futile: planning stops, the
+            // live paths drain, and `housekeeping` takes the peer-closed exit.
+            if not session.Closed && stopDeadline () = 0L && not peerSessionClosing then
+                let struct (attemptMs, budgetMs) = rejoinTiming ()
                 let work = pool.Request(clock.FreshNs(), presentIds ())
                 for i in 0 .. work.Length - 1 do
                     let struct (id, baseInc) = work.[i]
-                    joinOneAsync id baseInc |> ignore
+                    joinOneAsync id baseInc attemptMs budgetMs |> ignore
                 if readyLogged then
                     // Compare application progress, not carrier frames: ACKs and keepalives
                     // do not make an idle session busy, and uploads need no inbound DATA.
@@ -543,7 +601,7 @@ let private runCore (o: Options) =
                         match pool.Reserve id with
                         | ValueSome inc ->
                             refreshStart.[id] <- clock.FreshNs()
-                            refreshOneAsync id inc |> ignore
+                            refreshOneAsync id inc attemptMs |> ignore
                         | ValueNone -> refresher.OnFailed(id, clock.FreshNs())
         let closePool () =
             drainEvents ()
@@ -606,10 +664,16 @@ let private runCore (o: Options) =
                         ch.Wake()
                     } |> ignore
                 | None -> ()
-            if stopDeadline () = 0L && not session.Closed && pool.Target > 0 && exitNow then
-                log ("session lost: no path remains, exiting for restart exit_reason="
-                     + (if pathExit = NoPathExitReason.AbsoluteCapReached then "cap" else "idle"))
-                Environment.Exit 75
+            if stopDeadline () = 0L && not session.Closed && pool.Target > 0 then
+                if peerSessionClosing && noPath then
+                    // The peer proved this session id dead. Retrying cannot help, and waiting for
+                    // the absolute cap would spend 30 s on a foregone conclusion.
+                    log "session lost: peer session closing, exiting for restart exit_reason=peer-closed"
+                    Environment.Exit 75
+                elif exitNow then
+                    log ("session lost: no path remains, exiting for restart exit_reason="
+                         + (if pathExit = NoPathExitReason.AbsoluteCapReached then "cap" else "idle"))
+                    Environment.Exit 75
             if stopDeadline () > 0L && session.CloseState = CloseState.Open then
                 log "closing the session"
                 session.Close 0uy |> ignore

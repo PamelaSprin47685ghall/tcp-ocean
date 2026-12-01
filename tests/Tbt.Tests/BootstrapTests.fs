@@ -14,6 +14,25 @@ let ``at 400 ms and 30% loss the socket timeout covers five RTO doublings from 1
     Assert.Equal(5, maxAttempts 0.30)
 
 [<Fact>]
+let ``a rejoin attempt fits three times inside the no-path cap and never outlives the server's pending deadline`` () =
+    // The hierarchy is the fix: one attempt must never outlast the window that gives up on it.
+    // At the design point that is three independent attempts inside the client's 30 s cap.
+    for srttMs in [ 0; 20; 110; 400; 1500 ] do
+        let t = rejoinTimeoutMs srttMs 30_000 15_000
+        Assert.InRange(t, 2_000, 10_000)
+        Assert.True(t <= 30_000 / 3, sprintf "srtt %d ms: %d ms exceeds a third of the 30 s cap" srttMs t)
+        Assert.True(t < 15_000, sprintf "srtt %d ms: %d ms outlives the 15 s server pending deadline" srttMs t)
+    // 8 * 400 + 2000 = 5200 at the measured RTT.
+    Assert.Equal(5_200, rejoinTimeoutMs 400 30_000 15_000)
+    // No measurement: the 8 s default, still inside both bounds.
+    Assert.Equal(8_000, rejoinTimeoutMs 0 30_000 15_000)
+    // A near server deadline wins over the RTT term, and never drops below the floor.
+    Assert.Equal(2_000, rejoinTimeoutMs 1500 30_000 3_000)
+    // No cap and no pending deadline: the plain RTT budget.
+    Assert.Equal(10_000, rejoinTimeoutMs 1500 0 0)
+    Assert.Equal(4_000, rejoinTimeoutMs 20 0 0)
+
+[<Fact>]
 let ``zero loss keeps the 10 s floor; a long RTT grows the timeout and is capped`` () =
     Assert.Equal(4, transmissionsFor 0.0)
     Assert.Equal(MinTimeoutMs, socketTimeoutMs 400 0.0)

@@ -30,6 +30,48 @@ type private Rig() =
     /// is no longer alive, must reject rather than admit a path it cannot service.
     member r.DecideBlocked(o: JoinOffer, active: int, alive: bool, blocked: bool) =
         r.Admission.Decide(ReadOnlySpan o.Frame, r.Request o, active, alive, blocked)
+    /// The JOIN_ACK this server would send for `o` with the given status.
+    member r.Ack(o: JoinOffer, status: Tbt.Crypto.Join.JoinStatus, mssServer: int) =
+        joinAck p.Keys.PathKey (SeededEntropy 9) p.Keys.SessionId p.Symbol p.Caps 4 (ReadOnlySpan o.Frame)
+                (r.Request o) status mssServer Tbt.Crypto.Bootstrap.Suite.ChaCha20Poly1305
+
+[<Fact>]
+let ``an authenticated refusal is classified by its status and a broken frame is not`` () =
+    // Why this exists: the client used to fold every refusal into the same "not ours or broken"
+    // answer as an unauthenticated frame, so a server that said "this session is closing" was
+    // indistinguishable from a lost packet and was retried until the client's cap expired.
+    let rig = Rig()
+    let o = rig.Offer(1, 7u)
+
+    match o.TryClassify(ReadOnlySpan(rig.Ack(o, Tbt.Crypto.Join.JoinStatus.SessionClosing, 1448))) with
+    | JoinReply.SessionClosing -> ()
+    | other -> failwithf "expected SessionClosing, got %A" other
+
+    match o.TryClassify(ReadOnlySpan(rig.Ack(o, Tbt.Crypto.Join.JoinStatus.Capacity, 1448))) with
+    | JoinReply.Rejected status -> Assert.Equal(Tbt.Crypto.Join.JoinStatus.Capacity, status)
+    | other -> failwithf "expected Rejected Capacity, got %A" other
+
+    // An accept still classifies and still satisfies TryAccept: the two must not drift apart.
+    let accepted = rig.Ack(o, Tbt.Crypto.Join.JoinStatus.Accept, 1448)
+    match o.TryClassify(ReadOnlySpan accepted) with
+    | JoinReply.Accepted ack -> Assert.Equal(o.PathId, ack.PathId)
+    | other -> failwithf "expected Accepted, got %A" other
+    Assert.True((o.TryAccept(ReadOnlySpan accepted)).IsSome)
+
+    // A tampered byte fails authentication: not a status, and never actionable.
+    let closing = rig.Ack(o, Tbt.Crypto.Join.JoinStatus.SessionClosing, 1448)
+    let tampered = Array.copy closing
+    tampered.[tampered.Length - 1] <- tampered.[tampered.Length - 1] ^^^ 0xFFuy
+    match o.TryClassify(ReadOnlySpan tampered) with
+    | JoinReply.Invalid -> ()
+    | other -> failwithf "expected Invalid for a tampered frame, got %A" other
+
+    // Another offer's ack is authenticated but not this request's: also Invalid, so no peer can
+    // use a foreign refusal to make this client stop.
+    let other = rig.Offer(2, 1u)
+    match o.TryClassify(ReadOnlySpan(rig.Ack(other, Tbt.Crypto.Join.JoinStatus.SessionClosing, 1448))) with
+    | JoinReply.Invalid -> ()
+    | surprise -> failwithf "expected Invalid for a foreign ack, got %A" surprise
 
 [<Fact>]
 let ``a blocked join is rejected with an authenticated ack instead of being admitted`` () =

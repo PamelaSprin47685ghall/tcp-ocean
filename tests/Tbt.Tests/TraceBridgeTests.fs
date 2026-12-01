@@ -12,6 +12,16 @@ open Tbt.Session
 open Tbt.Session.Handshake
 open Tbt.Carrier
 open Tbt.Tests.SessionTests
+open System.Runtime.CompilerServices
+
+/// One hot loop over the zero-allocation trace path, kept out of line so that tier-1 and
+/// on-stack-replacement compilation of this loop are a one-time setup performed by the caller's
+/// warmup call, never inside a measured window. `GC.GetAllocatedBytesForCurrentThread` bills a
+/// recompile to the thread that triggers it, so a loop left cold reports that setup cost as if it
+/// were per-record cost — which is what made this fact flake under full-suite load.
+[<MethodImpl(MethodImplOptions.NoInlining)>]
+let private recordSealLoop (n: int) =
+    for i in 0 .. n - 1 do Trace.record Trace.Seal (uint64 i) 0us 1
 
 
 // The receiver's local decision to ask for repair (kind 14) and the peer's record of receiving
@@ -502,14 +512,19 @@ let ``a flow's ordered delivery is traced with its slot, generation and stream o
 [<Fact>]
 let ``the trace is off by default, costs no allocation off, and writes its records on`` () =
     Assert.False(TraceGate.On)
-    // Warm the generic instantiation first. The initial call JIT-compiles Trace.record for this
-    // signature and bills the code heap to the calling thread, so measuring from a cold start
-    // reports that one-time cost as if it were per-record. The contract under test is that the
-    // loop below allocates nothing; one warm record keeps the JIT out of the measured window.
-    Trace.record Trace.Seal 0UL 0us 1
-    let b0 = GC.GetAllocatedBytesForCurrentThread()
-    for i in 0 .. 9999 do Trace.record Trace.Seal (uint64 i) 0us 1
-    Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - b0)
+    // Warm both layers the measurement depends on: the generic instantiation of `Trace.record`
+    // and the loop body itself. The first call JIT-compiles the signature, and a hot loop crossing
+    // the on-stack-replacement threshold recompiles a second time; either one bills code heap to
+    // the calling thread and would be reported as if it were per-record cost. The contract under
+    // test is that the steady-state loop allocates nothing, so this setup runs before `b0`.
+    recordSealLoop 10000
+    // Three independent windows, each exactly zero. One clean window says nothing about the next,
+    // and a compile deferred past the first window would hide inside a single sample.
+    for _ in 1 .. 3 do
+        let b0 = GC.GetAllocatedBytesForCurrentThread()
+        recordSealLoop 10000
+        Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - b0)
+    Assert.False(TraceGate.On, "TraceGate must stay off during the steady-state measurement")
     let file = IO.Path.GetTempFileName()
     Trace.start file
     try
