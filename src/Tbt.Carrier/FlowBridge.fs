@@ -302,8 +302,9 @@ type FlowBridge(target: EndPoint voption) =
     member _.WantsWrite(slot: int) = not (isNull locals.[slot]) && (connecting.[slot] || wantWrite.[slot])
 
     /// Move bytes from the local socket of slot into sources (at most 16 sources).
-    /// Bytes one of several readable flows may take before the cursor must move.
-    /// A lone flow keeps the old 4096-receive budget.
+    /// `Quantum` counts Receive SYSCALLS, not bytes: one call moves only the credit granted for
+    /// the next source, so a small residual costs a whole call. When several flows are readable
+    /// each gets this many calls before the cursor must move; a lone flow keeps the 4096-call budget.
     static member val Quantum = 16
     member _.ReadCursor
         with get () = readCursor and set value = readCursor <- value
@@ -314,19 +315,24 @@ type FlowBridge(target: EndPoint voption) =
             n <- n + 1
             slot <- armed.NextUp slot
         n
+    /// Read into the sources of slot with at most `limit` Receive calls. The budget counts
+    /// SYSCALLS, not bytes; see `ReadLimited`.
     member this.Read(slot: int, ?limit: int) =
         this.ReadLimited(slot, defaultArg limit 4096)
 
-    member _.ReadLimited(slot: int, limit: int) =
+    /// Move bytes from the local socket of slot into sources, spending at most `maxCalls`
+    /// Receive calls. This is a CALL budget, never a byte budget: one call reads whatever credit
+    /// the peer granted for the next source, so a 7-byte residual still costs one syscall.
+    member _.ReadLimited(slot: int, maxCalls: int) =
         // This pass replaces the previous admission result for this slot.
         bulkAdmissionBlocked.Remove slot
         match locals.[slot] with
         | null -> ()
         | socket ->
-            let mutable budget = max 1 limit
+            let mutable callsLeft = max 1 maxCalls
             let mutable app = Span<byte>.Empty
             let mutable go = true
-            while go && budget > 0 && session.FlowSending slot do
+            while go && callsLeft > 0 && session.FlowSending slot do
                 if session.FlowRoom slot > 0 && session.TryBeginSourceFor(slot, &app) then
                     let mutable err = SocketError.Success
                     let room = session.FlowRoom slot
@@ -345,7 +351,7 @@ type FlowBridge(target: EndPoint voption) =
                     else
                         readBytes <- readBytes + int64 n
                         session.CommitSource(slot, n, false)
-                        budget <- budget - 1
+                        callsLeft <- callsLeft - 1
                 else
                     // Record a real failed bulk admission, not a credit or interactive wait.
                     // The carrier may use this only until the next service round.

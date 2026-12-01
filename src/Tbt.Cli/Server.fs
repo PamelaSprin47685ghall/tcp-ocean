@@ -941,9 +941,14 @@ let private runCore (o: Options) =
                 match tun with
                 | null -> struct (0, 0, 0)
                 | t -> t.TakeRecvWindow()
+            // alloc_kib is CUMULATIVE bytes allocated since process start (never decreases); heap_kib is
+            // the LIVE managed heap. Reading the first as a leak indicator is a standing trap, so both
+            // are printed with unambiguous names.
             let aggregate = "stats sessions=" + string sessions.Count + " sessions_failed=" + string failed
                             + " session_exceptions=" + string faults + " frames_in=" + string fin + " frames_out=" + string fout
-                            + " rss_kib=" + string (rssKiB ()) + " alloc_kib=" + string (GC.GetTotalAllocatedBytes false / 1024L)
+                            + " rss_kib=" + string (rssKiB ())
+                            + " alloc_kib=" + string (GC.GetTotalAllocatedBytes false / 1024L)
+                            + " heap_kib=" + string (GC.GetTotalMemory false / 1024L)
                             + " gc0=" + string (GC.CollectionCount 0)
                             + " recv_calls=" + string recvCalls + " recv_pkts=" + string recvPkts + " recv_max=" + string recvMax
                             + " recv_us=" + string winRecvUs + " recv_us_max=" + string winRecvUsMax

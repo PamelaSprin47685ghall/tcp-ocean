@@ -7,6 +7,10 @@
     <PublishAot Condition="$(RuntimeIdentifier.StartsWith('linux-'))">true</PublishAot>
     <!-- Suppress third-party FSharp.Core summary trim warning; repo assemblies remain under nosinglewarnassembly and TreatWarningsAsErrors. -->
     <NoWarn>$(NoWarn);IL2104</NoWarn>
+    <!-- NU1903 (ILCompiler advisory) is rejected by TreatWarningsAsErrors during
+         NativeAOT publishing. Scope the suppression to AOT builds only: a JIT build
+         keeps full dependency auditing, and no release step needs to remember a flag. -->
+    <NuGetAudit Condition="'$(PublishAot)' == 'true'">false</NuGetAudit>
     <InvariantGlobalization>true</InvariantGlobalization>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <ServerGarbageCollector>false</ServerGarbageCollector>
