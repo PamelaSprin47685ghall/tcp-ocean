@@ -10,10 +10,35 @@ open Tbt.Codec
 open Tbt.Crypto
 open Tbt.Wire
 
+/// The receiver's codec: exactly one of the two exists. Making this a sum type turns
+/// "no decoder at all" — previously encoded as a `null` in the legacy slot — into a state
+/// that cannot be constructed at any call site.
+type RxCodec =
+    | WindowRx of WindowSnapshotDecoder
+    | LegacyRx of ICodecDecoder
+
 [<Sealed>]
-type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: CellOpener, capacitySteps: int, maxPaths: int, ?windowDecoder: WindowSnapshotDecoder) =
-    let window = windowDecoder
-    do if window.IsNone && isNull (box decoder) then nullArg (nameof decoder)
+type RxHalf(symbolSize: int, field: CodeField, codec: RxCodec, opener: CellOpener, capacitySteps: int, maxPaths: int) =
+    let window =
+        match codec with
+        | WindowRx wd -> Some wd
+        | LegacyRx _ -> None
+    /// The legacy decoder; only the `LegacyRx` codec carries one, and every read below is
+    /// guarded by `window.IsNone`; the window arm is therefore unreachable. It is `lazy` so
+    /// that constructing a window codec never forces it, and it faults loudly if a future
+    /// guard omission ever reaches it, instead of surfacing as a null dereference far away.
+    let decoderL : Lazy<ICodecDecoder> =
+        lazy
+            (match codec with
+             | LegacyRx d -> d
+             | WindowRx _ -> failwith "RxHalf: legacy decoder read while the window codec is in use")
+    /// Fail fast at construction: the `LegacyRx` arm must actually carry a decoder, and the
+    /// `WindowRx` arm must not. The old constructor guessed "window mode" from a null in the
+    /// legacy slot; the sum type states the choice, and this rejects a null smuggled into it.
+    do
+        match codec with
+        | LegacyRx d when isNull (box d) -> invalidArg (nameof codec) "LegacyRx carries no decoder; use WindowRx"
+        | _ -> ()
     let counters = RxCounters()
     let hold = ParityHold(symbolSize, 2 * capacitySteps)
     /// Per path: highest step of a DATA or PARITY cell seen, and when the path last gave one.
@@ -80,13 +105,13 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     let reorderSteps = uint64 (max 64 (capacitySteps / 2))
     let mutable flows: FlowTable = Unchecked.defaultof<_>
     let index (t: uint64) = int (t % uint64 capacitySteps)
-    let frontier () = match window with Some wd -> wd.Frontier | None -> decoder.Frontier
-    let seenEnd () = match window with Some wd -> wd.SeenEnd | None -> decoder.SeenEnd
-    let stepUsed t = match window with Some wd -> ValueOption.defaultValue 0 (wd.StepUsed t) | None -> decoder.StepUsed t
-    let isComplete t = match window with Some wd -> wd.IsStepComplete t | None -> decoder.IsStepComplete t
-    let source t s = match window with Some wd -> wd.Source(t, s) | None -> decoder.Source(t, s)
-    let wasRecovered t s = match window with Some wd -> wd.WasRecovered(t, s) | None -> decoder.WasRecovered(t, s)
-    let acknowledgeRecovered t s = match window with Some wd -> wd.AcknowledgeRecovered(t, s) | None -> decoder.AcknowledgeRecovered(t, s)
+    let frontier () = match window with Some wd -> wd.Frontier | None -> decoderL.Value.Frontier
+    let seenEnd () = match window with Some wd -> wd.SeenEnd | None -> decoderL.Value.SeenEnd
+    let stepUsed t = match window with Some wd -> ValueOption.defaultValue 0 (wd.StepUsed t) | None -> decoderL.Value.StepUsed t
+    let isComplete t = match window with Some wd -> wd.IsStepComplete t | None -> decoderL.Value.IsStepComplete t
+    let source t s = match window with Some wd -> wd.Source(t, s) | None -> decoderL.Value.Source(t, s)
+    let wasRecovered t s = match window with Some wd -> wd.WasRecovered(t, s) | None -> decoderL.Value.WasRecovered(t, s)
+    let acknowledgeRecovered t s = match window with Some wd -> wd.AcknowledgeRecovered(t, s) | None -> decoderL.Value.AcknowledgeRecovered(t, s)
 
     // --- Timely (deadline) erasure accounting ---------------------------------------
     // Spec 6.9.4/6.10: the FEC controller's only input is the cell erasure rate of this
@@ -458,7 +483,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     let noteHistory (t: uint64) (kHist: uint32) =
         for i in 0 .. 5 do
             let r = CodeGraph.Strides.[i]
-            if t >= r then decoder.NoteStepUsed(t - r, Meta.kHistAt kHist i) |> ignore
+            if t >= r then decoderL.Value.NoteStepUsed(t - r, Meta.kHistAt kHist i) |> ignore
 
     /// Erasure is the source-cell loss rate: rho is parity per source, so the
     /// estimate must not mix in parity cells. `Aux` also means different things
@@ -537,7 +562,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
         let mutable s = 0
         let mutable recovered = false
         let mutable e = Unchecked.defaultof<SourceEnvelope>
-        let mutable more = match window with Some wd -> wd.TryTakeKnown(&t, &s, &recovered) | None -> decoder.TryTakeKnown(&t, &s, &recovered)
+        let mutable more = match window with Some wd -> wd.TryTakeKnown(&t, &s, &recovered) | None -> decoderL.Value.TryTakeKnown(&t, &s, &recovered)
         while more do
             try
                 if recovered then
@@ -559,11 +584,11 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 elif flows.OnSource(t, s, e) then flows.Pump(int e.FlowSlot)
             finally
                 match window with Some wd -> wd.FinishKnown t | None -> ()
-            more <- match window with Some wd -> wd.TryTakeKnown(&t, &s, &recovered) | None -> decoder.TryTakeKnown(&t, &s, &recovered)
+            more <- match window with Some wd -> wd.TryTakeKnown(&t, &s, &recovered) | None -> decoderL.Value.TryTakeKnown(&t, &s, &recovered)
 
     let offerParity (m: Meta) (symbol: ReadOnlySpan<byte>) =
         counters.ParitiesUsed <- counters.ParitiesUsed + 1L
-        decoder.OfferParity(m.StepId, int m.Slot, field, m.Flags.HasFlag MetaFlags.Urgent, int m.StepUsed, symbol) |> ignore
+        decoderL.Value.OfferParity(m.StepId, int m.Slot, field, m.Flags.HasFlag MetaFlags.Urgent, int m.StepUsed, symbol) |> ignore
 
     /// Evidence that the frontier step lost cells: every active path already gave a cell of
     /// a later step. TCP keeps the order on a path, so nothing sent earlier is still on the way.
@@ -598,7 +623,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 round <- round + 1
                 advanced <- false
                 let curF = frontier ()
-                if curF < seenEnd () && decoder.Deficit(curF, 1) > 0 then
+                if curF < seenEnd () && decoderL.Value.Deficit(curF, 1) > 0 then
                     let mutable i = 0
                     while not advanced && i < hold.Occupied do
                         let mutable hm = Unchecked.defaultof<Meta>
@@ -659,7 +684,6 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
         | None -> ()
 
     member _.Counters = counters
-    member _.Decoder = decoder
 
     /// Inject the transmit half's minimum RTT observation into the receive half's clock
     /// formulas. Called by Session whenever tx.MinRttNs changes.
@@ -691,7 +715,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
         match window with
         | Some wd -> wd.NextGrant()
         | None ->
-            let limit = decoder.BaseStep + uint64 capacitySteps
+            let limit = decoderL.Value.BaseStep + uint64 capacitySteps
             let ack = frontier ()
             if limit <= ack then 0us else uint16 (min 65535UL (limit - ack))
 
@@ -841,7 +865,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
             deliveredFloor <- deliveredFloor + 1UL
         let history = CodeGraph.HistorySpan + 64UL
         let floor = if f > history then f - history else 0UL
-        match window with Some wd -> wd.Advance(clockNs) | None -> decoder.Release(min floor deliveredFloor)
+        match window with Some wd -> wd.Advance(clockNs) | None -> decoderL.Value.Release(min floor deliveredFloor)
         foldEstimate ()
 
     /// Receive pipeline steps 2..7 for one whole frame of path. Return the authenticated
@@ -1015,11 +1039,11 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 | Some entries when int m.Slot < entries.Length -> entries.[int m.Slot] <- None
                 | _ -> ()
                 counters.ErasureCancelled <- counters.ErasureCancelled + 1L
-            if window.IsNone then decoder.OfferSource(m.StepId, int m.Slot, int m.StepUsed, symbol) |> ignore
+            if window.IsNone then decoderL.Value.OfferSource(m.StepId, int m.Slot, int m.StepUsed, symbol) |> ignore
         | CellType.Parity when window.IsSome ->
             if accepted then counters.ParitiesUsed <- counters.ParitiesUsed + 1L
         | CellType.Parity ->
-            if decoder.NoteStepUsed(m.StepId, int m.StepUsed) then
+            if decoderL.Value.NoteStepUsed(m.StepId, int m.StepUsed) then
                 noteHistory m.StepId m.KHist
                 if m.StepId < frontier () then counters.ParitiesUnused <- counters.ParitiesUnused + 1L
                 else
@@ -1043,7 +1067,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                                 hold.Drop()
                         hold.Add(m, now, symbol)
         | CellType.Booster when window.IsSome -> counters.Unsupported <- counters.Unsupported + 1L
-        | CellType.Booster -> decoder.OfferBooster(m.StepId, int m.StepUsed, int m.Slot, symbol) |> ignore
+        | CellType.Booster -> decoderL.Value.OfferBooster(m.StepId, int m.StepUsed, int m.Slot, symbol) |> ignore
         | _ -> counters.Unsupported <- counters.Unsupported + 1L
         drainKnown now
         if window.IsNone then serviceHold now false
@@ -1077,7 +1101,7 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
     member _.OnHeartbeat(t: uint64) =
         match window with
         | Some wd -> if t <> UInt64.MaxValue then wd.ObserveEnd(t + 1UL, clockNs) |> ignore
-        | None -> decoder.NoteSeen t |> ignore
+        | None -> decoderL.Value.NoteSeen t |> ignore
 
     /// NACK state (spec 5.8): the frontier step lacks rank, and a step 65 or more later was
     /// seen or the lack lasted 20 ms. Held parities go to the decoder first. Return the
@@ -1105,11 +1129,16 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
                 if f >= seenEnd () then false
                 else
                     span <- int (min (uint64 Tbt.Wire.WinAck.NackSpanLegacy) (seenEnd () - f))
-                    deficit <- decoder.Deficit(f, span)
+                    deficit <- decoderL.Value.Deficit(f, span)
                     deficit > 0
 
+    /// Window-codec entry point: the legacy slot is absent by construction, not by a null.
     new(symbolSize: int, opener: CellOpener, capacitySteps: int, maxPaths: int, windowDecoder: WindowSnapshotDecoder) =
-        RxHalf(symbolSize, CodeField.Gf2, Unchecked.defaultof<ICodecDecoder>, opener, capacitySteps, maxPaths, windowDecoder = windowDecoder)
+        RxHalf(symbolSize, CodeField.Gf2, WindowRx windowDecoder, opener, capacitySteps, maxPaths)
+
+    /// Legacy-codec entry point: callers that hold a decoder keep their spelling.
+    new(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: CellOpener, capacitySteps: int, maxPaths: int) =
+        RxHalf(symbolSize, field, LegacyRx decoder, opener, capacitySteps, maxPaths)
 
     interface ISourceStore with
         member _.Source(step, slot) = source step slot
@@ -1130,12 +1159,12 @@ type RxHalf(symbolSize: int, field: CodeField, decoder: ICodecDecoder, opener: C
         member this.LastFoldedStep = this.LastFoldedStep
         member this.LastFoldedExpected = this.LastFoldedExpected
         member this.LastFoldedReceived = this.LastFoldedReceived
-        member _.PendingRows = match window with Some wd -> wd.ActiveWindows | None -> decoder.PendingRows
-        member _.FreeRows = match window with Some wd -> wd.FreeWindows | None -> decoder.FreeRows
-        member _.RowsAllocated = match window with Some wd -> wd.MaxWindows | None -> decoder.RowsAllocated
-        member _.StaleRows = match window with Some _ -> 0L | None -> decoder.StaleRows
-        member _.BaseStep = match window with Some wd -> wd.CustodyFrontier | None -> decoder.BaseStep
-        member _.KConflicts = match window with Some wd -> wd.Conflicts | None -> decoder.KConflicts
+        member _.PendingRows = match window with Some wd -> wd.ActiveWindows | None -> decoderL.Value.PendingRows
+        member _.FreeRows = match window with Some wd -> wd.FreeWindows | None -> decoderL.Value.FreeRows
+        member _.RowsAllocated = match window with Some wd -> wd.MaxWindows | None -> decoderL.Value.RowsAllocated
+        member _.StaleRows = match window with Some _ -> 0L | None -> decoderL.Value.StaleRows
+        member _.BaseStep = match window with Some wd -> wd.CustodyFrontier | None -> decoderL.Value.BaseStep
+        member _.KConflicts = match window with Some wd -> wd.Conflicts | None -> decoderL.Value.KConflicts
         member _.SeenEnd = seenEnd ()
         member _.IsStepComplete(step) = isComplete step
         member this.Attach(table) = this.Attach(table)

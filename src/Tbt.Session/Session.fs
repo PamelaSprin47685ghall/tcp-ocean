@@ -142,14 +142,19 @@ type private DecoderStore(decoder: ICodecDecoder) =
 /// receive keys, reloaded whenever the session publishes a key change. A false result
 /// leaves the frame as it was (the session thread then opens it the normal way, which
 /// also covers a key installed after the copy was taken).
+/// One atomic publication of the receive key material. The epoch travels inside the same
+/// immutable value as the array, so a reader can never pair a new epoch with an old array
+/// (or the reverse); the two-field publish this replaces could tear between them.
+type RxKeysSnapshot = { Epoch: int; Material: struct (uint32 * uint64 * byte[])[] }
+
 [<Sealed>]
-type RxPreOpener(pre: CellPreOpener, epoch: unit -> int, snapshot: unit -> struct (uint32 * uint64 * byte[])[]) =
+type RxPreOpener(pre: CellPreOpener, current: unit -> RxKeysSnapshot) =
     let mutable seen = -1
     member _.TryOpen(frame: Span<byte>, path: uint16, counter: byref<uint64>) =
-        let e = epoch ()
-        if e <> seen then
-            pre.Keys.Load(snapshot ())
-            seen <- e
+        let snap = current ()
+        if snap.Epoch <> seen then
+            pre.Keys.Load(snap.Material)
+            seen <- snap.Epoch
         pre.TryDecrypt(frame, path, &counter)
 
 [<Sealed>]
@@ -182,11 +187,13 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     // Receive key material, published for the per-path pre-openers on IO threads:
     // a new array per change, then the epoch moves.
     let rxMaterial = ResizeArray<struct (uint32 * uint64 * byte[])>()
-    let mutable rxSnapshot: struct (uint32 * uint64 * byte[])[] = [||]
-    let mutable rxEpoch = 0
+    /// Published receive key material paired with its epoch. Deliberately NOT named `rxKeys`:
+    /// that name is the live KeyTable above, and a shadowing binding would silently capture it.
+    let mutable rxKeySnapshot : RxKeysSnapshot = { Epoch = 0; Material = [||] }
+    /// Single atomic publish: epoch and material change together or not at all. Only the
+    /// owner thread writes; IO threads read one snapshot through `Volatile.Read`.
     let publishRx () =
-        Volatile.Write(&rxSnapshot, rxMaterial.ToArray())
-        Interlocked.Increment(&rxEpoch) |> ignore
+        Volatile.Write(&rxKeySnapshot, { Epoch = rxKeySnapshot.Epoch + 1; Material = rxMaterial.ToArray() })
     do
         txKeys.Install(0u, ReadOnlySpan(if client then keys.UpKey 0u else keys.DownKey 0u), 0UL)
         let rx0 = Array.copy (if client then keys.DownKey 0u else keys.UpKey 0u)
@@ -202,10 +209,12 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     /// authenticated snapshot metadata, custody and grant. Only one of the two exists.
     let windowDecoder =
         if windowMode then Some (WindowSnapshotDecoder(s, windowWindows, WindowCodec.WindowSessionCodec.MaxDecoderBytes)) else None
-    let decoder: ICodecDecoder =
+    /// The receive codec, chosen once. The sum type carries the invariant that exactly one
+    /// decoder exists, so no call site has to pass a null sentinel for the absent one.
+    let rxCodec : RxCodec =
         match windowDecoder with
-        | Some _ -> Unchecked.defaultof<ICodecDecoder>
-        | None -> Decoder((if client then keys.GraphSeedDown else keys.GraphSeedUp), s, config.WindowSteps, config.MaxRows) :> ICodecDecoder
+        | Some wd -> WindowRx wd
+        | None -> LegacyRx (Decoder((if client then keys.GraphSeedDown else keys.GraphSeedUp), s, config.WindowSteps, config.MaxRows) :> ICodecDecoder)
     let tx =
         TxHalf(txDir, s, fieldOf txDir, encoder, sealer, config.Rho, config.FecAdaptive,
                config.RhoMin, config.RhoMax, config.RhoFloor, config.RhoGain,
@@ -219,9 +228,9 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
             tx.NewRepair <- true
             if not client then tx.EvidenceRepair <- true
     let rx: IRxHalf =
-        match windowDecoder with
-        | Some wd -> RxHalf(s, CodeField.Gf2, Unchecked.defaultof<ICodecDecoder>, opener, effectiveSteps, config.MaxPaths, windowDecoder = wd) :> IRxHalf
-        | None -> RxHalf(s, fieldOf rxDir, decoder, opener, config.WindowSteps, config.MaxPaths) :> IRxHalf
+        match rxCodec with
+        | WindowRx _ -> RxHalf(s, CodeField.Gf2, rxCodec, opener, effectiveSteps, config.MaxPaths) :> IRxHalf
+        | LegacyRx _ -> RxHalf(s, fieldOf rxDir, rxCodec, opener, config.WindowSteps, config.MaxPaths) :> IRxHalf
     let both = Caps.FlowState ||| Caps.FlowState2
     let credit = { config.Credit with Enabled = config.Credit.Enabled && p.Caps &&& both = both }
     let hhfWindowNs = 100_000_000L
@@ -240,9 +249,9 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     /// Sources are borrowed from whichever decoder owns them; the flow table registers the
     /// bytes it keeps and the window receiver releases a window only once nothing holds it.
     let sourceStore: ISourceStore =
-        match windowDecoder with
-        | Some wd -> wd :> ISourceStore
-        | None -> DecoderStore decoder :> ISourceStore
+        match rxCodec with
+        | WindowRx wd -> wd :> ISourceStore
+        | LegacyRx d -> DecoderStore d :> ISourceStore
     let flows = FlowTable(port, sourceStore, Action<uint64, int>(fun t d -> rx.StepUndelivered(t, d)), credit)
     let governor = MemoryGovernor(MemTier.budgetBytes (MemTier.ofCaps p.Caps))
     let flowStatePeriodNs = 10_000_000L
@@ -678,7 +687,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     /// Owner-thread snapshot of first-known window identities in the receive direction.
     member _.WindowKnownCauses =
         match windowDecoder with
-        | Some decoder -> struct (decoder.KnownDirect, decoder.KnownRecovered)
+        | Some wd -> struct (wd.KnownDirect, wd.KnownRecovered)
         | None -> struct (0L, 0L)
     /// Owner-thread snapshot of window codec payload, excluding object headers and other buffers.
     /// None means that the session uses the legacy codec.
@@ -843,7 +852,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     member _.CreatePreOpener() =
         let table = KeyTable(p.Keys.Suite)
         let pre = CellPreOpener(rxDir, s, table, mask (if client then keys.HpDown else keys.HpUp))
-        RxPreOpener(pre, (fun () -> Volatile.Read(&rxEpoch)), (fun () -> Volatile.Read(&rxSnapshot)))
+        RxPreOpener(pre, (fun () -> Volatile.Read(&rxKeySnapshot)))
 
     member private _.OnOpened(path: uint16, frame: Span<byte>, m: Meta, counter: uint64) : uint64 =
             peerSeen <- true
@@ -1022,7 +1031,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         let rowBytes =
             match windowDecoder with
             | Some wd -> wd.AllocatedBytes
-            | None -> decoder.RowMemoryBytes
+            | None -> match rxCodec with LegacyRx d -> d.RowMemoryBytes | WindowRx _ -> 0L
         if encoderBytes <> reportedEncoder then
             governor.Report(GovernorModules.EncoderRing, encoderBytes)
             reportedEncoder <- encoderBytes
