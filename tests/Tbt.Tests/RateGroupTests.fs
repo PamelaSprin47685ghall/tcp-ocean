@@ -648,3 +648,68 @@ let ``a limited round with no backlog stays uninformed`` () =
     r.StepWith(r.RoundBytes, r.RoundBytes, r.Bdp, false) // backlog not noted
     Assert.Equal(seq + 1L, r.Group.SampleSeq)
     Assert.False(r.Group.LastSampleInformed, r.Group.Describe())
+
+/// A group whose rate is established by delivery alone: four 40 ms rounds each deliver
+/// 1 MB, so the estimate settles at 200 Mbit with no send-side bookkeeping and the pacer
+/// buckets start from zero debt.
+let private pacedGroup () =
+    let clock = Clock()
+    let group = RateGroup(clock)
+    let m = Member(40_000_000L)
+    group.Add m
+    for _ in 1 .. 4 do
+        clock.Now <- clock.Now + 40_000_000L
+        m.Delivered <- m.Delivered + 1_000_000L
+        m.LastDelivered <- clock.Now
+        group.Service clock.Now
+    clock, group
+
+/// The whole point of the urgent allowance: at the instant a bulk sender is refused because
+/// the shared bucket is empty, an interactive frame still goes. Without it a paced shared
+/// bottleneck turns one ping into a queueing delay behind an entire bulk backlog.
+[<Fact>]
+let ``an interactive frame goes while the shared bucket refuses bulk`` () =
+    let _, group = pacedGroup ()
+    let l = 1415
+    Assert.True(group.PacingRate > 0.0, "the group must have a rate before the gate can be judged")
+    // The first call refills (the group sat idle for a whole sample), so both buckets reach
+    // their ceilings: the shared one at the same 2 ms burst budget the allowance uses.
+    Assert.True(group.TryTakeUrgent(l, l), group.Describe())
+    let depth = group.UrgentReserve
+    Assert.True(depth > float l, "the allowance must hold more than one frame: " + group.Describe())
+    // Drain the shared bucket to exactly -1 (its ceiling is the same burst budget): bulk is
+    // now refused, interaction is not.
+    group.OnSent (int depth + 1)
+    Assert.False(group.TryTake(l, false), "a negative shared bucket must refuse bulk")
+    Assert.True(group.TryTakeUrgent(l, l), "interaction must survive a bulk-empty bucket: " + group.Describe())
+
+/// The allowance is a bound, not a licence: one interactive burst may overdraw the shared
+/// bucket by at most one urgent reserve, and no further. The clock is frozen for the burst,
+/// so what admits each frame is the overdraft alone, never a refill.
+[<Fact>]
+let ``an interactive burst overdraws the shared bucket only to the urgent reserve`` () =
+    let clock, group = pacedGroup ()
+    let l = 1415
+    Assert.True(group.PacingRate > 0.0, "the group must have a rate before the gate can be judged")
+    let wire0 = group.WireSentBytes
+    let repair0 = group.RepairBytes
+    let mutable admitted = 0
+    while group.TryTakeUrgent(l, l) do
+        group.OnUrgent l
+        admitted <- admitted + 1
+        Assert.True(admitted < 4096, "the urgent allowance must bound the burst: " + group.Describe())
+    Assert.True(admitted > 0, "a full allowance admits at least one interactive frame")
+    // Set by the first Refill above and unchanged while the clock is frozen.
+    let reserve = group.UrgentReserve
+    let sent = int64 admitted * int64 l
+    Assert.True(sent <= int64 reserve,
+                sprintf "urgent sent %d bytes, above its reserve %f" sent reserve)
+    Assert.True(sent > int64 reserve - int64 l,
+                sprintf "urgent sent only %d bytes of a %f reserve: the bound barely bit" sent reserve)
+    // An interactive frame is new unique payload: it feeds the wire-sent sample exactly like
+    // OnSent and never the repair counters, so the delivery-rate estimate keeps its meaning.
+    Assert.Equal(wire0 + sent, group.WireSentBytes)
+    Assert.Equal(repair0, group.RepairBytes)
+    // And the allowance comes back: one reserve interval of clock restores interaction.
+    clock.Now <- clock.Now + 10_000_000L
+    Assert.True(group.TryTakeUrgent(l, l), "the urgent allowance must refill: " + group.Describe())

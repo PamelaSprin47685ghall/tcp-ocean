@@ -91,6 +91,16 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
     let mutable tokensNs = clock.NowNs()
     let mutable repairBytes = 0L
     let mutable repairTokens = 0.0
+    /// Interactive traffic gets its own allowance so a bulk sender that has run the shared
+    /// bucket down cannot starve it. It still pays `tokens`: interaction crosses the same
+    /// bottleneck, and that is what bounds how far ahead of bulk it may run. The allowance
+    /// limits the overdraft one interactive burst may take below zero to `urgentReserve`,
+    /// the same shape as the repair reserve, but it refills at the full measured rate
+    /// instead of half: interaction is new data on the critical path, not a recovery copy.
+    /// `urgentReserve` has exactly one writer, Refill, so the bound in TryTakeUrgent and
+    /// the clamp in OnUrgent can never disagree.
+    let mutable urgentTokens = 0.0
+    let mutable urgentReserve = 0.0
     /// Last sample round in which no path delivered anything (a shared outage).
     let mutable outageNs = Int64.MinValue / 2L
     /// Bytes the group's paths sent (new frames and repair copies), and the send rate of
@@ -250,16 +260,21 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
     member _.Bandwidth = bw
     member _.Ready = bw > 0.0 && minRtt () <> Int64.MaxValue
 
-    /// Refill both buckets; returns the recovery reserve.
+    /// Refill the shared, repair, and interactive buckets; returns the recovery reserve.
     member private _.Refill(l: int) =
         let now = clock.NowNs()
         scanIfStale now
         let rate = gain () * bw
-        let depth = max (4.0 * float l) (rate * 2_000_000.0)
-        let reserve = max (16.0 * float l) (rate * 2_000_000.0)
+        // One bounded burst budget, in bytes, shared by all three ceilings: 2 ms at the
+        // paced rate, floored at a few frames so a small rate still admits a frame.
+        let twoMs = rate * 2_000_000.0
+        let depth = max (4.0 * float l) twoMs
+        let reserve = max (16.0 * float l) twoMs
         let dt = float (now - tokensNs)
         tokens <- min depth (tokens + rate * dt)
         repairTokens <- min reserve (repairTokens + 0.5 * rate * dt)
+        urgentReserve <- max (4.0 * float l) twoMs
+        urgentTokens <- min urgentReserve (urgentTokens + rate * dt)
         tokensNs <- now
         reserve
 
@@ -303,6 +318,19 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
     member this.TryTakeRepair(bytes: int, l: int) =
         let reserve = this.Refill l
         repairTokens >= float bytes && tokens - float bytes >= -reserve
+
+    /// May one interactive frame of `bytes` go now? Interaction rides the same shared
+    /// `tokens` bucket, because it crosses the same bottleneck, but it carries its own
+    /// `urgentTokens` allowance, so a bulk sender that has run the shared bucket down
+    /// cannot starve it. It may overdraw the shared bucket by at most `urgentReserve`:
+    /// bounded the same way the repair reserve is, so one interactive burst can never buy
+    /// an unbounded sprint. Before the first rate sample the pacer has nothing to judge and
+    /// interaction is a trickle the caller's per-round frame budget already bounds, so it is
+    /// not paced at all -- denying it there would drop the first ping of a cold session.
+    member this.TryTakeUrgent(bytes: int, l: int) =
+        this.Refill l |> ignore
+        if bw <= 0.0 then true
+        else urgentTokens >= float bytes && tokens - float bytes >= -urgentReserve
 
     /// Group delivery state to stamp on a frame at send time.
     member _.DeliveredBytes = ackDelivered
@@ -363,7 +391,23 @@ type RateGroup(clock: IClock, ?rateGroupBdpExp: bool) =
         repairBytes <- repairBytes + int64 bytes
         sentBytes <- sentBytes + int64 bytes
 
+    /// One interactive frame went out. It pays the shared bucket and its own allowance, and
+    /// never below the allowance's own bound: the state TryTakeUrgent refuses is the lowest
+    /// state this ever writes, so the bound cannot be walked past by forgetting a gate.
+    /// The bytes count as wire-sent unique payload exactly like OnSent: an interactive frame
+    /// is new data, not a repair copy, so it feeds the delivery-rate sample with the same
+    /// meaning and leaves the repair counters alone.
+    member _.OnUrgent(bytes: int) =
+        tokens <- tokens - float bytes
+        urgentTokens <- max (-urgentReserve) (urgentTokens - float bytes)
+        sentBytes <- sentBytes + int64 bytes
+        sentSinceScan <- sentSinceScan + int64 bytes
+
     member _.RepairBytes = repairBytes
+    /// The interactive overdraft bound as last set by Refill. Read-only: the tests assert
+    /// the burst stays inside it instead of recomputing the ceiling and letting the two
+    /// formulas drift apart.
+    member _.UrgentReserve = urgentReserve
     /// Payload bytes the group's paths put on the wire: new frames and every repair copy.
     member _.WireSentBytes = sentBytes
     /// Unique delivery rate of the last sample (bytes per ns).

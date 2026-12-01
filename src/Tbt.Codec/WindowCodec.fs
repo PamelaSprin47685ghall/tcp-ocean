@@ -41,7 +41,7 @@ let coefficientsFromMask (activeMask: uint64) (degree: int) (seed: uint64) =
 let coefficients (count: int) (degree: int) (seed: uint64) =
     coefficientsFromMask (validMask count) degree seed
 
-/// GF(2) add. AVX2 covers 32 bytes, AdvSimd 16, Vector the host width, then a scalar tail.
+/// GF(2) add. AVX2 covers 32 bytes, AdvSimd and SSE2 16, Vector the host width, then a scalar tail.
 let xorInto (src: ReadOnlySpan<byte>) (dst: Span<byte>) =
     if src.Length <> dst.Length then invalidArg (nameof src) "length mismatch"
     let mutable i = 0
@@ -56,6 +56,14 @@ let xorInto (src: ReadOnlySpan<byte>) (dst: Span<byte>) =
         let sv = MemoryMarshal.Cast<byte, Vector128<byte>>(src.Slice(0, n * 16))
         let dv = MemoryMarshal.Cast<byte, Vector128<byte>>(dst.Slice(0, n * 16))
         for j = 0 to n - 1 do dv.[j] <- dv.[j] ^^^ sv.[j]
+        i <- n * 16
+    elif Sse2.IsSupported then
+        // x64 baseline. The generic Vector<byte> loop below already reaches 16 bytes on this
+        // hardware, but an explicit branch keeps every fixed width one shape.
+        let n = src.Length / 16
+        let sv = MemoryMarshal.Cast<byte, Vector128<byte>>(src.Slice(0, n * 16))
+        let dv = MemoryMarshal.Cast<byte, Vector128<byte>>(dst.Slice(0, n * 16))
+        for j = 0 to n - 1 do dv.[j] <- Sse2.Xor(dv.[j], sv.[j])
         i <- n * 16
     let sv = MemoryMarshal.Cast<byte, Vector<byte>>(src.Slice i)
     let dv = MemoryMarshal.Cast<byte, Vector<byte>>(dst.Slice i)

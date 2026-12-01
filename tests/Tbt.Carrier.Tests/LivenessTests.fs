@@ -180,3 +180,83 @@ let ``immediate commit keeps its synchronous wake and publishes the frame`` () =
     (path :> IPath).CommitFrame()
     Assert.Equal(frameLength, path.PendingTxBytes)
     Assert.True path.HasTxSpace
+
+/// A path stub with no socket: the carrier only reads its identity and `UnsentBytes`.
+let private stubPath (unsent: int) =
+    let mutable pathId = 0us
+    let mutable frameLength = 0
+    { new IPath with
+        member _.PathId with get () = pathId and set v = pathId <- v
+        member _.FrameLength with get () = frameLength and set v = frameLength <- v
+        member _.Alive = true
+        member _.Attach(_) = ()
+        member _.Backlog with set (_: int) = ()
+        member _.Watch(_, _) = ()
+        member _.Receive(_) = ()
+        member _.CanBeginFrame = false
+        member _.TryBeginFrame(_) = false
+        member _.CommitFrame() = ()
+        member _.CommitFrameDeferred() = ()
+        member _.FlushTxWake() = ()
+        member _.Close() = ()
+        member _.UnsentBytes = unsent }
+
+[<Fact>]
+let ``health and class snapshots stay index-aligned for one published path set`` () =
+    // The two arrays are published as one immutable value. A torn pair used to be repaired by
+    // joining ids (O(n*m)); this asserts the invariant that made the join unnecessary: index i
+    // describes the same path in both arrays, so `PlateauIds` can read them pairwise.
+    let clock = TestClock()
+    let psk = Array.init 32 (fun i -> byte (i * 11 + 3))
+    let config = { SessionConfig.defaults with WindowSteps = 512 }
+    let entropy = Entropy()
+    let unixMs = 1_000_000L
+    let offer = ClientOffer(psk, Guid(Array.create 16 3uy), entropy, uint64 unixMs, 1448, 256)
+    let accepted =
+        (ServerOffer([| psk |], entropy, uint16 config.WindowSteps, 256))
+            .TryAccept(ReadOnlySpan offer.Frame, unixMs, 1448)
+    let struct (parameters, _) = offer.TryAccept(ReadOnlySpan accepted.Value.Reply).Value
+    let bridge = FlowBridge ValueNone
+    let session = Session(Role.Client, parameters, bridge, clock, config)
+    bridge.Attach session
+    // No async IO group: posted path ops are applied on this thread, so no owner loop is needed.
+    let carrier = SessionCarrier(session, bridge)
+    carrier.AddPath(stubPath 0)
+    carrier.AddPath(stubPath 7)
+    carrier.AddPath(stubPath 3)
+    carrier.RefreshHealthNow()
+    let health = carrier.SnapshotPathHealth()
+    let classes = carrier.SnapshotClass()
+    Assert.Equal(3, health.Length)
+    Assert.Equal(health.Length, classes.Length)
+    for i in 0 .. health.Length - 1 do
+        let struct (hid, _) = health.[i]
+        let struct (cid, _) = classes.[i]
+        Assert.Equal(hid, cid)
+    // The plateau scan reads the same pair; every id it returns must come from that set.
+    let ids = carrier.PlateauIds()
+    Assert.All(
+        ids,
+        fun id ->
+            Assert.True(
+                Array.exists (fun (struct (hid, _)) -> hid = id) health,
+                "a plateau id must come from the published path set"
+            ))
+    carrier.Close()
+
+[<Fact>]
+let ``describe reports an unknown baseline rtt as a dash and partitions output by lane`` () =
+    // Two contracts this pins, both of which regressed in production before:
+    //   * `minrtt_ms=-` must be decided by the single predicate `Tx.HasMinRttNs`, never by a
+    //     second raw `= Int64.MaxValue` compare that can drift from it;
+    //   * interactive frames are their own lane, so `frames_out` still partitions as
+    //     gate1 + gate2 + gateU + control instead of silently losing them into "never admitted".
+    let clock = TestClock()
+    let carrier, group = makeCarrier clock
+    use cleanup = { new IDisposable with member _.Dispose() = group.Stop() }
+    let line = carrier.Describe()
+    Assert.Contains("minrtt_ms=-", line)
+    Assert.Contains("gateU=0", line)
+    Assert.Contains(" gate1=", line)
+    Assert.Contains(" gate2=", line)
+    carrier.Close()
