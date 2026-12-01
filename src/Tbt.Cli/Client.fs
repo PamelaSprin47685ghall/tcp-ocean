@@ -223,8 +223,7 @@ let private runCore (o: Options) =
     let notsentLowat = SocketTuning.notsentLowatFor (o.Int("notsent-lowat", SocketTuning.NotSentLimit))
     let userTimeoutMs = SocketTuning.userTimeoutMsFor (o.Int("user-timeout-ms", SocketTuning.UserTimeoutMs))
     let txSlots = SocketTuning.txSlotsFor (o.Int("tx-slots", 64))
-    let struct (fecAdaptive, rho0) = fecTuning ()
-    let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); NewRepair = o.Int("new-repair", 0) <> 0; RepairClockMode = repairClockMode o; FecAdaptive = fecAdaptive; Rho = rho0 }
+    let config = sessionConfigFrom o None
     let entropy = SystemEntropy()
     let struct (offerAegis, offerChaCha8, offerChaCha20, offerX25519) = offerFromOptions o
     let rttMs = max 1 (o.Int("rtt-ms", JoinBootstrap.DefaultRttMs))

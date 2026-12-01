@@ -191,6 +191,36 @@ let creditFromOptions (o: Options) =
     let pool = max ((256 * Tbt.Session.CreditPolicy.C0) + win) (o.Int("credit-pool-mib", d.PoolBytes >>> 20) <<< 20)
     { d with FlowWindowMax = win; PoolBytes = pool }
 
+/// The `--window` fallback, and the only place this number is written.
+///
+/// It is NOT a copy of `SessionConfig.defaults.WindowSteps` (4096), and must not be
+/// unified with it: the two mean different things.
+///   * Window mode clamps any value to at most 512 steps (`WindowGeometry.stepsFor`),
+///     so here 1024 and 4096 are bit-identical — the number only has to be "big enough".
+///   * The legacy codec uses it verbatim as the encoder/decoder window (`Encoder`,
+///     `Decoder`, `RxHalf`, and the `decoderBytes` accounting), so inflating it to 4096
+///     would quadruple a legacy session's decode memory and widen its granted window.
+/// The library default stays larger because a direct-API caller never passes through
+/// the CLI's window-mode clamp.
+let defaultWindowSteps = 1024
+
+let windowStepsFrom (o: Options) = o.Int("window", defaultWindowSteps)
+
+/// The one place a CLI invocation becomes a `SessionConfig`. Client and server both
+/// call it, so a new field can no longer be added to one and forgotten in the other.
+/// `maxPaths` is the server-only ceiling; `None` keeps the library value, because a
+/// client never advertises a path count of its own.
+let sessionConfigFrom (o: Options) (maxPaths: int option) : SessionConfig =
+    let struct (fecAdaptive, rho0) = fecTuning ()
+    let config =
+        { SessionConfig.defaults with
+            Credit = creditFromOptions o; WindowSteps = windowStepsFrom o
+            NewRepair = o.Int("new-repair", 0) <> 0; RepairClockMode = repairClockMode o
+            FecAdaptive = fecAdaptive; Rho = rho0 }
+    match maxPaths with
+    | Some n -> { config with MaxPaths = n }
+    | None -> config
+
 let offerFromOptions (o: Options) =
     let struct (aegis, chacha8, chacha20) =
         if o.Has "suites" then Suite.parseOfferList (o.TextOr("suites", ""))

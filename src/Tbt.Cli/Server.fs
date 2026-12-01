@@ -348,8 +348,7 @@ let private runCore (o: Options) =
     // (applied when the session comes up); >0 = that many bytes. Default is
     // TunSndBuf (2 MB).
     let sndBufMode = o.Int("tun-sndbuf", SocketTuning.TunSndBuf)
-    let struct (fecAdaptive, rho0) = fecTuning ()
-    let config = { SessionConfig.defaults with Credit = creditFromOptions o; WindowSteps = o.Int("window", 1024); MaxPaths = maxPaths; NewRepair = o.Int("new-repair", 0) <> 0; RepairClockMode = repairClockMode o; FecAdaptive = fecAdaptive; Rho = rho0 }
+    let config = sessionConfigFrom o (Some maxPaths)
     let entropy = SystemEntropy()
     let clock = CachedClock(SystemClock())
     let probe = SocketTuning.probe ()
