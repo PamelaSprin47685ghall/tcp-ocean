@@ -100,6 +100,14 @@ type ITxHalf =
     /// minimum: on a heterogeneous set the fastest path's minimum declared a healthy
     /// copy on a 400 ms path a proven hole long before it could arrive.
     abstract SetPathRtt: path: uint16 * rttNs: int64 -> unit
+    /// Smallest RTT over the LIVE paths, pushed by the carrier once per batch from the
+    /// kernel's own per-path minimum. This is the baseline of record for every deadline:
+    /// the ack-sample buckets can stay unknown for an entire session, and when they did,
+    /// `minrtt_ms` printed `-` in production and the adaptive erasure deadline never left
+    /// its floor. Replaces the value rather than taking a monotone minimum, so a route
+    /// change that raises the floor is visible instead of being masked forever by a stale
+    /// historical low.
+    abstract SetCarrierMinRtt: rttNs: int64 -> unit
     abstract RttSkipped: int64
     abstract RepairRepeats: int64
     abstract RepairWaitNs: float

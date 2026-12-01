@@ -69,6 +69,38 @@ let ``a queued tail repair does not invalidate a clean RTT sample`` () =
     Assert.False(tx.RepairWaiting)
 
 [<Fact>]
+let ``the carrier baseline RTT alone resolves MinRttNs`` () =
+    // Production printed `minrtt_ms=-` while carrying 30 Mbit: every ack-derived sample was
+    // refused (repair pollution / a stale pre-handshake seal / a clock-domain skew), so the
+    // buckets stayed unknown and every deadline sat on its floor. The kernel's per-path
+    // minimum is already measured, so the carrier pushes it and it must be enough on its own.
+    let tx, _, _ = makeWithClock ()
+    Assert.Equal(Int64.MaxValue, tx.MinRttNs)
+    tx.SetCarrierMinRtt(120_000_000L)
+    Assert.Equal(120_000_000L, tx.MinRttNs)
+
+[<Fact>]
+let ``the carrier baseline tracks route changes instead of pinning the first value`` () =
+    // A monotone minimum would keep the stale 120 ms floor forever and hold every deadline
+    // short after the path actually moved to 200 ms.
+    let tx, _, _ = makeWithClock ()
+    tx.SetCarrierMinRtt(120_000_000L)
+    Assert.Equal(120_000_000L, tx.MinRttNs)
+    tx.SetCarrierMinRtt(200_000_000L)
+    Assert.Equal(200_000_000L, tx.MinRttNs)
+
+[<Fact>]
+let ``the carrier baseline ignores unknown and non-positive samples`` () =
+    // The carrier may see an empty batch, a mock path, or a kernel without TCP_INFO. A zero
+    // would silently mean "unknown path RTT" and disable every deadline.
+    let tx, _, _ = makeWithClock ()
+    tx.SetCarrierMinRtt(150_000_000L)
+    tx.SetCarrierMinRtt(0L)
+    tx.SetCarrierMinRtt(-1L)
+    tx.SetCarrierMinRtt(Int64.MaxValue)
+    Assert.Equal(150_000_000L, tx.MinRttNs)
+
+[<Fact>]
 let ``new repair sampling skips an ancient clean step beyond sixteen repaired steps`` () =
     let tx, _, clock = makeWithCapacity 32
     tx.NewRepair <- true

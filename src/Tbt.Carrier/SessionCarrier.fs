@@ -844,6 +844,15 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let mutable beginFailed = Array.zeroCreate<bool> 512
     // Effective delivery rates from the current credit calculation, indexed by rank.
     let mutable batchRates = Array.zeroCreate<int64> 512
+    /// Health of the ranked window, snapshotted once per batch. The per-frame send path used
+    /// to probe the instance-keyed dictionary five times per round; rankedOrder is frozen for
+    /// the whole batch, so a rank index is a stable key here.
+    let mutable batchHealth = Array.create 512 Unchecked.defaultof<PathHealth>
+    /// How many rank slots of `batchHealth` this batch filled. A widened scanLimit exposes
+    /// ranks beyond it, which fall back to the dictionary for that batch only.
+    let mutable batchHealthFilled = 0
+    /// Last baseline RTT (ns) handed to the session, so an unchanged batch costs no call.
+    let mutable lastCarrierMinRttNs = Int64.MaxValue
     /// writeBatch gate diagnostics. Cumulative; the difference between two
     /// Describe windows is the per-window rate.
     let mutable gate1Pass = 0L
@@ -890,6 +899,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             beginFailed <- Array.zeroCreate<bool> grown
             batchRates <- Array.zeroCreate<int64> grown
             batchCredit <- Array.zeroCreate<int64> grown
+            batchHealth <- Array.create grown Unchecked.defaultof<PathHealth>
         Array.fill beginFailed 0 beginFailed.Length false
         // Rank against one snapshot, then index *that* array. `rankedOrder` holds positions, so
         // reading `paths.[idx]` would apply an old position to a newer array: after a concurrent
@@ -992,15 +1002,28 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             let mutable healthSkipBudget = max 1 scanLimit
             let mutable maxRate = 0L
             let mutable measured = 0
+            let mutable batchMinRttNs = Int64.MaxValue
             // Weight credit by effective delivery so retransmissions do not earn the same
             // share as useful delivery.
             for k in 0 .. scanLimit - 1 do
                 let h = healthOf live.[rankedOrder.[k]]
+                batchHealth.[k] <- h
+                // Live-path baseline RTT from the kernel's own per-path minimum. Without this
+                // the session stayed at the unknown sentinel for a whole production run
+                // (`minrtt_ms=-`) and every deadline derived from it sat on its floor.
+                if h.Valid then
+                    let pathMinNs =
+                        (if h.MinRttUs > 0u then int64 h.MinRttUs else int64 h.RttUs) * 1000L
+                    if pathMinNs > 0L && pathMinNs < batchMinRttNs then batchMinRttNs <- pathMinNs
                 let e = effectiveDeliveryRate h
                 batchRates.[k] <- e
                 if e > 0L then
                     measured <- measured + 1
                     maxRate <- max maxRate e
+            batchHealthFilled <- scanLimit
+            if batchMinRttNs < Int64.MaxValue && batchMinRttNs <> lastCarrierMinRttNs then
+                session.Tx.SetCarrierMinRtt batchMinRttNs
+                lastCarrierMinRttNs <- batchMinRttNs
             let weighted = measured >= 2 && maxRate > 0L
             if weighted && not creditSnapshotted then
                 // Copy the instance-keyed balances into the rank-indexed mirror once.
@@ -1050,7 +1073,11 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                         blocked <- blocked + 1
                         if blocked >= scanLimit then beginBlockedAll <- true
                     else
-                        let h = healthOf link
+                        // Rank-cached: the snapshot is taken once per batch and rankedOrder is
+                        // frozen for it, so this is the same value without the dictionary probe.
+                        let h =
+                            if rankPos < batchHealthFilled then batchHealth.[rankPos]
+                            else healthOf link
                         // Cached sample only. A positive DeliveryRate scales the queue; no sample
                         // uses the 16 KiB probe inside rateAwareLimits, not the 64 KiB cwnd floor.
                         let struct (pathPass1, pathPass2) =

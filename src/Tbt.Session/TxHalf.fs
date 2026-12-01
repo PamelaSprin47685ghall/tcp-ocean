@@ -360,6 +360,15 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// Windowed minimum of clean RTT samples: the min of this bucket and minPrevNs.
     let mutable minCurNs = Int64.MaxValue
     let mutable minPrevNs = Int64.MaxValue
+    /// Smallest RTT over the LIVE paths, pushed by the carrier each batch from the kernel's
+    /// own per-path minimum (TCP_INFO). The buckets above are an ack-derived refinement and
+    /// can stay unknown for a whole session: repair pollution, a seal stamped before the
+    /// handshake, or a clock-domain skew between `Seal` and `OnPeerAck` each silence them
+    /// silently. Production carried 30 Mbit with `minrtt_ms=-`, which pinned every deadline
+    /// to its floor. The kernel already measures this RTT, so it is the baseline of record.
+    let mutable carrierMinRttNs = Int64.MaxValue
+    /// Single source of truth for "the smallest RTT this direction has evidence for".
+    let baselineMinRttNs () = min (min minCurNs minPrevNs) carrierMinRttNs
     let mutable minSinceNs = 0L
     /// Minima of the five 10 s buckets before the current one: minPrevNs is their min,
     /// so the window is 60 s. It used to be one previous bucket (10-20 s), and that
@@ -398,7 +407,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// first 300 ms sample for many acks (rtt_skipped stays high), and every
     /// deadline derived from SRTT was short.
     let clampSrttToObservedMin () =
-        let observed = min minCurNs minPrevNs
+        let observed = baselineMinRttNs ()
         // `SrttNs >= MinRttNs` is a product invariant, not a preference. The first
         // window used to be exempt so one large sample would not erase the EWMA
         // smoothing; that exemption let a live 310 ms link report srtt=189 for as
@@ -705,11 +714,14 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     uniqueAcked <- uniqueAcked + int64 uniqueCells.[index tAck]
                     uniqueCells.[index tAck] <- 0
                     tAck <- tAck + 1UL
-                let now = clock.NowNs()
+                // `Seal` stamps with FreshNs; sampling with the cached clock can read a
+                // timestamp behind the seal, so `sample` goes negative and the guard below
+                // drops it without a counter moving (G4). One refresh per report is cheap.
+                let now = clock.FreshNs()
                 if newRepair then
                     // A BOOSTER cannot complete a minRTT after it was sent: an earlier
                     // ack is the original first copy arriving — the repair was spurious.
-                    let minRtt = min minCurNs minPrevNs
+                    let minRtt = baselineMinRttNs ()
                     let mutable tSp = peerAck
                     while tSp < ack do
                         let bi = int (tSp % uint64 boostSentNs.Length)
@@ -845,7 +857,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         let before = erasure
         // Refresh the queueing ratio the rho controller reads: a real minRtt sample and a
         // srtt above it mean this direction is queueing behind its own sends.
-        let minRtt = min minCurNs minPrevNs
+        let minRtt = baselineMinRttNs ()
         if minRtt <> Int64.MaxValue && minRtt > 0L then
             rttRatio <- srttNs / float minRtt
         adaptRho mean burst
@@ -855,10 +867,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.SrttNs =
         // Last line of defence: the invariant must hold for every reader, even
         // on an ack path that produced no new sample (idle downlink).
-        let observed = min minCurNs minPrevNs
+        let observed = baselineMinRttNs ()
         if observed <> Int64.MaxValue && srttNs < float observed then float observed else srttNs
-    /// Windowed minimum RTT sample (Int64.MaxValue before the first clean sample).
-    member _.MinRttNs = min minCurNs minPrevNs
+    /// Smallest RTT this direction has evidence for (Int64.MaxValue before any sample).
+    member _.MinRttNs = baselineMinRttNs ()
     /// RTT samples skipped by the Karn rule.
     member _.RttSkipped = rttSkipped
     /// Times a step was repaired again after its last-repair wait ran out.
@@ -870,7 +882,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// of the two deadline sites — tail deadline and window-repair cooldown — from SRTT to
     /// 1.25 × minRTT, so an inflated SRTT cannot stretch the repair clock.
     member _.RepairWaitNs =
-        let m = min minCurNs minPrevNs
+        let m = baselineMinRttNs ()
         if m = Int64.MaxValue then 1.05 * srttNs
         elif not newRepair then 1.05 * float m
         else
@@ -938,7 +950,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // The step's carrying path sets its arrival budget when known; the session
                 // minimum is only a fallback for a copy that left before any sample.
                 let r = firstSendRttNs.[si]
-                if r > 0L then r else min minCurNs minPrevNs
+                if r > 0L then r else baselineMinRttNs ()
             let sentAt = firstSendNs.[si]
             let reference = if sentAt > 0L then sentAt else sealNs.[si]
             let waited =
@@ -991,7 +1003,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // The step's carrying path sets its arrival budget when known; the session
                 // minimum is only a fallback for a copy that left before any sample.
                 let r = firstSendRttNs.[si]
-                if r > 0L then r else min minCurNs minPrevNs
+                if r > 0L then r else baselineMinRttNs ()
             let sentAt = firstSendNs.[si]
             let reference = if sentAt > 0L then sentAt else sealNs.[si]
             let waited =
@@ -1025,7 +1037,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             // not late because a 400 ms peer step was acknowledged. The tail branch keeps
             // sealNs + RepairWait, which is path-independent by construction.
             let r = firstSendRttNs.[si]
-            if r > 0L then r else min minCurNs minPrevNs
+            if r > 0L then r else baselineMinRttNs ()
         let tail = int64 this.RepairWaitNs
         let later = peerSeenHi
         let first =
@@ -1043,7 +1055,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member private this.StepDue(t: uint64, now: int64) =
         let si = int (t % uint64 sealNs.Length)
         let sealAt = sealNs.[si]
-        let minRtt = min minCurNs minPrevNs
+        let minRtt = baselineMinRttNs ()
         minRtt <> Int64.MaxValue && t >= peerAck && t < encoder.Head && encoder.StepUsed t > 0
         && sealAt > 0L && now >= this.DueAt t
 
@@ -1100,7 +1112,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
 
     /// Pop every step whose deadline has passed; O(due this call).
     member private this.DrainDueRepairs() =
-        let minRtt = min minCurNs minPrevNs
+        let minRtt = baselineMinRttNs ()
         if minRtt = Int64.MaxValue then ()
         else
             let now = clock.FreshNs()
@@ -1196,7 +1208,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                             invalidOp "window repair capacity invariant violated"
         elif newRepair then
             let span = int (min (uint64 (min span CodeGraph.MaxBoosterSpan)) (encoder.Head - min tLo encoder.Head))
-            let minRtt = min minCurNs minPrevNs
+            let minRtt = baselineMinRttNs ()
             if minRtt = Int64.MaxValue || tLo < peerAck || span < 1 || deficit < 1 then ()
             else
                 let share = max 1 (int (ceil (float deficit / float span)))
@@ -1284,7 +1296,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // 1.25 × minRTT + 2·RTTVAR: on a lossy uplink the measured SRTT inflates with
                 // the queue, and a tail clock that follows it starves the very repair that
                 // would drain the tail.
-                let minRtt = min minCurNs minPrevNs
+                let minRtt = baselineMinRttNs ()
                 let basis =
                     if repairClockMode = RepairClockMode.MinRtt && minRtt <> Int64.MaxValue then
                         int64 (1.25 * float minRtt) + max 25_000_000L (int64 (2.0 * rttvarNs))
@@ -1543,10 +1555,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // acknowledgement could return. The cooldown basis follows
                         // `RepairClockMode`: SRTT by default, 1.25 × minRTT under `MinRtt`, with
                         // the 2·RTTVAR allowance shared by both so a retry never precedes a reply.
-                        let rttKnown = min minCurNs minPrevNs <> Int64.MaxValue
+                        let rttKnown = baselineMinRttNs () <> Int64.MaxValue
                         let cooldown =
                             if rttKnown then
-                                let minRtt = min minCurNs minPrevNs
+                                let minRtt = baselineMinRttNs ()
                                 let basis =
                                     if repairClockMode = RepairClockMode.MinRtt then int64 (1.25 * float minRtt)
                                     else int64 srttNs
@@ -1667,6 +1679,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// carrier_wm of path (largest DATA/PARITY step sent on it).
     member _.CarrierWm(path: uint16) = carrierWm.[int path]
 
+    /// Smallest RTT over the live paths, pushed by the carrier each batch from the kernel's
+    /// own per-path minimum. REPLACE semantics, not a monotone minimum: a route change that
+    /// raises the floor must be visible. See `ITxHalf.SetCarrierMinRtt`.
+    member _.SetCarrierMinRtt(rttNs: int64) =
+        if rttNs > 0L && rttNs < Int64.MaxValue then carrierMinRttNs <- rttNs
+
     interface ITxHalf with
         member this.Rho = this.Rho
         member this.CellLoss = this.CellLoss
@@ -1723,6 +1741,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             let p = int path
             if p >= 0 && p < pathRttNs.Length && rttNs > 0L && rttNs < Int64.MaxValue then
                 pathRttNs.[p] <- rttNs
+        member this.SetCarrierMinRtt(rttNs) = this.SetCarrierMinRtt(rttNs)
         member this.RttSkipped = this.RttSkipped
         member this.RepairRepeats = this.RepairRepeats
         member this.RepairWaitNs = this.RepairWaitNs
