@@ -948,3 +948,12 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         member this.CommitFrameDeferred() = this.CommitFrameDeferred()
         member this.FlushTxWake() = this.FlushTxWake()
         member this.Close() = this.Close()
+
+    /// AsyncPathLink cached a `TCP_INFO` snapshot and a refresh cadence all along; it simply
+    /// never said so. Without this declaration the carrier had to type-test the concrete class
+    /// as a second case behind `IPathHealth`, which is a per-frame, per-path cost paid to work
+    /// around a missing declaration rather than a real distinction. `healthOf` is now one case
+    /// plus a neutral fallback for the paths that genuinely have no TCP state.
+    interface IPathHealth with
+        member this.Health = this.Health
+        member this.RefreshHealth(nowNs, minIntervalNs) = this.RefreshHealth(nowNs, minIntervalNs)

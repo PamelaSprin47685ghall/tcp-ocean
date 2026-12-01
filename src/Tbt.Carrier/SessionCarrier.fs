@@ -8,59 +8,6 @@ open System.Collections.Concurrent
 open Tbt.Contracts
 open Tbt.Session
 
-/// Pure accounting for the unpaced repair budget. A repair attempt that Prepare invalidated
-/// and that fell through to ordinary DATA is not a repair and must not reset the counter.
-module SessionCarrierInternals =
-    let advanceRepairCredit (previous: int) (renderedRepair: bool) (renderedData: bool) =
-        if renderedRepair then 0
-        elif renderedData then previous + 1
-        else previous
-
-    /// Freshness window of a per-path BDP sample, in ns. refreshHealthAndRank refreshes
-    /// `batch` paths per 50 ms tick and rotates its cursor, so one full sweep of `n` paths
-    /// takes `ticks` ticks. The window is twice that period: a shorter one would
-    /// systematically discard paths that merely wait their turn in the rotation, and a
-    /// hardcoded constant would break as soon as the batch formula changed. No paths,
-    /// no window.
-    let freshnessWindowNs (paths: int) : int64 =
-        if paths <= 0 then 0L
-        else
-            let batch = if paths <= 128 then paths else max 64 (paths / 3)
-            let ticks = (paths + batch - 1) / batch
-            int64 ticks * 2L * 50_000_000L
-
-    /// Sum the capacity BDP (bytes) of the paths whose health sample is fresh enough to use:
-    /// deliveryRate (B/s) times minRtt (us) over 1e6 for samples with a positive rate and
-    /// min RTT whose age (now - SampledNs) lies in [0, window]. A negative age (clock stepped
-    /// back) and an age beyond the window (clock jumped forward or the path stopped being
-    /// sampled) are both excluded; a 0 here leaves the group cap on its plain product. Reads
-    /// a published snapshot, so it allocates nothing.
-    let freshBdpSumFromSnap (nowNs: int64) (windowNs: int64) (snap: struct (uint16 * PathHealth)[]) : int64 =
-        let mutable sum = 0.0
-        for i in 0 .. snap.Length - 1 do
-            let struct (_, h) = snap.[i]
-            if h.Valid && h.RateValid && h.DeliveryRate > 0L && h.MinRttUs > 0u then
-                let age = nowNs - h.SampledNs
-                if age >= 0L && age <= windowNs then
-                    sum <- sum + float h.DeliveryRate * float h.MinRttUs / 1e6
-        int64 sum
-
-// A finite overload set avoids a nullable constraint-solver slowdown in Describe.
-// Each overload delegates to the matching StringBuilder overload without changing formatting.
-[<AutoOpen>]
-module private DescribeBuilderExtensions =
-    type System.Text.StringBuilder with
-        member sb.AppendValue(value: string) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: char) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: int) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: int64) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: uint64) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: uint32) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: uint16) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: byte) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: float) : System.Text.StringBuilder = sb.Append(value)
-        member sb.AppendValue(value: bool) : System.Text.StringBuilder = sb.Append(value)
-
 /// One session-level member of the client uplink RateGroup. Delivery for rate
 /// samples is arrival evidence (WIN_ACK t_hi / UniqueArrived), not only
 /// cumulative peer_ack: a later-seen step means the bottleneck already carried
@@ -96,154 +43,6 @@ type private SessionRateMember(session: Session, frameOf: unit -> int, uniqueOut
         /// Summed per-path capacity BDP (bytes) from the carrier's ranking rebuild;
         /// 0 while --rate-group-bdp-exp is off.
         member _.BdpBytes = bdpOf()
-
-/// The live path set, published as immutable snapshots.
-///
-/// A `List<IPath>` cannot be shared here. `AsyncSession.Stop` does `t.Join 5000 |> ignore`
-/// and then calls `Close`, so a slow loop lets `Close` run on the Stop thread while the
-/// owning thread is inside `Watch`/`writeBatch`/`prune`; and with no async IO group the
-/// carrier is driven inline, so `AddPath` runs on the accept thread. `MemoryBarrier` orders
-/// memory operations — it does not stop one thread from mutating a `List` that another is
-/// enumerating or indexing, which is undefined behaviour (`InvalidOperationException`, null
-/// slots, lost entries).
-///
-/// So mutations rebuild the array, publish it with a release store, and readers take one
-/// acquire load: an index never shifts under a reader, an enumeration cannot be invalidated,
-/// and no entry is ever seen half-written. The mutations are serialised by `gate` so a
-/// concurrent `Add` cannot lose a neighbour. All of them are rare (JOIN, replacement, prune,
-/// `Close`), so the copy costs nothing on the frame path.
-[<Sealed>]
-type PathSet() =
-    let gate = obj ()
-    let mutable items: IPath[] = Array.Empty<IPath>()
-    let snapshot () = System.Threading.Volatile.Read(&items)
-
-    /// Bumped inside `gate` by every mutation, so it orders with the published array.
-    ///
-    /// It has to live here, not in the session: a reader that takes the array and then reads a
-    /// version kept elsewhere can pair a pre-change array with a post-change version, and then
-    /// conclude "nothing changed" while holding a snapshot that points at a removed, closed path.
-    let mutable version = 0L
-
-    let publish (next: IPath[]) =
-        System.Threading.Volatile.Write(&items, next)
-        version <- version + 1L
-
-    /// Structural change counter. Equal to the version of any snapshot taken at the same moment.
-    member _.Version = System.Threading.Volatile.Read(&version)
-
-    /// One array and the version it belongs to, from a single critical section.
-    ///
-    /// This is the pair a consumer needs: snapshot taken at `v`, and any later mutation produces
-    /// `Version > v`, so comparing the two answers "has anything changed since this snapshot?"
-    /// without a window in which the answer can be wrong.
-    member _.SnapshotWithVersion() : IPath[] * int64 =
-        lock gate (fun () -> (snapshot (), version))
-
-    member _.Count = (snapshot ()).Length
-    member _.Item with get (i: int) = (snapshot ()).[i]
-    member _.ToArray() = snapshot ()
-
-    member _.Add(p: IPath) =
-        lock gate (fun () ->
-            let cur = snapshot ()
-            let next = Array.zeroCreate<IPath>(cur.Length + 1)
-            Array.blit cur 0 next 0 cur.Length
-            next.[cur.Length] <- p
-            publish next)
-
-    /// Publish one replacement snapshot and return the displaced path, if any.
-    member _.Swap(p: IPath) =
-        lock gate (fun () ->
-            let cur = snapshot ()
-            let mutable i = 0
-            while i < cur.Length && cur.[i].PathId <> p.PathId do i <- i + 1
-            if i = cur.Length then
-                let next = Array.zeroCreate<IPath>(cur.Length + 1)
-                Array.blit cur 0 next 0 cur.Length
-                next.[cur.Length] <- p
-                publish next
-                None
-            else
-                let next = Array.copy cur
-                let old = next.[i]
-                next.[i] <- p
-                publish next
-                Some old)
-
-    member _.RemoveAt(i: int) =
-        lock gate (fun () ->
-            let cur = snapshot ()
-            if i >= 0 && i < cur.Length then
-                let next = Array.zeroCreate<IPath>(cur.Length - 1)
-                Array.blit cur 0 next 0 i
-                Array.blit cur (i + 1) next i (cur.Length - i - 1)
-                publish next)
-
-    member _.FindIndex(pred: IPath -> bool) =
-        let cur = snapshot ()
-        let mutable i = 0
-        let mutable found = -1
-        while found < 0 && i < cur.Length do
-            if pred cur.[i] then found <- i
-            i <- i + 1
-        found
-
-    member _.Clear() =
-        lock gate (fun () -> publish (Array.Empty<IPath>()))
-
-    /// Remove the first entry matching `pred` and hand it to the caller, atomically.
-    ///
-    /// This is the only safe way to "close path X on this thread": `FindIndex` then `.[i]` then
-    /// `RemoveAt i` are three different snapshots, so a concurrent `Add`/`Remove` between them
-    /// either removes a *different* path than the one about to be closed, or removes the right
-    /// index from a set that no longer holds it. Both outcomes leak a socket: one path is closed
-    /// while still listed, the other is delisted and never closed. Deciding and removing under
-    /// one lock makes "who owns this object now" a single fact, and the returned value is the
-    /// only owner — so `Close` and this cannot both close it.
-    member _.TakeIf(pred: IPath -> bool) : IPath option =
-        lock gate (fun () ->
-            let cur = snapshot ()
-            let mutable i = 0
-            let mutable found = -1
-            while found < 0 && i < cur.Length do
-                if pred cur.[i] then found <- i
-                i <- i + 1
-            if found < 0 then None
-            else
-                let victim = cur.[found]
-                let next = Array.zeroCreate<IPath>(cur.Length - 1)
-                Array.blit cur 0 next 0 found
-                Array.blit cur (found + 1) next found (cur.Length - found - 1)
-                publish next
-                Some victim)
-
-    /// Detach every entry and return them, atomically.
-    ///
-    /// `Close` needs the set to be empty before it starts closing sockets: taking a snapshot and
-    /// then calling `Clear` leaves a window in which an add both lands in that snapshot (so it is
-    /// closed here) and survives the clear (so `AddPathNowOpen`'s recheck finds and closes it
-    /// too). One atomic take means exactly one side owns each path.
-    member _.DrainAll() : IPath[] =
-        lock gate (fun () ->
-            let cur = snapshot ()
-            publish (Array.Empty<IPath>())
-            cur)
-
-    /// Allocation-free enumeration: `for link in paths` binds the struct enumerator below, so a
-    /// round over the path set costs zero bytes. A boxed `IEnumerator` would allocate one object
-    /// per round — `BridgeTests` asserts the round loop allocates nothing once warm, and that
-    /// assertion is the guard against per-frame garbage.
-    member _.GetEnumerator() = PathEnum(snapshot ())
-
-and [<Struct>] PathEnum =
-    val mutable private items: IPath[]
-    val mutable private idx: int
-    new (src: IPath[]) = { items = src; idx = -1 }
-    member this.MoveNext() =
-        this.idx <- this.idx + 1
-        this.idx < this.items.Length
-    member this.Current = this.items.[this.idx]
 
 /// A path change posted to the thread that owns SessionCarrier.paths.
 /// The accept loop joins and replaces paths from its own thread while an async
@@ -304,8 +103,8 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let paths = PathSet()
     /// Copy of the path ids in `paths`, republished by the owning thread after every
     /// change. The accept loop (server JOIN admission, client PathPool) runs on another
-    /// thread in async mode and used to read `paths` directly: List.Exists racing a
-    /// RemoveAt on the coordinator saw a null slot and killed the server
+    /// thread in async mode and used to read `paths` directly: an index-based removal on
+    /// the coordinator saw a null slot and killed the server
     /// (NullReferenceException in HasPath when a client reconnected).
     let mutable pathLiveness =
         { Ids = Array.Empty<uint16>()
@@ -368,16 +167,17 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let pendDiagBuf = System.Text.StringBuilder(128)
     let describeBuf = System.Text.StringBuilder(4096)
 
+    /// The one health source. Every path that owns a kernel socket declares `IPathHealth`;
+    /// the rest (TUN, unit-test stubs) are neutral by definition, so this is one case and a
+    /// fallback rather than a type ladder that has to grow with each new path kind.
     let healthOf (link: IPath) : PathHealth =
         match link with
         | :? IPathHealth as h -> h.Health
-        | :? AsyncPathLink as ap -> ap.Health
         | _ -> PathHealth.unknown
 
     let refreshPathHealth (link: IPath) (nowNs: int64) (minIntervalNs: int64) =
         match link with
         | :? IPathHealth as h -> h.RefreshHealth(nowNs, minIntervalNs)
-        | :? AsyncPathLink as ap -> ap.RefreshHealth(nowNs, minIntervalNs)
         | _ -> ()
 
     /// Tier 0 = healthy Open with headroom (or neutral non-kernel path),
@@ -399,7 +199,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         elif h.CaState >= 2uy || h.Lost > 0u then 1
         elif h.CaState = 0uy && h.Retrans = 0u && h.RetransRate < 0.15
              && (h.CwndBytes = 0u || h.UnackedBytes < (h.CwndBytes * 9u) / 10u)
-             && (h.MinRttUs = 0u || h.RttUs <= h.MinRttUs * 3u / 2u) then 0
+             && PathHealth.rttNearFloor h then 0
         else 1
 
     let healthRank (h: PathHealth) =
@@ -479,7 +279,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             let struct (_, h) = pSnap.[i]
             if h.Valid then
                 validN <- validN + 1
-                if h.MinRttUs > 0u && h.RttUs >= h.MinRttUs * 3u / 2u && h.RetransRate >= 0.02 then
+                if PathHealth.rttInflated h && h.RetransRate >= 0.02 then
                     inflated <- inflated + 1
         let hint, _ = PathClass.sessionHint kinds inflated validN widenObserver.Hint
         sessionKind <- hint
@@ -1939,8 +1739,8 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             | _ -> ()
             if System.Threading.Volatile.Read(&closed) <> 0 then
                 // Take the path out atomically and close it only if this thread actually took it:
-                // `Close` may have drained the set and closed it already, and a `FindIndex` +
-                // `RemoveAt` pair across snapshots could delist a *different* path instead.
+                // `Close` may have drained the set and closed it already, and finding an index in
+                // one snapshot and removing it in another could delist a *different* path instead.
                 match paths.TakeIf(fun p -> obj.ReferenceEquals(p, path)) with
                 | Some victim ->
                     System.Threading.Interlocked.Increment(&pathVersion) |> ignore
@@ -1966,9 +1766,10 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         else this.RemovePathOpen pathId
 
     member private this.RemovePathOpen(pathId: uint16) =
-        // Decide and remove in one step: `FindIndex` then `.[i]` then `RemoveAt i` are three
-        // snapshots, so a concurrent add/remove could delist a different path than the one about
-        // to be closed. Whoever gets the object out of the set is its only owner.
+        // Decide and remove in one step: finding an index, reading `Item i` and removing that
+        // index are three snapshots, so a concurrent add/remove could delist a different path
+        // than the one about to be closed. Whoever gets the object out of the set is its only
+        // owner.
         match paths.TakeIf(fun p -> p.PathId = pathId) with
         | Some victim ->
             System.Threading.Interlocked.Increment(&pathVersion) |> ignore

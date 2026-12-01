@@ -294,6 +294,21 @@ module PathHealth =
     /// wrap uint32, so the `MinRttUs * 3u / 2u` comparisons are overflow-free.
     let [<Literal>] MaxValidMinRttUs = 60_000_000L
 
+    /// The path's RTT has climbed to at least 3/2 of its own minimum: the queue in front of
+    /// it, not the link, is holding the bytes. `MinRttUs = 0u` means "no sample" (see
+    /// `minRtt`), so an unsampled path is never reported as inflated.
+    ///
+    /// This is the *statistic*: `publishClass` pairs it with a loss rate to count genuinely
+    /// queueing paths. `rttNearFloor` below is the different question the health tier asks,
+    /// and its boundary is `>=` against `<=` on purpose — a path exactly at 1.5 × minRTT is
+    /// inflated for the statistic and still near its floor for tiering. Do not merge them.
+    let rttInflated (h: PathHealth) = h.MinRttUs > 0u && h.RttUs >= h.MinRttUs * 3u / 2u
+
+    /// The complement boundary used by `healthTier`: an unsampled path, or one whose RTT is
+    /// still at or below 3/2 of its minimum, is not queueing. Kept as its own predicate so
+    /// neither caller has to reproduce the 3/2 expression inline.
+    let rttNearFloor (h: PathHealth) = h.MinRttUs = 0u || h.RttUs <= h.MinRttUs * 3u / 2u
+
     let private u32 (value: int64) =
         if value <= 0L then 0u
         elif value > int64 UInt32.MaxValue then UInt32.MaxValue
