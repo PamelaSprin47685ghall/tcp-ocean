@@ -284,3 +284,31 @@ let ``every branch and boundary of rateAwareLimits matches the four-invariant re
                             if not valid || (rateValid && rate <= 0L) then
                                 Assert.Equal(SocketTuning.GatePass1Limit, actual1)
                                 Assert.Equal(min ceiling 16384, actual2)
+
+[<Fact>]
+let ``a kernel min-RTT sentinel becomes unknown at one boundary and cannot wrap`` () =
+    // Linux reports `tcpi_min_rtt = ~0U` while it holds no sample, and a short TCP_INFO record
+    // leaves the field at -1. Both used to pass `MinRttUs > 0u`, turning the sentinel into a
+    // 4294-second minimum RTT and wrapping `MinRttUs * 3u / 2u` in uint32 arithmetic. One
+    // boundary in PathHealth.ofInfo now makes `MinRttUs = 0u <=> unknown` true everywhere.
+    let infoWithMinRtt (minRttUs: int64) : Tbt.Carrier.KernelTcpInfo =
+        { CwndBytes = 40L * 1448L; SsthreshBytes = -1L; UnackedBytes = 0L
+          SendWindowBytes = 65_536L; NotSentBytes = 0L; RttUs = 40_000L; RtoUs = 200_000L
+          TotalRetrans = 0L; TotalRto = 0L; CaState = 0; AppLimited = 0L; BytesAcked = 1_000L
+          DeliveryRate = 1_000_000L; PacingRate = 0L; BusyUs = 0L; RwndLimitedUs = 0L
+          SendBufferLimitedUs = 0L; Sacked = 0L; Lost = 0L; Retrans = 0L; SegsOut = 100L
+          MinRttUs = minRttUs; Delivered = 0L; DataSegsOut = 100L; BytesSent = 100_000L
+          BytesRetrans = 0L; DsackDups = 0L; ReordSeen = 0L }
+    let health (minRttUs: int64) =
+        Tbt.Carrier.PathHealth.ofInfo 1L (infoWithMinRtt minRttUs) 0.0 false
+    let cap = Tbt.Carrier.PathHealth.MaxValidMinRttUs
+    // -1 (short record), 0 (never measured), the kernel's ~0U sentinel and anything past the
+    // ceiling all mean "unknown" and must not reach a reader as a huge positive RTT.
+    for unknown in [ -1L; 0L; int64 System.UInt32.MaxValue; cap + 1L ] do
+        Assert.Equal(0u, (health unknown).MinRttUs)
+    // Real samples survive intact, including the ceiling itself.
+    for known in [ 40_000L; 100_000L; cap ] do
+        Assert.Equal(uint32 known, (health known).MinRttUs)
+    // The whole usable range is wrap-free: 60 s * 3 / 2 = 90 s, far below uint32 max, so the
+    // `MinRttUs * 3u / 2u` comparisons in SessionCarrier cannot overflow.
+    Assert.True(uint32 cap * 3u / 2u > uint32 cap)

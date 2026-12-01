@@ -285,6 +285,15 @@ module PathHealth =
           RetransRate = 0.0
           Valid = false }
 
+    /// Linux reports `tcpi_min_rtt = ~0U` while it holds no sample, and a short
+    /// TCP_INFO record leaves the field at -1. Both mean "unknown", but they arrive
+    /// as two different numbers, so a reader that tested `MinRttUs > 0u` treated the
+    /// sentinel as a real 4294-second minimum RTT (and `MinRttUs * 3u` wrapped uint32).
+    /// One boundary now decides: a minimum RTT is usable only inside (0, 60 s], which
+    /// is far above any usable path and far below the sentinel. 60 s * 3 = 180 s cannot
+    /// wrap uint32, so the `MinRttUs * 3u / 2u` comparisons are overflow-free.
+    let [<Literal>] MaxValidMinRttUs = 60_000_000L
+
     let private u32 (value: int64) =
         if value <= 0L then 0u
         elif value > int64 UInt32.MaxValue then UInt32.MaxValue
@@ -293,11 +302,18 @@ module PathHealth =
     let private u64 (value: int64) =
         if value <= 0L then 0UL else uint64 value
 
+    /// A minimum RTT is a sample only inside (0, MaxValidMinRttUs]; every other value
+    /// (−1 from a short record, 0, or the kernel's `~0U` "no sample" sentinel) is
+    /// unknown and becomes 0u. That makes `MinRttUs = 0u <=> unknown` the single
+    /// invariant every reader can rely on.
+    let private minRtt (value: int64) =
+        if value > 0L && value <= MaxValidMinRttUs then uint32 value else 0u
+
     let ofInfo (sampledNs: int64) (info: KernelTcpInfo) (retransRate: float) (rateValid: bool) =
         { SampledNs = sampledNs
           CaState = byte (max 0 (min 255 info.CaState))
           RttUs = u32 info.RttUs
-          MinRttUs = u32 info.MinRttUs
+          MinRttUs = minRtt info.MinRttUs
           CwndBytes = u32 info.CwndBytes
           UnackedBytes = u32 info.UnackedBytes
           Lost = u32 info.Lost
