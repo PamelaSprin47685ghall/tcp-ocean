@@ -69,6 +69,35 @@ let ``a queued tail repair does not invalidate a clean RTT sample`` () =
     Assert.False(tx.RepairWaiting)
 
 [<Fact>]
+let ``a cooling repair is invisible to wait queries but wakes on its own deadline`` () =
+    let tx, _, clock = makeWithClock ()
+    let frame = Array.zeroCreate<byte> (Layout.frameLength 1024)
+    add tx 7uy
+    tx.Flush()
+    while tx.HasCandidate do
+        Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    clock.Time <- 1_200_000_000L
+    tx.Prepare()
+    Assert.True(tx.RepairWaiting, "tail timeout must enqueue repair")
+    // Rendering the tail repair starts its cooldown instead of dropping it.
+    Assert.True(tx.TryRenderNext(Span frame, 0us, 0UL, 16us, 0us))
+    Assert.False(tx.HasCandidate, "a cooling repair must not read as a candidate")
+    Assert.False(tx.RepairWaiting, "a cooling repair must not read as waiting")
+    Assert.NotEqual(Int64.MaxValue, tx.NextRepairNs)
+    let due = tx.NextRepairNs
+    Assert.True(due > clock.Time, "the cooldown must name a future instant")
+    // Before its deadline nothing wakes: the round may sleep to `due` exactly, so a
+    // cooling repair must never drive the millisecond retry that a live candidate does.
+    clock.Time <- due - 1L
+    tx.Prepare()
+    Assert.False(tx.RepairWaiting)
+    Assert.False(tx.HasCandidate)
+    // At the deadline the held repair is due again.
+    clock.Time <- due
+    tx.Prepare()
+    Assert.True(tx.RepairWaiting, "the cooling repair is due again at its own deadline")
+
+[<Fact>]
 let ``the carrier baseline RTT alone resolves MinRttNs`` () =
     // Production printed `minrtt_ms=-` while carrying 30 Mbit: every ack-derived sample was
     // refused (repair pollution / a stale pre-handshake seal / a clock-domain skew), so the
