@@ -283,6 +283,8 @@ type private ParkingClosePath(id: uint16) =
         member _.CanBeginFrame = true
         member _.TryBeginFrame(frame: byref<Span<byte>>) = false
         member _.CommitFrame() = ()
+        member _.CommitFrameDeferred() = ()
+        member _.FlushTxWake() = ()
         member _.Close() =
             entered.Set()
             resume.Wait 20000 |> ignore

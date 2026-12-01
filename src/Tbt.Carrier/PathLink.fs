@@ -335,6 +335,13 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
             txEnd <- this.FrameLength
             if this.Send() = IoResult.Closed then this.Close()
 
+        /// Synchronous path: the commit is the send, so a deferred commit is the same work.
+        /// Dispatched through the interface so it cannot resolve back to itself.
+        member this.CommitFrameDeferred() = (this :> IPath).CommitFrame()
+
+        /// Nothing is deferred on a synchronous path.
+        member _.FlushTxWake() = ()
+
         member this.Close() = this.Close()
 
     interface IPathHealth with

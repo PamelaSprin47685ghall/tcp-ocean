@@ -48,6 +48,14 @@ type IPath =
     abstract TryBeginFrame: frame: byref<Span<byte>> -> bool
     /// Send the frame begun last.
     abstract CommitFrame: unit -> unit
+    /// Send the frame begun last without waking the IO thread. A batched carrier commits every
+    /// frame of one round this way and calls `FlushTxWake` once afterwards, so a batch costs one
+    /// wake instead of one per frame. Synchronous and single-owner paths do the same work as
+    /// `CommitFrame`, because their commit is the send itself.
+    abstract CommitFrameDeferred: unit -> unit
+    /// Deliver the wake that `CommitFrameDeferred` deferred. It costs one cached read when no
+    /// deferred commit is pending, so a carrier may call it on every round without measuring.
+    abstract FlushTxWake: unit -> unit
     abstract Close: unit -> unit
 
 /// Optional per-path TCP health source for health-aware scheduling and targeted

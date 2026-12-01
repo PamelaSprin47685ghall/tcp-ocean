@@ -316,6 +316,16 @@ type private CommitSpy(peer:Session, ?failCommit:bool) =
             let mutable m=Unchecked.defaultof<Meta>
             check (Meta.tryRead (ReadOnlySpan(buf,Layout.MetaOffset,Layout.MetaLength)) &m) "commit meta"
             cells.Add m
+        /// The fixture hands the frame to the peer on commit itself, so a deferred commit is the
+        /// same work; the carrier only batches the wake, which this path does not have.
+        member p.CommitFrameDeferred() =
+            if defaultArg failCommit false then invalidOp "fixture commit failure"
+            let frame=Span(buf,0,(p:>IPath).FrameLength)
+            check (peer.OnFrame(0us,frame)<>UInt64.MaxValue) "commit authentication"
+            let mutable m=Unchecked.defaultof<Meta>
+            check (Meta.tryRead (ReadOnlySpan(buf,Layout.MetaOffset,Layout.MetaLength)) &m) "commit meta"
+            cells.Add m
+        member _.FlushTxWake() = ()
         member _.Close() = ()
 
 /// Consumer contract for a paced sender at a known per-tuple rate: every commit of a

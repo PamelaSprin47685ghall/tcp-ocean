@@ -407,6 +407,8 @@ let ``path close: AddPath after PATH_CLOSED calls NotePathJoined and the id can 
             member _.CanBeginFrame = true
             member _.TryBeginFrame(_) = false
             member _.CommitFrame() = ()
+            member _.CommitFrameDeferred() = ()
+            member _.FlushTxWake() = ()
             member _.Close() = ()
             member _.UnsentBytes = 0 }
     // While the close transaction is open, the id must not be attached again.
@@ -440,6 +442,8 @@ let private stubPath (id: uint16) =
         member _.CanBeginFrame = true
         member _.TryBeginFrame(_) = false
         member _.CommitFrame() = ()
+        member _.CommitFrameDeferred() = ()
+        member _.FlushTxWake() = ()
         member _.Close() = ()
         member _.UnsentBytes = 0 }
 
@@ -716,6 +720,8 @@ type private HealthStubPath(id: uint16, initialUnsent: int, initialHealth: PathH
                 frame <- Span(buf, 0, frameLength)
                 true
         member p.CommitFrame() = p.Frames <- p.Frames + 1
+        member p.CommitFrameDeferred() = p.Frames <- p.Frames + 1
+        member _.FlushTxWake() = ()
         member _.Close() = ()
     interface IPathHealth with
         member p.Health = p.HealthState

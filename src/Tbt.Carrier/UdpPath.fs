@@ -142,6 +142,9 @@ type UdpClientPath(socket: Socket) =
         member _.CanBeginFrame = core.CanBeginFrame
         member _.TryBeginFrame(frame) = core.TryBeginFrame(&frame)
         member _.CommitFrame() = core.Commit()
+        /// Datagrams go out on `Commit` itself, so a deferred commit is the same work.
+        member _.CommitFrameDeferred() = core.Commit()
+        member _.FlushTxWake() = ()
         member _.Close() = core.Close()
 
         member _.Watch(poller: Poller, sending: bool) =
@@ -203,6 +206,9 @@ type UdpServerPath
         member _.CanBeginFrame = core.CanBeginFrame
         member _.TryBeginFrame(frame) = core.TryBeginFrame(&frame)
         member _.CommitFrame() = core.Commit()
+        /// Datagrams go out on `Commit` itself, so a deferred commit is the same work.
+        member _.CommitFrameDeferred() = core.Commit()
+        member _.FlushTxWake() = ()
         member _.Close() = core.Close()
 
         member _.Watch(_poller: Poller, _sending: bool) = ()

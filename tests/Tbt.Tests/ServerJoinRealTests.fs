@@ -40,6 +40,8 @@ type private RecordingPath(id: uint16) =
         member _.CanBeginFrame = true
         member _.TryBeginFrame(_: byref<Span<byte>>) = false
         member _.CommitFrame() = ()
+        member _.CommitFrameDeferred() = ()
+        member _.FlushTxWake() = ()
         member _.Close() = closes <- closes + 1
 
 /// One server-side session with no local socket: enough for `Alive`, capacity, path state and the

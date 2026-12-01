@@ -887,6 +887,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         batchCredit.[rankPos] <- min (int64 frameLength * refillCapFrames) (batchCredit.[rankPos] + quantum)
 
     let writeBatch (budget0: int) =
+        // Frames committed at entry, so the tail can tell whether this batch deferred any
+        // IO wake and only then pay one FlushTxWake per live path.
+        let framesOutBefore = framesOut
         let mutable budget = budget0
         let mutable progress = true
         let mutable gated = false
@@ -1017,8 +1020,11 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     // production as `minrtt_ms=4294967`), which pins every repair deadline at
                     // its ceiling. Accept a kernel minimum only inside a sane WAN bound, and
                     // bound the final value too so a bogus RttUs cannot slip through either.
+                    // PathHealth.ofInfo already collapses every unknown representation to 0u
+                    // and bounds a usable sample at MaxValidMinRttUs, so this clause is
+                    // defence in depth against a record built by hand, not a second policy.
                     let kernelMinUs =
-                        if h.MinRttUs > 0u && h.MinRttUs <= 60_000_000u then h.MinRttUs else 0u
+                        if h.MinRttUs > 0u && int64 h.MinRttUs <= PathHealth.MaxValidMinRttUs then h.MinRttUs else 0u
                     let pathMinNs =
                         (if kernelMinUs > 0u then int64 kernelMinUs else int64 h.RttUs) * 1000L
                     if pathMinNs > 0L && pathMinNs <= 60_000_000_000L && pathMinNs < batchMinRttNs then
@@ -1168,7 +1174,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                             if attempt && not produced then produceFail <- produceFail + 1L
                             if produced then
                                 let uniqueDelta = session.Tx.UniqueRendered - uniqueBefore
-                                link.CommitFrame()
+                                // Ring publish only: the batch tail issues one wake for every
+                                // live path, so a batch costs one wake instead of one per frame.
+                                link.CommitFrameDeferred()
                                 if charge = 2 && tupleMbit > 0.0 && uniqueDelta > 0L then
                                     Trace.record Trace.PacedSourceCommitted 0UL link.PathId (int uniqueDelta)
                                 if weighted then batchCredit.[rankPos] <- max 0L (credit - int64 fl)
@@ -1273,7 +1281,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                                 if attempt && not produced then produceFail <- produceFail + 1L
                                 if produced then
                                     let uniqueDelta = session.Tx.UniqueRendered - uniqueBefore
-                                    link.CommitFrame()
+                                    link.CommitFrameDeferred()
                                     if charge = 2 && tupleMbit > 0.0 && uniqueDelta > 0L then
                                         Trace.record Trace.PacedSourceCommitted 0UL link.PathId (int uniqueDelta)
                                     if weighted then
@@ -1308,6 +1316,13 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             let back = min live.Length rankedOrder.Length
             for k in 0 .. back - 1 do
                 weightedCredits.[live.[rankedOrder.[k]]] <- batchCredit.[k]
+        // One wake per batch. Frames committed with CommitFrameDeferred are published into
+        // their rings but their IO threads were never woken; a per-frame wake cost one
+        // eventfd write plus a full path scan, which dominated the weak server's send cost
+        // (3 125 wakes/s at 30 Mbit). An untouched path pays one cached read here.
+        if framesOut <> framesOutBefore then
+            for link in live do
+                link.FlushTxWake()
         if pace && batchLimited then group.NoteLimited()
         budget0 - budget
 
@@ -1615,6 +1630,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let struct (causeSteps, causeTruncated) = tx.CauseSteps 8
         let rhoControl = tx.RhoControl
         let struct (rxKnownDirect, rxKnownRecovered) = session.WindowKnownCauses
+        // In-flight depth in STEPS. `grant_inflight` is the credit the receiver has already
+        // granted beyond our acknowledged frontier; `tx_inflight` is what we actually rendered.
+        // Read together they separate the two candidate R4 downlink ceilings: a grant-depth cap
+        // (grant_inflight ~256 while the design allows 512) from a local producer/queue cap
+        // (grant_inflight ~512 but tx_inflight ~256). Without both numbers the bed cannot tell
+        // them apart, and each points at a different module.
         let sb = describeBuf.Clear()
         sb.AppendValue("paths=").AppendValue(paths.Count)
           .AppendValue(" active_paths=").AppendValue(min paths.Count (max (min paths.Count minActivePaths) activeTarget))
@@ -1629,6 +1650,8 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         sb.AppendValue(" tx_direction=").AppendValue(if session.Role = Role.Client then "up" else "down")
           .AppendValue(" send_control=").AppendValue(if pace then "group" elif kernel.Count > 0 then "kernel" else "tun")
           .AppendValue(" tx_head=").AppendValue(tx.Head).AppendValue(" peer_ack=").AppendValue(tx.PeerAck).AppendValue(" grant_limit=").AppendValue(tx.GrantLimit)
+          .AppendValue(" grant_inflight=").AppendValue(if tx.GrantLimit >= tx.PeerAck then tx.GrantLimit - tx.PeerAck else 0UL)
+          .AppendValue(" tx_inflight=").AppendValue(if tx.Head >= tx.PeerAck then tx.Head - tx.PeerAck else 0UL)
           .AppendValue(" queued=").AppendValue(tx.Queued).AppendValue(" srtt_ms=").AppendValue(int (tx.SrttNs / 1e6))
           // Decoder health belongs in the one line an operator reads. A row that is neither
           // pending nor idle is the leak that silently turns FEC off once rowsAllocated hits

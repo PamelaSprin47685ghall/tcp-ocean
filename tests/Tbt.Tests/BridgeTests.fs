@@ -344,6 +344,8 @@ type private CountingPath(id: uint16, ?unsent: int, ?backlogLog: ResizeArray<int
             frame <- Span(buf, 0, (p :> IPath).FrameLength)
             true
         member p.CommitFrame() = p.Frames <- p.Frames + 1
+        member p.CommitFrameDeferred() = p.Frames <- p.Frames + 1
+        member _.FlushTxWake() = ()
         member _.Close() = System.Threading.Interlocked.Increment(&closes) |> ignore
 
 [<Fact>]
@@ -484,6 +486,8 @@ let ``blocked bulk intake sleeps with unread socket data and resumes without ano
             member _.CanBeginFrame = false
             member _.TryBeginFrame(_: byref<Span<byte>>) = false
             member _.CommitFrame() = failwith "blocked path sent a frame"
+            member _.CommitFrameDeferred() = failwith "blocked path sent a frame"
+            member _.FlushTxWake() = ()
             member _.Close() = () }
     carrier.AddPath blocked
     carrier.Watch poller
@@ -595,6 +599,8 @@ let ``one service turn pipelines bulk steps and delivers its short tail and fin`
                 frame <- Span(buffer, 0, frameLength)
                 true
             member _.CommitFrame() = frames.Add(Array.copy buffer)
+            member _.CommitFrameDeferred() = frames.Add(Array.copy buffer)
+            member _.FlushTxWake() = ()
             member _.Close() = () }
     let carrier = SessionCarrier(session, bridge)
     carrier.AddPath path
@@ -850,6 +856,8 @@ let ``failed replacement preparation keeps the incumbent and closes the new path
             member _.CanBeginFrame = true
             member _.TryBeginFrame(_: byref<Span<byte>>) = false
             member _.CommitFrame() = ()
+            member _.CommitFrameDeferred() = ()
+            member _.FlushTxWake() = ()
             member _.Close() = closes <- closes + 1 }
     carrier.AddPath incumbent
     carrier.Watch poller
@@ -1173,6 +1181,8 @@ type private StatePath(id: uint16, caState: byte) =
             frame <- Span(buf, 0, (p :> IPath).FrameLength)
             true
         member p.CommitFrame() = p.Frames <- p.Frames + 1
+        member p.CommitFrameDeferred() = p.Frames <- p.Frames + 1
+        member _.FlushTxWake() = ()
         member _.Close() = System.Threading.Interlocked.Increment(&closes) |> ignore
     interface IPathHealth with
         member _.Health = health
@@ -1206,6 +1216,8 @@ type private RatePath(id: uint16, rateBps: int64, ?unsent: int) =
         member p.TryBeginFrame(frame: byref<Span<byte>>) =
             frame <- Span(buf, 0, (p :> IPath).FrameLength); true
         member p.CommitFrame() = p.Frames <- p.Frames + 1
+        member p.CommitFrameDeferred() = p.Frames <- p.Frames + 1
+        member _.FlushTxWake() = ()
         member _.Close() = System.Threading.Interlocked.Increment(&closes) |> ignore
     interface IPathHealth with
         member _.Health = health
@@ -1358,6 +1370,14 @@ type private RelayPath(id: uint16) =
             | Some peer ->
                 let n = (p :> IPath).FrameLength
                 peer.Push(Array.sub buf 0 n)
+        /// The relay hands the frame over on commit itself, so a deferred commit is the same work.
+        member p.CommitFrameDeferred() =
+            match other with
+            | None -> ()
+            | Some peer ->
+                let n = (p :> IPath).FrameLength
+                peer.Push(Array.sub buf 0 n)
+        member _.FlushTxWake() = ()
         member _.Close() = ()
 
 let private drainSocks (socks: Socket[]) (got: int[]) =

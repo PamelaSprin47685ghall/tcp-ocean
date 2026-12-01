@@ -494,6 +494,10 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     /// it and wakes the session channel as soon as the ring drains, so a full ring costs one
     /// eventfd round trip instead of a polling interval (or a busy spin).
     let mutable txFullWait = 0
+    /// Set by `CommitFrameDeferred`, consumed by `FlushTxWake`. A batch that commits many frames
+    /// pays one eventfd write and one IO-thread scan instead of one of each per frame; at 3 125
+    /// frames/s that per-frame wake was the largest single item in the weak server's send cost.
+    let mutable wakePending = 0
     let txSent: int[] = Array.zeroCreate slotCount
     let mutable txHead = 0
     let mutable txTail = 0
@@ -640,6 +644,10 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     member private this.QueueFrames(ioThread: bool) =
         let mutable frame = Span<byte>.Empty
         let mutable go = true
+        // Each published frame wakes the session before the next frame is prepared. This is a
+        // latency contract, not an optimisation: the pre-opener below may block, so deferring the
+        // wake to the batch tail would starve an already-queued frame behind its successor.
+        // RxChannel.Wake already coalesces through wakeArmed, so the repeat calls are cheap.
         while go && rxEnd - rxStart >= frameLength && frameLength > 0 && frameLength <= maxFrame do
             if not (channel.TryReserve()) then
                 rxPaused <- true
@@ -667,7 +675,6 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                             | p -> p.TryOpen(Span<byte>(rented, 0, frame.Length), pathId, &c))
                     channel.PublishReserved(RxFrame(pathId, rented, frame.Length, opened, c))
                     committed <- true
-                    // Each published frame gets a wake opportunity before pre-opening the next.
                     channel.Wake()
                 finally
                     if not committed then
@@ -845,7 +852,23 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
 
     member private this.CloseSocketOnly() = this.FailSocket()
 
+    /// Publish one committed frame and mark this path's IO thread for a single wake per batch.
+    /// The ring advance is identical to `CommitFrame`; only the wake is deferred.
+    member this.CommitFrameDeferred() =
+        let head = Volatile.Read(&txHead)
+        // Full StoreLoad fence: publish txHead BEFORE the wake flag, pairing with the IO loop's
+        // fenced clear of threadArmed, so a deferred wake can never be lost.
+        Interlocked.Exchange(&txHead, advance head 1) |> ignore
+        Volatile.Write(&wakePending, 1)
+
+    /// Deliver the one wake a batch owes its IO thread. The clean path costs a single cached read.
+    member this.FlushTxWake() =
+        if Volatile.Read(&wakePending) = 1 && Interlocked.Exchange(&wakePending, 0) = 1 then
+            group.WakeThread(group.ThreadFor pathId)
+
     member this.Close() =
+        // A deferred commit must still reach the IO thread before the path is torn down.
+        this.FlushTxWake()
         this.CloseSocketOnly()
         if Interlocked.Exchange(&sessionReleased, 1) = 0 then
             releaseRef ()
@@ -917,12 +940,11 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                     maxFrame
                     (pending (Volatile.Read(&txHead)) (Volatile.Read(&txTail)) < slotCount)
         member this.TryBeginFrame(frame) = this.BeginFrame(&frame)
+        /// Immediate commit keeps the historical wake-per-frame contract, so handshakes, lone
+        /// callers and existing tests can never stall on a deferred wake nobody flushes.
         member this.CommitFrame() =
-            let head = Volatile.Read(&txHead)
-            // Full StoreLoad fence: publish txHead BEFORE checking threadArmed
-            // inside WakeThread, pairing with the IO loop's fenced clear of threadArmed.
-            // Do not clear a prior WouldBlock here. Only the IO thread may do that, after
-            // the poller reports writable; otherwise every new commit restarts the send storm.
-            Interlocked.Exchange(&txHead, advance head 1) |> ignore
-            group.WakeThread(group.ThreadFor pathId)
+            this.CommitFrameDeferred()
+            this.FlushTxWake()
+        member this.CommitFrameDeferred() = this.CommitFrameDeferred()
+        member this.FlushTxWake() = this.FlushTxWake()
         member this.Close() = this.Close()

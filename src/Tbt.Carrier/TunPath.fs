@@ -1409,6 +1409,13 @@ type TunPath(output: ITunOutput, counters: TunCounters, localIp: uint32, localPo
             sndNxt <- sndNxt + uint64 l
             ackDue <- false
 
+        /// Synchronous path: the commit builds and writes the segment, so a deferred commit is
+        /// the same work. There is no IO thread to wake. Dispatched through the interface so it
+        /// cannot resolve back to itself.
+        member this.CommitFrameDeferred() = (this :> IPath).CommitFrame()
+
+        member _.FlushTxWake() = ()
+
         member this.Close() =
             closing <- true
             this.Abort()
