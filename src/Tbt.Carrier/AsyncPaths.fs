@@ -143,7 +143,7 @@ type RxChannel() =
         let mutable done' = false
         while not done' do
             let current = Volatile.Read(&occupancy)
-            if current < 0 || current >= 4096 then done' <- true
+            if current < 0 || current >= RxChannel.MaxQueued then done' <- true
             elif Interlocked.CompareExchange(&occupancy, current + 1, current) = current then
                 reserved <- true
                 done' <- true
@@ -472,12 +472,14 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     // The session frame is about 1.3 KiB at the default MSS; 2 KiB per slot.
     // The product default is 16 slots (32 KiB per path); --tx-slots widens it.
     static let maxFrame = max 2048 Layout.BootFrameLength
+    /// ReceiveInto rounds one wake may run. Bounded so one busy path cannot hold the
+    /// IO thread past the moment another path's readiness must be served.
+    static let rxRoundsPerWake = 16
     let mutable pathId = 0us
     // The negotiated length is fixed before the path is transferred to its IO owner.
     let frameLength = initialFrameLength
     let stride = if frameLength > 0 && frameLength <= maxFrame then frameLength else maxFrame
     let mutable alive = 1
-    let mutable owner = Unchecked.defaultof<IPathOwner>
     let mutable preOpener: RxPreOpener | null = null
     let mutable rxStart = rxStart0
     let mutable rxEnd = rxEnd0
@@ -804,7 +806,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             if not rxPaused && poller.IsReadable socket then
                 let mutable more = true
                 let mutable rounds = 0
-                while more && not rxPaused && rounds < 16 && Volatile.Read(&alive) = 1 do
+                while more && not rxPaused && rounds < rxRoundsPerWake && Volatile.Read(&alive) = 1 do
                     more <- this.ReceiveInto()
                     rounds <- rounds + 1
                     this.QueueFrames true
@@ -905,9 +907,9 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             and set value =
                 if value <> frameLength then invalidArg (nameof value) "frame length is fixed after takeover"
         member _.Alive = Volatile.Read(&alive) = 1
-        member this.Attach(o) =
-            owner <- o
-            this.QueueFrames false
+        // The receive path reaches the session through the channel and PumpRx, never through
+        // a stored owner reference, so Attach only publishes what already arrived.
+        member this.Attach(_pathOwner: IPathOwner) = this.QueueFrames false
         member _.Backlog with set _ = ()
         member _.Watch(_, _) = ()
         member _.Receive(_) = ()

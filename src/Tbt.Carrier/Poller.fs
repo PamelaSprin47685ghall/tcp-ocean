@@ -7,6 +7,7 @@ namespace Tbt.Carrier
 open System
 open System.Collections.Generic
 open System.Net.Sockets
+open System.Runtime.InteropServices
 open System.Threading
 
 type PollerBackend =
@@ -162,8 +163,11 @@ type Poller(backend: PollerBackend) =
                 let n = Native.epollWait epfd events waitMs
                 for k in 0 .. n - 1 do
                     let at = k * Native.epollEventSize
-                    let ev = BitConverter.ToUInt32(events, at)
-                    let data = BitConverter.ToUInt64(events, at + Native.epollDataOffset)
+                    // epoll writes the record in host byte order, so a host-order read is
+                    // bit-identical to the BitConverter calls this replaces, without their
+                    // per-call bounds checks.
+                    let ev = MemoryMarshal.Read<uint32>(ReadOnlySpan<byte>(events, at, 4))
+                    let data = MemoryMarshal.Read<uint64>(ReadOnlySpan<byte>(events, at + Native.epollDataOffset, 8))
                     if data = WakeSentinel then clearWake ()
                     else
                         let fd = int data
