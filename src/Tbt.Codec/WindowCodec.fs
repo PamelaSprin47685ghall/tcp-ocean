@@ -336,6 +336,17 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
     // turn a small reserve into one ~94 KiB large-object allocation per window on a lossy
     // uplink - the exact churn the reserve exists to avoid.
     let recyclable (decoder: Decoder) = decoder.AllocatedBytes = decoderBytes 64
+    // Warm-matrix retention bound. Steady-state rotation needs only a handful of 64-symbol
+    // matrices; an unbounded idle stack keeps every matrix a transient burst ever filled
+    // resident for the life of the session (measured: +31 MiB on a 2 vCPU node, never released
+    // after the burst drained). Cap the stack at the caller's explicit reserve or four
+    // matrices, never beyond what maxBytes can pay for, and let the GC reclaim the rest.
+    let maxIdleRetained =
+        let affordable = int (max 1L (maxBytes / decoderBytes 64))
+        max reservedCount (min 4 affordable)
+    /// Return a released matrix to the warm stack only while it is under the cap.
+    let retainIdle (decoder: Decoder) =
+        if free.Count < maxIdleRetained then free.Push decoder
     do
         if reservedCount < 0 || reservedCount > maxWindows then invalidArg (nameof reserveCount) "outside window capacity"
         if reservedBytes > maxBytes then invalidArg (nameof maxBytes) "reserved matrices exceed budget"
@@ -346,7 +357,8 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
     /// Live matrix payload bytes. Reserved idle payload is reported separately.
     member _.AllocatedBytes = used
     /// Payload bytes this pool was configured to pre-allocate. `IdleReservedCount` reports
-    /// what is actually idle right now, including every released matrix that recycling kept.
+    /// what is actually idle right now: the released matrices recycling kept, capped by the
+    /// retention bound, so a burst that filled every window and drained cannot pin them all.
     member _.ReservedBytes = reservedBytes
     member _.IdleReservedCount = free.Count
     member _.MaxBytes = maxBytes
@@ -379,7 +391,7 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
         | true, decoder ->
             used <- used - decoder.AllocatedBytes
             decoder.Release()
-            if recyclable decoder then free.Push decoder
+            if recyclable decoder then retainIdle decoder
             windows.Remove windowId |> ignore
             true
         | _ -> false
@@ -397,6 +409,6 @@ type WindowCodecPool(symbolSize: int, maxWindows: int, maxBytes: int64, ?reserve
             if id <= ackWindow then
                 used <- used - decoder.AllocatedBytes
                 decoder.Release()
-                if recyclable decoder then free.Push decoder
+                if recyclable decoder then retainIdle decoder
                 windows.Remove id |> ignore
         if windows.Count = 0 then used <- 0L
