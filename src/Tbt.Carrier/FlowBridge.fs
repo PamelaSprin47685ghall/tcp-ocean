@@ -40,7 +40,6 @@ type FlowBridge(target: EndPoint voption) =
     /// runs out of credit leaves and comes back on the Credit event (RS-2).
     let armed = ReadySet()
     // Slots that actually failed bulk admission in the current service round.
-    let bulkAdmissionBlocked = ReadySet()
     let failures = ReadySet()
     let peekBuf = Array.zeroCreate 1
     // Delivery coalescing. The session hands decoded data to Write one cell
@@ -215,7 +214,6 @@ type FlowBridge(target: EndPoint voption) =
         opened.Remove slot
         writers.Remove slot
         armed.Remove slot
-        bulkAdmissionBlocked.Remove slot
 
     /// True when the write half is already dead: a full close or RST, not a SHUT_WR.
     let writeSideDead (socket: Socket) =
@@ -277,7 +275,6 @@ type FlowBridge(target: EndPoint voption) =
     member _.Opened = opened
     member _.Writers = writers
     member _.Armed = armed
-    member _.BulkAdmissionBlocked = bulkAdmissionBlocked
 
     /// Client: a local connection from the listener. False when no slot is free.
     member _.TryAdd(socket: Socket) =
@@ -324,8 +321,6 @@ type FlowBridge(target: EndPoint voption) =
     /// Receive calls. This is a CALL budget, never a byte budget: one call reads whatever credit
     /// the peer granted for the next source, so a 7-byte residual still costs one syscall.
     member _.ReadLimited(slot: int, maxCalls: int) =
-        // This pass replaces the previous admission result for this slot.
-        bulkAdmissionBlocked.Remove slot
         match locals.[slot] with
         | null -> ()
         | socket ->
@@ -353,12 +348,9 @@ type FlowBridge(target: EndPoint voption) =
                         session.CommitSource(slot, n, false)
                         callsLeft <- callsLeft - 1
                 else
-                    // Record a real failed bulk admission, not a credit or interactive wait.
-                    // The carrier may use this only until the next service round.
+                    // Stop reading this slot for now. `Watch` asks the sender's live admission
+                    // state, so a cross-round "blocked" flag has no consumer.
                     go <- false
-                    if session.FlowRoom slot > 0 && not (session.IsInteractive slot)
-                       && not session.Tx.FillQueueRoom then
-                        bulkAdmissionBlocked.Add slot
                     if session.FlowRoom slot <= 0 then
                         // The peer's limit is the reason the socket is not read. Observe a
                         // close here, or the far end waits on a FIN that cannot be read.

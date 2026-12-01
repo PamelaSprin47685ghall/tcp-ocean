@@ -1335,6 +1335,144 @@ let ``weighted path blocked by send backlog resumes after backlog drains`` () =
     Assert.True(fast.Frames > 0)
     bridge.CloseAll()
 
+/// Rate-carrying path that counts how often its kernel backlog is read. On a live link
+/// `UnsentBytes` is an `ioctl(SIOCOUTQNSD)`, so a batch is expected to pay it once per path.
+type private ProbePath(id: uint16, rateBps: int64, unsent: int, ?growPerFrame: int) =
+    let buf = Array.zeroCreate<byte> 2048
+    let mutable closes = 0
+    // Bytes the kernel backlog gains per committed frame. A real socket grows by exactly the
+    // frame it was just handed, so a non-zero value exercises the per-batch estimate.
+    let growPerFrame = defaultArg growPerFrame 0
+    let mutable unsent = unsent
+    let health =
+        { PathHealth.unknown with
+            SampledNs = 1L; CaState = 0uy; CwndBytes = 100_000u
+            UnackedBytes = 0u; Retrans = 0u; RetransRate = 0.0
+            MinRttUs = 40_000u; RttUs = 40_000u
+            DeliveryRate = rateBps; Valid = rateBps > 0L; RateValid = rateBps > 0L }
+    member val Frames = 0 with get, set
+    member val Probes = 0 with get, set
+    interface IPath with
+        member val PathId = id with get, set
+        member val FrameLength = 0 with get, set
+        member _.Alive = true
+        member _.Attach(_) = ()
+        member _.Backlog with set (_: int) = ()
+        member _.Watch(_, _) = ()
+        member _.Receive(_) = ()
+        member p.UnsentBytes =
+            p.Probes <- p.Probes + 1
+            unsent
+        member _.CanBeginFrame = true
+        member p.TryBeginFrame(frame: byref<Span<byte>>) =
+            frame <- Span(buf, 0, (p :> IPath).FrameLength)
+            true
+        member p.CommitFrame() =
+            p.Frames <- p.Frames + 1
+            unsent <- unsent + growPerFrame
+        member p.CommitFrameDeferred() =
+            p.Frames <- p.Frames + 1
+            unsent <- unsent + growPerFrame
+        member _.FlushTxWake() = ()
+        member _.Close() = System.Threading.Interlocked.Increment(&closes) |> ignore
+    interface IPathHealth with
+        member _.Health = health
+        member _.RefreshHealth(_, _) = ()
+
+[<Fact>]
+let ``a batch probes each path's kernel backlog at most once`` () =
+    // The latency ranking, pass 1, pass 2 and the spillover probe all need the kernel's unsent
+    // byte count. Each pass used to re-probe every path, so a saturated four-path link paid
+    // ~16 ioctls per batch to commit four frames. A lane whose last real sample is already above
+    // a pass's limit (or whose estimate never crosses a limit it started below) pays one probe
+    // for the entire batch, never a refresh per frame.
+    use listener = listen ()
+    let struct (session, bridge) = clientOnBridge ()
+    let struct (app, local) = loopPair listener
+    use app = app
+    Assert.True(bridge.TryAdd local)
+    let slot = bridge.Opened.NextUp -1
+    app.Send(Array.create 60000 3uy) |> ignore
+    drainQueuedUntil session bridge local slot 40
+    Assert.True(session.Tx.Queued >= 40)
+    let carrier = SessionCarrier(session, bridge)
+    let fast = ProbePath(0us, 4_000_000L, unsent = 40_000)
+    let slow = ProbePath(1us, 1_000_000L, unsent = 80_000)
+    carrier.AddPath fast
+    carrier.AddPath slow
+    // A full budget runs many passes over both paths.
+    carrier.WriteBatch 256 |> ignore
+    Assert.True(fast.Frames + slow.Frames > 0, "the batch must move frames")
+    // Neither path crosses a limit it started below during this batch: fast starts above pass 1
+    // (32 768) and stays below pass 2 (131 072); slow starts above both. Both pay one probe.
+    Assert.True(fast.Probes <= 1, sprintf "fast path probed %d times in one batch" fast.Probes)
+    Assert.True(slow.Probes <= 1, sprintf "slow path probed %d times in one batch" slow.Probes)
+    bridge.CloseAll()
+
+[<Fact>]
+let ``a batch stops at a growing path own ceiling instead of trusting one sample`` () =
+    // Push the flow past the 16 KiB HHF interactive threshold and drain the initial urgent step
+    // first, so this test measures the bulk write gate directly rather than Phase-0.5 headroom.
+    use listener = listen ()
+    let struct (session, bridge) = clientOnBridge ()
+    let struct (app, local) = loopPair listener
+    use app = app
+    Assert.True(bridge.TryAdd local)
+    let slot = bridge.Opened.NextUp -1
+    app.Send(Array.create 24000 1uy) |> ignore
+    drainReadable session bridge local slot
+    let warmup = SessionCarrier(session, bridge)
+    let drainPath = RatePath(0us, 4_000_000L)
+    warmup.AddPath drainPath
+    warmup.WriteBatch 64 |> ignore
+    Assert.False(session.IsInteractive slot, "flow must be bulk after exceeding 16 KiB")
+    Assert.False(session.Tx.InteractiveWaiting, "initial urgent step must be drained")
+    // Now queue purely bulk frames onto a fresh carrier holding a growing 32 KiB-ceiling path.
+    app.Send(Array.create 32000 3uy) |> ignore
+    drainQueuedUntil session bridge local slot 20
+    Assert.True(session.Tx.Queued >= 20)
+    let carrier = SessionCarrier(session, bridge)
+    // 100 KB/s over 40 ms is 4 000 bytes, below the 6 144 floor, so pass 1 and pass 2 are both
+    // the 32 768-byte cwnd floor while the backlog starts 2 768 bytes below it.
+    let growing = ProbePath(0us, 100_000L, unsent = 30_000, growPerFrame = 1_400)
+    carrier.AddPath growing
+    carrier.WriteBatch 256 |> ignore
+    // Two frames push unsent from 30 000 to 32 800 > 32 768; the single boundary-crossing
+    // refresh confirms it and brakes the batch instead of pushing 20+ frames past the ceiling.
+    Assert.True(
+        growing.Frames > 0 && growing.Frames <= 4,
+        sprintf "expected bulk gate to brake within 1..4 frames, committed %d" growing.Frames)
+    Assert.True(
+        growing.Probes <= 2,
+        sprintf "expected 1 initial sample + 1 boundary-crossing refresh, probed %d times" growing.Probes)
+    bridge.CloseAll()
+
+[<Fact>]
+let ``interactive lane honours the path own ceiling plus four-frame headroom`` () =
+    // A fresh flow's first 16 KiB (20 frames with 0.25 parity) enters the urgent queue. On a
+    // 32 KiB-ceiling lane, Phase-0.5 must cap at pathPass2 + 4 * fl (~38.8 KiB) rather than the
+    // static 256 KiB gatePass2, stopping well before dumping all 20 frames into a policed tuple.
+    use listener = listen ()
+    let struct (session, bridge) = clientOnBridge ()
+    let struct (app, local) = loopPair listener
+    use app = app
+    Assert.True(bridge.TryAdd local)
+    let slot = bridge.Opened.NextUp -1
+    app.Send(Array.create 60000 3uy) |> ignore
+    drainQueuedUntil session bridge local slot 40
+    Assert.True(session.Tx.InteractiveWaiting)
+    let carrier = SessionCarrier(session, bridge)
+    let growing = ProbePath(0us, 100_000L, unsent = 30_000, growPerFrame = 1_400)
+    carrier.AddPath growing
+    carrier.WriteBatch 256 |> ignore
+    Assert.True(
+        growing.Frames > 0 && growing.Frames <= 10,
+        sprintf "expected interactive lane to stop near pathPass2 + 4*fl, committed %d frames" growing.Frames)
+    Assert.True(
+        growing.Probes <= 3,
+        sprintf "expected bounded boundary refreshes on interactive lane, probed %d times" growing.Probes)
+    bridge.CloseAll()
+
 /// In-memory carrier path. `CommitFrame` hands the sealed frame to the peer path;
 /// `Receive` (called by `Service`) delivers it to that peer session. Credit and
 /// WIN_ACK therefore come from the real peer, not from a hand-fed `OnPeerCredit`.
