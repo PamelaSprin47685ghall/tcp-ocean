@@ -461,28 +461,35 @@ module WriteGate =
     /// When rateValid is false the delivery-rate terms drop out and cwndFloor, which
     /// the kernel maintains independent of our measurement, carries the gate.
     let rateAwareLimits (configuredMax: int) (valid: bool) (rateValid: bool) (deliveryRateBps: int64) (caState: int) (cwndBytes: uint32) =
+        // Invariant 1 — ceiling: neither gate exceeds the configured ceiling, which is itself
+        // floored at the pass-1 constant so a caller cannot configure the two gates into
+        // disagreement.
         let configured = max SocketTuning.GatePass1Limit configuredMax
-        if not valid then
-            struct (SocketTuning.GatePass1Limit, min configured 16384)
+        // Invariant 2 — kernel floor: the kernel's own in-flight size is measured independently
+        // of our delivery rate, so it cannot close the self-referential rate loop. Capped at
+        // 32 KiB (see the rate-scaled branch below for the beginFail history behind the cap).
+        let cwndFloor = int (min cwndBytes 32768u)
+        // Invariant 3 — stale/invalid evidence: with no usable rate sample, hold both gates on
+        // the small probe so the next measurement can complete without a one-second self-queue.
+        let staleLimits = struct (SocketTuning.GatePass1Limit, min configured 16384)
+        if not valid || (rateValid && deliveryRateBps <= 0L) then
+            // No admission budget at all, or a fresh but non-positive rate: the rate terms drop
+            // out and the probe ceiling carries the gate.
+            staleLimits
         elif not rateValid then
             // Stale rate evidence: trust only the kernel's own cwnd.
-            let cwndFloor = int (min cwndBytes 32768u)
             let pass1 = min configured (max 4096 cwndFloor)
             let pass2 = min configured (max 6144 cwndFloor)
             struct (pass1, pass2)
-        elif deliveryRateBps <= 0L then
-            struct (SocketTuning.GatePass1Limit, min configured 16384)
         else
-            // The kernel's own in-flight size does not depend on our measurement, so flooring
-            // both gates at it cannot close the starvation loop. Pass 1 used to be the bare
+            // Pass 1 used to be the bare
             // 12 ms budget, with the floor applied only to pass 2: at 5 % loss the sampled rate
             // fell to a few hundred kbit/s, the pass-1 ceiling collapsed to 4-8 KiB, the kernel
             // socket's unsent bytes stayed above it, and 96.8 % of admissions were refused
             // (gate1 = 59 235 passed against 1 786 691 denied) while the uplink ran at
             // 5 Mbit/s. Pass 1 is the gate a path sees first, so it must break the loop too.
-            let cwndFloor = int (min cwndBytes 32768u)
             let pass1 = min configured (max (clamp 4096 16384 (bytesFor deliveryRateBps 12L)) cwndFloor)
-            let mutable pass2 = clamp 6144 131072 (bytesFor deliveryRateBps 40L)
+            let rateBudget2 = clamp 6144 131072 (bytesFor deliveryRateBps 40L)
             // The ceiling above is 40 ms at the path's *own* delivered rate, and that rate is
             // produced by the ceiling it sets: a path we starved measures slow, and the slow
             // rate yields a ceiling that keeps starving it. Live, a path with a 281-segment
@@ -497,6 +504,6 @@ module WriteGate =
             // Recovery keeps its tightening, but only down to the floor: the old 8 KiB cap at
             // 435 ms RTT is 75 KiB/s, which is the starvation above wearing a different hat.
             let floorHere = if caState >= 3 then min cwndFloor 32768 else cwndFloor
-            if caState >= 3 then pass2 <- min pass2 (min 8192 floorHere)
-            pass2 <- max pass2 floorHere
+            let tightened = if caState >= 3 then min rateBudget2 (min 8192 floorHere) else rateBudget2
+            let pass2 = max floorHere tightened
             struct (pass1, min configured pass2)

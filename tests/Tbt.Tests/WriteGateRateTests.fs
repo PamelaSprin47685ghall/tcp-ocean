@@ -220,3 +220,67 @@ let ``admitsWith and admits are admitAgainst at the product bounds`` () =
     // Pass 2 at the product bound is the documented default ceiling and one byte past it is not.
     Assert.True(WriteGate.admits 2 SocketTuning.GatePass2Limit)
     Assert.False(WriteGate.admits 2 (SocketTuning.GatePass2Limit + 1))
+
+[<Fact>]
+let ``every branch and boundary of rateAwareLimits matches the four-invariant reference`` () =
+    // Reference model transcribed independently of the implementation's branch structure. The four
+    // invariants the gate owns are (1) ceiling, (2) kernel floor, (3) stale probe, (4) recovery
+    // tightening; every Chesterton's-fence constant (4096, 6144, 8192, 16384, 32768, 131072, the
+    // 12 ms and 40 ms budgets, caState>=3) appears here exactly once, so any future edit that
+    // shifts one shows up as a mismatch instead of passing silently.
+    let reference (configuredMax: int) (valid: bool) (rateValid: bool) (rateBps: int64) (caState: int) (cwndBytes: uint32) : struct (int * int) =
+        let configured = max SocketTuning.GatePass1Limit configuredMax
+        let cwndFloor = int (min cwndBytes 32768u)
+        let bytesFor (rate: int64) (delayMs: int64) =
+            if rate <= 0L || delayMs <= 0L then 0
+            elif rate > System.Int64.MaxValue / delayMs then System.Int32.MaxValue
+            else
+                let b = rate * delayMs / 1000L
+                if b > int64 System.Int32.MaxValue then System.Int32.MaxValue else int b
+        let clamp lo hi v = min hi (max lo v)
+        if not valid then struct (SocketTuning.GatePass1Limit, min configured 16384)
+        elif not rateValid then
+            struct (min configured (max 4096 cwndFloor), min configured (max 6144 cwndFloor))
+        elif rateBps <= 0L then struct (SocketTuning.GatePass1Limit, min configured 16384)
+        else
+            let pass1 = min configured (max (clamp 4096 16384 (bytesFor rateBps 12L)) cwndFloor)
+            let floorHere = if caState >= 3 then min cwndFloor 32768 else cwndFloor
+            let budget2 = clamp 6144 131072 (bytesFor rateBps 40L)
+            let tightened = if caState >= 3 then min budget2 (min 8192 floorHere) else budget2
+            struct (pass1, min configured (max floorHere tightened))
+
+    let configures = [ 0; 4096; 8192; 16384; 262144; Int32.MaxValue ]
+    let cwnds = [ 0u; 1u; 4096u; 20_000u; 32_768u; 407_232u; UInt32.MaxValue ]
+    let rates = [ Int64.MinValue; -1L; 0L; 1L; 131_072L; 2_000_000L; Int64.MaxValue ]
+    for configured in configures do
+        for cwnd in cwnds do
+            for caState in [ 0; 1; 3; 4 ] do
+                for rate in rates do
+                    for valid in [ false; true ] do
+                        for rateValid in [ false; true ] do
+                            let struct (actual1, actual2) =
+                                WriteGate.rateAwareLimits configured valid rateValid rate caState cwnd
+                            let struct (expect1, expect2) =
+                                reference configured valid rateValid rate caState cwnd
+                            Assert.Equal(expect1, actual1)
+                            Assert.Equal(expect2, actual2)
+                            // Invariant 1 (ceiling): neither gate ever exceeds the configured ceiling.
+                            let ceiling = max SocketTuning.GatePass1Limit configured
+                            let where = sprintf "configuredMax=%d cwndBytes=%d caState=%d rate=%d valid=%b rateValid=%b -> (%d, %d) ceiling=%d" configured cwnd caState rate valid rateValid actual1 actual2 ceiling
+                            Assert.True(actual1 <= ceiling && actual2 <= ceiling, "Invariant 1 (ceiling) violated: " + where)
+                            // Pass 1 is always a positive admission budget.
+                            Assert.True(actual1 > 0, "Pass 1 must stay positive: " + where)
+                            // Invariant 2 (kernel floor): pass 2 is a floor, so recovery narrowing can
+                            // descend only to the kernel cwnd floor. That floor is 0 exactly when
+                            // TCP_INFO reported nothing, and caState >= 3 also comes from that same
+                            // read, so `caState >= 3` with `cwndBytes = 0` cannot occur on a live path.
+                            // Lock that unreachable corner explicitly instead of pretending it is positive,
+                            // so any future change to the recovery arithmetic shows up as a mismatch.
+                            let rateSensitive = valid && rateValid && rate > 0L
+                            if rateSensitive && caState >= 3 && cwnd = 0u then
+                                Assert.Equal(0, actual2)
+                            else
+                                Assert.True(actual2 > 0, "Pass 2 must stay positive: " + where)
+                            if not valid || (rateValid && rate <= 0L) then
+                                Assert.Equal(SocketTuning.GatePass1Limit, actual1)
+                                Assert.Equal(min ceiling 16384, actual2)
