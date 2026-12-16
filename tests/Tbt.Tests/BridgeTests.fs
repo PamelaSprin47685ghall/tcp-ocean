@@ -210,6 +210,42 @@ let private listen () =
     l.Listen 256
     l
 
+[<Fact>]
+let ``losing the final path between readiness and service keeps app bytes on their original socket`` () =
+    use listener = listen ()
+    let struct (session, bridge) = clientOnBridge ()
+    let carrier = SessionCarrier(session, bridge)
+    carrier.KeepAlive <- Some(fun () -> true)
+    use poller = new Poller()
+    let struct (app, local) = loopPair listener
+    use app = app
+    let struct (peer, path) = loopPair listener
+    use peer = peer
+    path.Blocking <- false
+    carrier.AddPath(PathLink(path, NoNotSentProbe()) :> IPath)
+    Assert.True(bridge.TryAdd local)
+    let payload = [| 31uy; 32uy; 33uy |]
+    Assert.Equal(payload.Length, app.Send payload)
+    carrier.Watch poller
+    poller.Wait 1000000
+    Assert.True(poller.IsReadable local)
+    carrier.RemovePath 0us
+    carrier.Service poller
+    Assert.Equal(payload.Length, local.Available)
+    carrier.Watch poller
+    poller.Wait 0
+    Assert.False(poller.IsReadable local)
+    let struct (replacementPeer, replacement) = loopPair listener
+    use replacementPeer = replacementPeer
+    replacement.Blocking <- false
+    carrier.AddPath(PathLink(replacement, NoNotSentProbe()) :> IPath)
+    carrier.Watch poller
+    poller.Wait 1000000
+    carrier.Service poller
+    Assert.Equal(int64 payload.Length, bridge.ReadBytes)
+    Assert.Equal(0, local.Available)
+    carrier.Close()
+
 /// Read until enough source frames are queued, waiting only for socket readiness.
 let private drainQueuedUntil (session: Session) (bridge: FlowBridge) (local: Socket) slot target =
     let deadline = System.Diagnostics.Stopwatch.StartNew()

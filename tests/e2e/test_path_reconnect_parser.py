@@ -96,12 +96,12 @@ class ActivePathsChecks(unittest.TestCase):
         self.assertIsNone(tpr.last_active_for("stats paths=1 %s\n" % TAG, TAG))
 
 
-CAP_LINE = ("2026-11-29T10:00:00+08:00 client: session lost: no path remains, "
-            "exiting for restart exit_reason=cap\n")
+CAP_LINE = ("2026-11-29T10:00:00+08:00 client: session lost: starting fresh "
+            "handshake reconnect_reason=cap session_tag=abc123\n")
 
 
 class TerminalLineChecks(unittest.TestCase):
-    """The cap exit must come from one real terminal line past the anchor.
+    """Retirement at the cap must come from a single line past the anchor.
 
     The anchor is a line count, and the prefix and reason travel on one line.
     Reading either as a whole-file search would accept records the client never
@@ -126,13 +126,12 @@ class TerminalLineChecks(unittest.TestCase):
         self.assertIsNone(tpr.terminal_reason_after(CAP_LINE[:-1], 0))
 
     def test_the_prefix_and_the_reason_must_share_a_line(self):
-        split = ("2026-11-29T10:00:00+08:00 client: session lost: no path remains, "
-                 "exiting for restart\n"
-                 "2026-11-29T10:00:01+08:00 stats exit_reason=cap\n")
+        split = ("2026-11-29T10:00:00+08:00 client: session lost: starting fresh handshake\n"
+                 "2026-11-29T10:00:01+08:00 stats reconnect_reason=cap\n")
         self.assertIsNone(tpr.terminal_reason_after(split, 0))
 
     def test_another_rule_is_reported_as_itself(self):
-        idle = CAP_LINE.replace("exit_reason=cap", "exit_reason=idle")
+        idle = CAP_LINE.replace("reconnect_reason=cap", "reconnect_reason=idle")
         self.assertEqual("idle", tpr.terminal_reason_after(idle, 0))
 
     def test_the_newest_terminal_line_wins(self):
@@ -189,7 +188,7 @@ class RecoveryWriteChecks(unittest.TestCase):
                 def live_seq(self):
                     return []
 
-            args = type("Args", (), {"paths": 4, "timeout": 1.0})()
+            args = type("Args", (), {"paths": 4, "timeout": 1.0, "hold_s": 0})()
             inc_before = ((0, 0), (1, 5), (2, 5), (3, 5))
             rc = tpr.run_all_paths(FakeApp(), FakeRelay(), client_log, server_log,
                                    TAG, inc_before, 0, args)

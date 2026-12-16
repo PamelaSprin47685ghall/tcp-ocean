@@ -83,26 +83,15 @@ let ``a replayed reject is byte-identical and still not accepted`` () =
                 "a replayed rejection must not be accepted either")
 
 [<Fact>]
-let ``a lost ack consumes every attempt, sleeping between attempts but not after the last`` () =
-    // The loss case: the attempt reports no reply, so it throws, and `tryRepeated` — the loop
-    // `Client.bootstrap` runs (`Client.fs:135`) — must consume exactly `attempts` tries, sleep
-    // between them and not after the last, and finish with `GaveUp` carrying the last error.
-    //
-    // What this does NOT prove: that the client renders a *fresh* JOIN (new nonce, higher
-    // incarnation) for each attempt. That lives in `Client.joinOnceAsync`, which builds a new
-    // `ClientOffer` per attempt; a test that built its own frames here would only be asserting
-    // about its own closure, so this one does not claim it.
-    let mutable seen = ResizeArray<int>()
-    let mutable sleeps = ResizeArray<int>()
+let ``lost replies consume a bounded wave with no backoff after its final attempt`` () =
+    let delays = ResizeArray<int>()
+    let mutable seen = 0
     let result =
-        tryRepeated 3 (fun i -> 100 * (i + 1)) sleeps.Add (fun i ->
-            seen.Add i
-            raise (TimeoutException "no join reply"))
-    match result with
-    | GaveUp msg -> Assert.Contains("no join reply", msg)
-    | Joined -> Assert.Fail("every attempt timed out, so this must not report Joined")
-    Assert.Equal<list<int>>([ 0; 1; 2 ], List.ofSeq seen)
-    Assert.Equal<list<int>>([ 100; 200 ], List.ofSeq sleeps)   // no sleep after the last attempt
+        tryRepeatedAsync 3 5000 (fun i -> delays.Add i; 0) Threading.CancellationToken.None (fun _ ->
+            seen <- seen + 1
+            Threading.Tasks.Task.FromResult<Result<unit, string>>(Error ("no reply #" + string seen)))
+    Assert.Equal(Error "no reply #3", result.GetAwaiter().GetResult())
+    Assert.Equal<list<int>>([ 0; 1 ], List.ofSeq delays)
 
 [<Fact>]
 let ``the per-attempt bound for a lost ack is finite at both design points`` () =
@@ -110,7 +99,7 @@ let ``the per-attempt bound for a lost ack is finite at both design points`` () 
     // bound, a single lost reject would stall a path refresh indefinitely; the numbers here are
     // the contract the retry loop above relies on (bootstrapAsync cancels the attempt at this).
     for rttMs, loss in [ 400, 0.30; 20, 0.05; 20, 0.0 ] do
-        let t = socketTimeoutMs rttMs loss
-        Assert.InRange(t, MinTimeoutMs, MaxTimeoutMs)
+        let t = rejoinTimeoutMs rttMs 90_000 15_000
+        Assert.InRange(t, 1, 15_000 - 1)
         Assert.InRange(maxAttempts loss, 3, 5)
         Assert.InRange(backoffMs rttMs 0, 200, 5_000)

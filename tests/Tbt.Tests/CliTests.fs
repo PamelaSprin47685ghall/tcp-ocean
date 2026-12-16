@@ -182,6 +182,14 @@ let ``the client exits 2 on a missing psk-file instead of aborting with a stack`
     Assert.Equal(2, Tbt.Cli.Program.main args)
 
 [<Fact>]
+let ``invalid recovery options fail before waiting for a peer`` () =
+    withPsk (String.replicate 32 "ab") (fun path ->
+        for name, value in [ "--no-path-cap-s", "-1"; "--min-active-paths", "0"; "--server-ports", "" ] do
+            let args =
+                [| "client"; "--server"; "127.0.0.1:9"; "--listen"; "127.0.0.1:9"; "--psk-file"; path; name; value |]
+            Assert.Equal(2, Tbt.Cli.Program.main args))
+
+[<Fact>]
 let ``the spawned CLI is the same configuration and framework as these tests`` () =
     // The previous resolver searched `src/Tbt.Cli/bin` recursively and ranked only by target
     // framework, so a stale `Debug` build tied with the `Release` one and filesystem order

@@ -1099,6 +1099,16 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
             elif flows.ReportsDue > 0 && now - lastFlowStateNs >= flowStatePeriodNs then
                 flowStateDue <- true
 
+    /// Only failure deadlines pause while no path can carry a reply. Do not
+    /// rewind the wire clock, key age, send counters or repair deadlines.
+    member _.ResumeTransport(outageNs: int64) =
+        if outageNs > 0L then
+            ctrl.ResumeAfter outageNs
+            for i in 0 .. flows.SlotCount - 1 do
+                let f = flows.[i]
+                if f.Active && f.IdleSinceNs > 0L then
+                    f.IdleSinceNs <- f.IdleSinceNs + outageNs
+
     /// Microseconds until a protocol timer needs this thread: WIN_ACK, NACK,
     /// FLOW_STATE, control retransmission, or a heartbeat. -1 when nothing is
     /// pending. A wait can then block on descriptors and wake exactly at the next

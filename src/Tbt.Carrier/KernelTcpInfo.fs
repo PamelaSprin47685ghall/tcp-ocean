@@ -258,6 +258,9 @@ type PathHealth =
       /// copies the kernel's held DeliveryRate unchanged and must not steer
       /// rate-aware gating or ranking.
       RateValid: bool
+      /// Set only in the carrier's published health snapshot, on the last sending
+      /// path while custody is outstanding and authenticated feedback is silent.
+      FeedbackStalled: bool
       /// Retransmitted segments divided by sent segments between two samples,
       /// clamped to [0, 1]. Zero until a second sample exists.
       RetransRate: float
@@ -282,6 +285,7 @@ module PathHealth =
           BytesAcked = -1L
           AppLimited = false
           RateValid = false
+          FeedbackStalled = false
           RetransRate = 0.0
           Valid = false }
 
@@ -342,6 +346,7 @@ module PathHealth =
           BytesAcked = info.BytesAcked
           AppLimited = info.AppLimited = 1L
           RateValid = rateValid
+          FeedbackStalled = false
           RetransRate = retransRate
           Valid = info.CwndBytes >= 0L && info.MinRttUs >= 0L && info.SegsOut >= 0L }
 

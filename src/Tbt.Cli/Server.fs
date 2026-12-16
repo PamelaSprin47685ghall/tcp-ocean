@@ -293,7 +293,7 @@ let private runCore (o: Options) =
     let maxSessions = bounded o "max-sessions" 32 1 4096
     let maxPending = bounded o "max-pending" 64 1 4096
     /// A session whose every path dropped at once stays joinable this long (s).
-    let noPathGraceNs = int64 (max 0 (o.Int("no-path-grace-s", 30))) * 1_000_000_000L
+    let noPathGraceNs = int64 (bounded o "no-path-grace-s" 105 0 Int32.MaxValue) * 1_000_000_000L
     let windowClamp = o.Int("window-clamp", SocketTuning.WindowClamp)
     let statsMs = int64 (o.Int("stats-s", 0)) * 1000L
     // --stats-file: JSONL mirror of the same stats lines (stderr / journald are lossy
@@ -753,7 +753,7 @@ let private runCore (o: Options) =
             sessions.Exists(fun e -> e.Coordinator.IsNone && e.Carrier.HasPendingRx)
         let busy =
             tunBusy
-            || sessions.Exists(fun e -> e.Coordinator.IsNone && e.Carrier.Session.WantsToSend)
+            || sessions.Exists(fun e -> e.Coordinator.IsNone && e.Carrier.PathCount > 0 && e.Carrier.Session.WantsToSend)
         // The nearest deadline the main loop owns: a pending handshake timeout and
         // the stats line. Everything else is a descriptor event.
         let timerMs =
@@ -779,7 +779,9 @@ let private runCore (o: Options) =
             // Queue<T> corruption caused by reading a coordinator's state from this thread.
             for e in sessions do
                 if e.Coordinator.IsNone then
-                    let t = e.Carrier.Session.NextTimerUs()
+                    let t =
+                        if e.Carrier.PathCount = 0 then int64 (e.Carrier.WaitUs())
+                        else e.Carrier.Session.NextTimerUs()
                     if t >= 0L then m <- min m (max 1L ((t + 999L) / 1000L))
             m
         // A socket accepted in this round joins `pending` after this round's Wait, so
@@ -1007,6 +1009,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun server --target HOST:PORT --psk-file FILE [--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT] [--carrier kernel|udp] [--listen-ports PORTS] [--max-paths 64] [--min-active-paths min(max-paths,16)] [--window 1024] [--cc-nudge-s 0] [--cc-nudge-pick degraded|worst|oldest] [--stats-s 0] [--stats-file PATH]"
+        Console.Error.WriteLine "usage: tbtun server --target HOST:PORT --psk-file FILE [--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT] [--carrier kernel|udp] [--listen-ports PORTS] [--max-paths 64] [--no-path-grace-s 105] [--min-active-paths min(max-paths,16)] [--window 1024] [--cc-nudge-s 0] [--cc-nudge-pick degraded|worst|oldest] [--stats-s 0] [--stats-file PATH]"
         0
     else runCore o

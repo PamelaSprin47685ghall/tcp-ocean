@@ -50,6 +50,7 @@ let ``a short TCP_INFO cannot claim zero retransmissions or zero RTO`` () =
     Assert.Equal(3L, old.TotalRetrans)
     Assert.Equal(-1L, old.TotalRto)
     Assert.Equal(-1L, old.BytesAcked)
+    Assert.Equal(-1L, (PathHealth.ofInfo 1L old 0.0 false).BytesAcked)
     Assert.Equal(-1L, old.PacingRate)
     Assert.Equal(-1L, old.AppLimited)
     Assert.Equal(80L * 1448L, old.CwndBytes)
@@ -112,6 +113,10 @@ let ``a TCP snapshot keeps byte units and separates RTO count from timer interva
     Assert.Equal(240_000L, info.RtoUs)
     Assert.Equal(2L, info.TotalRto)
     Assert.Equal(25_000_000L, info.DeliveryRate)
+    let health = PathHealth.ofInfo 1L info 0.0 false
+    Assert.Equal(9_000_000L, health.BytesAcked)
+    Assert.Equal(5u * 1448u, health.UnackedBytes)
+    Assert.Equal(1000, health.NotSentBytes)
     Assert.Equal(30_000_000L, info.PacingRate)
     Assert.Equal(80_000L, info.RwndLimitedUs)
     Assert.Equal(12_000L, info.SendBufferLimitedUs)

@@ -1,8 +1,9 @@
-/// Client mode: local TCP listener; each accepted connection is one flow (spec 4 topology:
-/// the TBTun client carries opaque TCP flows to the server's target).
+/// Client mode: one local TCP listener for the life of the process. A flow belongs
+/// to exactly one authenticated session, even when all of its paths disappear.
 module Tbt.Cli.Client
 
 open System
+open System.IO
 open System.Net
 open System.Net.Sockets
 open System.Threading
@@ -16,216 +17,104 @@ open Tbt.Carrier
 open Tbt.Async
 open Tbt.Cli.Common
 
-/// A finished background JOIN, delivered to the session thread. The background
-/// task never touches `SessionCarrier`; only this event crosses threads.
-type private PathEvent =
-    | PathJoined of uint16 * IPath
-    | PathFailed of uint16 * string
-    /// A refresh JOIN (higher incarnation of a live id) succeeded or failed.
-    | PathRefreshed of uint16 * IPath
-    | PathRefreshFailed of uint16 * string
-    /// The peer answered with an authenticated `SessionClosing`: this session id is dead,
-    /// so another JOIN cannot be accepted. Retrying would only spend the recovery window
-    /// on refusals the peer has already refused.
-    | PathSessionClosing of uint16
-
-/// One rejoin attempt's outcome. `SessionClosing` is authenticated and terminal, so it
-/// must never be laundered into a generic failure and retried.
-type private JoinOnceOutcome =
-    | JoinLanded of IPath
-    | JoinSessionClosing
-
-type private TimerEvent =
-    | RefreshWake
-    | NoPathWake
-
-let private queueBootstrap (link: PathLink) (host: string) (boot: byte[]) =
-    link.Queue(ReadOnlySpan(requestHead host))
-    link.Queue(ReadOnlySpan boot)
+/// SessionClosing is authenticated and terminal. A reset, timeout or invalid
+/// response is NOT proof that the peer has lost the session.
+type private JoinOutcome =
+    | Joined of IPath
+    | Failed of string
+    | SessionClosing
 
 let private tryExtractBootstrapReply (link: PathLink) (failed: byref<bool>) : byte[] | null =
     let mutable reply = Span<byte>.Empty
     if link.TryTakeHead(&failed) && link.TryTakeFrame(&reply) then reply.ToArray()
     else null
 
-/// Connect, send head and bootstrap frame, wait for the reply head and bootstrap frame
-/// without blocking OS threads or thread-pool workers. `timeoutMs` bounds the full attempt.
-let private bootstrapAsync (server: IPEndPoint) (host: string) (boot: byte[]) (windowClamp: int) (notsentLowat: int) (userTimeoutMs: int) (timeoutMs: int) (stopToken: CancellationToken) : Task<struct (PathLink * byte[])> =
+/// Preserve bytes received after the reply in the same PathLink. Before a
+/// successful handoff we own both the socket and any pooled PathLink buffers.
+let private tcpBootstrapAsync (server: IPEndPoint) (head: byte[]) (boot: byte[])
+                              windowClamp notsentLowat userTimeoutMs (ct: CancellationToken) =
     task {
         let socket = new Socket(server.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
-        use cts = CancellationTokenSource.CreateLinkedTokenSource(stopToken)
-        cts.CancelAfter timeoutMs
-        let ct = cts.Token
-        let mutable err: exn | null = null
-        let mutable okResult: struct (PathLink * byte[]) = Unchecked.defaultof<_>
+        let mutable pending = ValueNone
+        let mutable handedOff = false
         try
             SocketTuning.pathWith(socket, windowClamp, notsentLowat, userTimeoutMs)
             SocketTuning.fastOpenConnect socket
-            do! socket.ConnectAsync(server, ct).AsTask()
+            do! socket.ConnectAsync(server, ct)
             let link = PathLink(socket, SocketTuning.probe ())
-            queueBootstrap link host boot
-            let! sendRes = link.SendAsync(ct).AsTask()
-            if sendRes <> IoResult.Progress then failwith "path closed during bootstrap"
+            pending <- ValueSome link
+            link.Queue(ReadOnlySpan head)
+            link.Queue(ReadOnlySpan boot)
+            let! sent = link.SendAsync ct
+            if sent <> IoResult.Progress then raise (IOException "path closed during bootstrap")
             let mutable failed = false
             let mutable result: byte[] | null = null
             while isNull result do
-                let extracted = tryExtractBootstrapReply link &failed
-                if not (isNull extracted) then
-                    result <- extracted
-                elif failed then
-                    failwith "bad reply head"
-                else
-                    let! rxRes = link.ReceiveAsync(ct).AsTask()
-                    if rxRes <> IoResult.Progress then failwith "path closed during bootstrap"
+                ct.ThrowIfCancellationRequested()
+                result <- tryExtractBootstrapReply link &failed
+                if failed then raise (IOException "bad reply head")
+                if isNull result then
+                    let! received = link.ReceiveAsync ct
+                    if received <> IoResult.Progress then raise (IOException "path closed during bootstrap")
             socket.Blocking <- false
-            okResult <- struct (link, nonNull result)
-        with ex ->
-            SocketTuning.closeGraceful socket
-            err <- ex
-        match err with
-        | null -> return okResult
-        | ex ->
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
-            return okResult
-    }
-
-let private bootstrap (server: IPEndPoint) (host: string) (boot: byte[]) (windowClamp: int) (notsentLowat: int) (userTimeoutMs: int) (timeoutMs: int) =
-    let socket = new Socket(server.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
-    try
-        SocketTuning.pathWith(socket, windowClamp, notsentLowat, userTimeoutMs)
-        SocketTuning.fastOpenConnect socket
-        socket.ReceiveTimeout <- timeoutMs
-        socket.SendTimeout <- timeoutMs
-        let connect = socket.ConnectAsync server
-        if not (connect.Wait timeoutMs) then failwith "connect timed out"
-        connect.GetAwaiter().GetResult()
-        let link = PathLink(socket, SocketTuning.probe ())
-        link.Queue(ReadOnlySpan(requestHead host))
-        link.Queue(ReadOnlySpan boot)
-        while not link.TxIdle do
-            if link.Send() <> IoResult.Progress then failwith "path closed during bootstrap"
-        let mutable failed = false
-        let mutable reply = Span<byte>.Empty
-        let mutable result: byte[] | null = null
-        while isNull result do
-            if link.Receive() <> IoResult.Progress then failwith "path closed during bootstrap"
-            if link.TryTakeHead(&failed) && link.TryTakeFrame(&reply) then result <- reply.ToArray()
-            elif failed then failwith "bad reply head"
-        socket.Blocking <- false
-        struct (link, nonNull result)
-    with _ ->
-        SocketTuning.closeGraceful socket
-        reraise()
-
-// --- UDP client carrier (phase 1) ---
-//
-// One connected UDP socket per path is the path identity (a stable source port).
-// There is no HTTP head: a datagram carrier has no stream to disguise, and the
-// handshake reply is exactly one datagram. The socket is handed to the path as
-// soon as the reply lands; PathPool then drives it like any other IPath.
-
-let private udpConnectSocket (server: IPEndPoint) =
-    let socket = new Socket(server.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
-    socket.ReceiveBufferSize <- 4 * 1024 * 1024
-    socket.SendBufferSize <- 4 * 1024 * 1024
-    let any = if server.AddressFamily = AddressFamily.InterNetworkV6 then IPAddress.IPv6Any else IPAddress.Any
-    try
-        socket.Bind(IPEndPoint(any, 0))
-        socket.Connect server
-        socket
-    with _ ->
-        socket.Dispose()
-        reraise ()
-
-/// Copy the bootstrap frame into the path's one-frame transmit buffer and send it.
-let private fillBootstrapFrame (path: IPath) (boot: byte[]) =
-    path.FrameLength <- boot.Length
-    let mutable span = Span<byte>.Empty
-    if not (path.TryBeginFrame(&span)) then failwith "udp path refused the bootstrap frame"
-    System.ReadOnlySpan<byte>(boot).CopyTo span
-    path.CommitFrame()
-
-let private udpBootstrap (server: IPEndPoint) (boot: byte[]) (timeoutMs: int) : struct (IPath * byte[]) =
-    let socket = udpConnectSocket server
-    let path = UdpClientPath(socket) :> IPath
-    let mutable ok = false
-    let mutable result = Unchecked.defaultof<byte[]>
-    try
-        socket.ReceiveTimeout <- timeoutMs
-        socket.SendTimeout <- timeoutMs
-        fillBootstrapFrame path boot
-        let buf = Array.zeroCreate<byte> 2048
-        let n = socket.Receive(Span<byte>(buf, 0, buf.Length))
-        if n <= 0 then failwith "path closed during bootstrap"
-        socket.Blocking <- false
-        ok <- true
-        result <- buf.[0 .. n - 1]
-    finally
-        if not ok then path.Close()
-    struct (path, result)
-
-let private udpBootstrapAsync (server: IPEndPoint) (boot: byte[]) (timeoutMs: int) (stopToken: CancellationToken) : Task<struct (IPath * byte[])> =
-    task {
-        let socket = udpConnectSocket server
-        let path = UdpClientPath(socket) :> IPath
-        use cts = CancellationTokenSource.CreateLinkedTokenSource stopToken
-        cts.CancelAfter timeoutMs
-        let mutable ok = false
-        let mutable result = Unchecked.defaultof<byte[]>
-        try
-            fillBootstrapFrame path boot
-            let buf = Array.zeroCreate<byte> 2048
-            let! n = socket.ReceiveAsync(Memory<byte>(buf, 0, buf.Length), SocketFlags.None, cts.Token).AsTask()
-            if n <= 0 then failwith "path closed during bootstrap"
-            socket.Blocking <- false
-            ok <- true
-            result <- buf.[0 .. n - 1]
+            handedOff <- true
+            return struct (link :> IPath, nonNull result)
         finally
-            if not ok then path.Close()
-        return struct (path, result)
+            if not handedOff then
+                match pending with
+                | ValueSome link -> link.Close()
+                | ValueNone -> socket.Dispose()
     }
 
-/// The kernel-TCP bootstrap helpers above return a concrete PathLink; these lift
-/// them to IPath so one JOIN path serves both carriers. Behavior is unchanged.
-let private tcpBootstrapAsPath (server: IPEndPoint) (host: string) (boot: byte[]) (windowClamp: int) (notsentLowat: int) (userTimeoutMs: int) (timeoutMs: int) : struct (IPath * byte[]) =
-    let struct (link, reply) = bootstrap server host boot windowClamp notsentLowat userTimeoutMs timeoutMs
-    struct (link :> IPath, reply)
-
-let private tcpBootstrapAsyncAsPath (server: IPEndPoint) (host: string) (boot: byte[]) (windowClamp: int) (notsentLowat: int) (userTimeoutMs: int) (timeoutMs: int) (stopToken: CancellationToken) : Task<struct (IPath * byte[])> =
+/// The UDP bootstrap is exactly one datagram each way, with no HTTP head.
+let private udpBootstrapAsync (server: IPEndPoint) (boot: byte[]) (ct: CancellationToken) =
     task {
-        let! struct (link, reply) = bootstrapAsync server host boot windowClamp notsentLowat userTimeoutMs timeoutMs stopToken
-        return struct (link :> IPath, reply)
+        let socket = new Socket(server.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
+        let mutable handedOff = false
+        try
+            socket.ReceiveBufferSize <- 4 * 1024 * 1024
+            socket.SendBufferSize <- 4 * 1024 * 1024
+            let any = if server.AddressFamily = AddressFamily.InterNetworkV6 then IPAddress.IPv6Any else IPAddress.Any
+            socket.Bind(IPEndPoint(any, 0))
+            do! socket.ConnectAsync(server, ct)
+            let! sent = socket.SendAsync(ReadOnlyMemory<byte>(boot), SocketFlags.None, ct)
+            if sent <> boot.Length then raise (IOException "path closed during bootstrap")
+            let buf = Array.zeroCreate<byte> 2048
+            let! n = socket.ReceiveAsync(Memory<byte>(buf), SocketFlags.None, ct)
+            if n <= 0 then raise (IOException "path closed during bootstrap")
+            socket.Blocking <- false
+            let path = UdpClientPath(socket) :> IPath
+            handedOff <- true
+            return struct (path, buf.[0 .. n - 1])
+        finally
+            if not handedOff then socket.Dispose()
     }
 
 let private runCore (o: Options) =
+    // Resolve every option before entering the permanent recovery loop. Usage
+    // errors must not be hidden behind a missing peer or retried as network errors.
     markFromOptions o
     let windowMode = windowCodec o
     let asyncMode = AsyncMode.isEnabled ()
     let server = endpoint (o.Text "server")
-    // --carrier udp selects the datagram carrier (phase 1); kernel TCP is the default.
     let carrierUdp = isUdpCarrier o
     let hopPorts =
         if o.Has "server-ports" then portList (o.Text "server-ports")
         else [| server.Port |]
-    let mutable hop = 0
-    let nextServer () =
-        let port = hopPorts.[hop % hopPorts.Length]
-        hop <- hop + 1
-        IPEndPoint(server.Address, port)
+    if hopPorts.Length = 0 then failUsage "--server-ports needs at least one port"
+    let servers = hopPorts |> Array.map (fun port -> IPEndPoint(server.Address, port))
     let host = if o.Has "host" then o.Text "host" else server.Address.ToString()
+    let head = if carrierUdp then Array.empty else requestHead host
+    if head.Length > MaxHeadLength then failUsage "--host exceeds the bootstrap head limit"
     let listenAt = endpoint (o.Text "listen")
     let psks = readPsks (o.Text "psk-file")
     let pathCount = bounded o "paths" 4 1 256
     let mssRaw = bounded o "mss" 1448 576 9000
-    // IPv6 has no MSS: 1280 - 40 (v6 header) - 8 (UDP) - 71 (frame overhead) leaves
-    // symbol 1152. Convey the budget through the offer's MssClient; symbolForMss
-    // derives 1152 and no protocol field changes.
+    // IPv6 minimum MTU less UDP and frame overhead, carried in the existing offer.
     let mss =
         if carrierUdp && server.AddressFamily = AddressFamily.InterNetworkV6 then min mssRaw 1255
         else mssRaw
-    if carrierUdp then
-        log ("carrier udp: mss_client=" + string mss
-             + (if server.AddressFamily = AddressFamily.InterNetworkV6 then " (ipv6 symbol budget)" else ""))
+    if carrierUdp then log ("carrier udp: mss_client=" + string mss)
     let windowClamp = o.Int("window-clamp", SocketTuning.WindowClamp)
     let notsentLowat = SocketTuning.notsentLowatFor (o.Int("notsent-lowat", SocketTuning.NotSentLimit))
     let userTimeoutMs = SocketTuning.userTimeoutMsFor (o.Int("user-timeout-ms", SocketTuning.UserTimeoutMs))
@@ -238,542 +127,400 @@ let private runCore (o: Options) =
     let timeoutMs = JoinBootstrap.socketTimeoutMs rttMs loss
     let attempts = JoinBootstrap.maxAttempts loss
     let backoff = JoinBootstrap.backoffMs rttMs
-    // Fresh ClientOffer on each attempt: a nonce the server already accepted is a replay.
-    let mutable accepted = ValueNone
-    match JoinBootstrap.tryRepeated attempts backoff Thread.Sleep (fun attempt ->
-        // Rotate through every line in the PSK file: a peer that has rolled to a later key still joins.
-        let offer = ClientOffer(psks.[attempt % psks.Length], Guid.NewGuid(), entropy, uint64 (unixMs ()), mss, max 1 pathCount,
-                                  offerX25519 = offerX25519, offerChaCha8 = offerChaCha8,
-                                  offerAegis = offerAegis, offerChaCha20 = offerChaCha20,
-                                  ?windowOffer = (if windowMode then Some Tbt.Crypto.Bootstrap.WindowOffer.defaults else None))
-        let struct (link0, reply) =
-            if carrierUdp then udpBootstrap (nextServer ()) offer.Frame timeoutMs
-            else tcpBootstrapAsPath (nextServer ()) host offer.Frame windowClamp notsentLowat userTimeoutMs timeoutMs
-        match offer.TryAccept(ReadOnlySpan reply) with
-        | ValueNone ->
-            link0.Close()
-            failwith "handshake failed"
-        | ValueSome(struct (p, hello)) -> accepted <- ValueSome(struct (link0, p, hello))) with
-    | JoinBootstrap.GaveUp msg ->
-        log ("handshake failed: " + msg)
-        1
-    | JoinBootstrap.Joined ->
-        let struct (link0, p, hello) = accepted.Value
+    let concurrency = JoinBootstrap.clampConcurrency (o.Int("join-concurrency", JoinBootstrap.DefaultConcurrency))
+    let pace = o.Int("uplink-pace", 0) <> 0
+    let bdpExp = o.Int("rate-group-bdp-exp", 0) <> 0
+    let policedPass = o.Int("policed-passthrough", 0) <> 0
+    let tupleMbit = max 0.0 (o.Float("tuple-mbit", 0.0))
+    let gatePass2 = max 4096 (o.Int("gate-pass2", SocketTuning.GatePass2Limit))
+    let ioThreads = o.Int("io-threads", min 4 (max 1 Environment.ProcessorCount))
+    let requestedMin =
+        defaultMinActivePaths
+            (if o.Has "min-active-paths" then Some (o.Int("min-active-paths", 16)) else None)
+            pathCount
+    let refreshBlind = o.TextOr("path-refresh-mode", "degraded").ToLowerInvariant() = "blind"
+    let rotateS = o.Int("path-rotate-s", 60)
+    let rotateAllowAgeFallback = o.Has("path-rotate-s")
+    let refreshAgeNs = int64 (max 0 (o.Int("path-refresh-s", 60))) * 1_000_000_000L
+    let refreshPerTick = max 0 (o.Int("path-refresh-per-tick", 1))
+    let refreshIdle = max 0 (o.Int("path-refresh-idle-per-tick", if refreshBlind then 8 else 0))
+    let refreshTickNs = int64 (max 50 (o.Int("path-refresh-tick-ms", 1000))) * 1_000_000L
+    let refreshInflight = max 1 (o.Int("path-refresh-inflight", 12))
+    let jitter = float (max 0 (min 90 (o.Int("path-refresh-jitter-pct", 0)))) / 100.0
+    let noPathCapS = bounded o "no-path-cap-s" 90 0 Int32.MaxValue
+    let noPathCapMs = int (min (int64 Int32.MaxValue) (int64 noPathCapS * 1000L))
+    let noPathExitMs = max 0 (o.Int("no-path-exit-ms", 3000))
+    let statsMs = int64 (o.Int("stats-s", 0)) * 1000L
+    use statsFile = statsFileFromOptions o
+
+    // No accept while bootstrapping or pathless. The bounded kernel backlog
+    // provides backpressure without creating flows in a dying session.
+    use listener = new Socket(listenAt.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+    listener.Bind listenAt
+    SocketTuning.fastOpenListen(listener, 512)
+    listener.Listen 128
+    listener.Blocking <- false
+    use stop = new CancellationTokenSource()
+    let stopToken = stop.Token
+    use _interrupt = onInterrupt stop.Cancel
+    log ("client listening; no_path_cap_s=" + string noPathCapS
+         + (if noPathCapS = 0 then " (unlimited)" else ""))
+    // Shared across successive sessions, started only once a peer authenticates.
+    let ioGroup = lazy (
+        if asyncMode then
+            let group = AsyncPollerGroup(ioThreads)
+            group.Start()
+            Some group
+        else None)
+
+    // Both initial offers and JOINs use the same end-to-end attempt deadline.
+    let exchange server boot (attemptMs: int) (parent: CancellationToken) =
+        task {
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource parent
+            deadline.CancelAfter attemptMs
+            let ct = deadline.Token
+            try
+                ct.ThrowIfCancellationRequested()
+                let! reply =
+                    if carrierUdp then udpBootstrapAsync server boot ct
+                    else tcpBootstrapAsync server head boot windowClamp notsentLowat userTimeoutMs ct
+                return Ok reply
+            with
+            | :? OperationCanceledException when ct.IsCancellationRequested -> return Error "bootstrap timed out"
+            | :? SocketException as e -> return Error e.Message
+            | :? IOException as e -> return Error (if ct.IsCancellationRequested then "bootstrap timed out" else e.Message)
+        }
+
+    // Visit the Cartesian product, not two lockstep moduli (which skip keys on
+    // some ports). Keep the last working pair first for a fresh session.
+    let mutable portIndex = 0
+    let mutable keyIndex = 0
+    let handshakeOnce ct =
+        task {
+            // Every attempt has a fresh nonce and client id, including retries.
+            let offer = ClientOffer(psks.[keyIndex], Guid.NewGuid(), entropy, uint64 (unixMs ()), mss, pathCount,
+                                    offerX25519 = offerX25519, offerChaCha8 = offerChaCha8,
+                                    offerAegis = offerAegis, offerChaCha20 = offerChaCha20,
+                                    ?windowOffer = (if windowMode then Some Tbt.Crypto.Bootstrap.WindowOffer.defaults else None))
+            let! response = exchange servers.[portIndex] offer.Frame timeoutMs ct
+            let result =
+                match response with
+                | Error msg -> Error msg
+                | Ok(struct (link, reply)) ->
+                    match offer.TryAccept(ReadOnlySpan reply) with
+                    | ValueSome(struct (p, hello)) -> Ok(struct (link, p, int hello.MaxPaths))
+                    | ValueNone ->
+                        link.Close()
+                        Error "handshake refused"
+            if Result.isError result then
+                portIndex <- (portIndex + 1) % servers.Length
+                if portIndex = 0 then keyIndex <- (keyIndex + 1) % psks.Length
+            return result
+        }
+
+    let runSession (link0: IPath) (p: SessionParams) (maxPaths: int) =
         let bridge = FlowBridge ValueNone
         let clock = CachedClock(SystemClock())
         let session = Session(Role.Client, p, bridge, clock, config)
         let statsTag = " session_tag=" + sessionTag p.Keys.SessionId
         bridge.Attach session
-        let pace = o.Int("uplink-pace", 0) <> 0
-        // Experimental: bound the session rate group's in-flight window by the summed
-        // per-path capacity BDP. Off by default (see --rate-group-bdp-exp).
-        let bdpExp = o.Int("rate-group-bdp-exp", 0) <> 0
-        // Experimental: once a per-path policer is inferred, let the group allow past the
-        // aggregate window (per-path gates still apply). Off by default; the aggregate
-        // window is the only burst-queue limiter across five-tuples.
-        let policedPass = o.Int("policed-passthrough", 0) <> 0
-        let tupleMbit = if pace then max 0.0 (o.Float("tuple-mbit", 0.0)) else 0.0
-        let gatePass2 = max 4096 (o.Int("gate-pass2", SocketTuning.GatePass2Limit))
         let rxChannel = if asyncMode then Some (new RxChannel()) else None
-        // The keepalive predicate needs the pool, which is built below.
-        let mutable poolRef = Unchecked.defaultof<PathPool>
-        let ioGroup =
-            if asyncMode then
-                let group = AsyncPollerGroup(o.Int("io-threads", min 4 (max 1 Environment.ProcessorCount)))
-                group.Start()
-                Some group
-            else None
-        let requestedMin =
-            defaultMinActivePaths
-                (if o.Has "min-active-paths" then Some (o.Int("min-active-paths", 16)) else None)
-                pathCount
-        let carrier = SessionCarrier(session, bridge, uplinkPace=pace, tupleMbit=tupleMbit,
-                                     ?rxChannel=rxChannel, ?asyncIo=ioGroup, gatePass2=gatePass2,
-                                     txSlots=txSlots, minActivePaths=max 1 requestedMin,
+        let group = ioGroup.Value
+        let carrier = SessionCarrier(session, bridge, uplinkPace=pace, tupleMbit=(if pace then tupleMbit else 0.0),
+                                     ?rxChannel=rxChannel, ?asyncIo=group, gatePass2=gatePass2,
+                                     txSlots=txSlots, minActivePaths=requestedMin,
                                      rateGroupBdpExp=bdpExp, policedPassthrough=policedPass)
-        carrier.KeepAlive <-
-            Some (fun () ->
-                not (isNull (box poolRef)) && not session.Closed
-                && carrier.PathCount < poolRef.Target)
-        carrier.AddPath link0
-        let maxPaths = int hello.MaxPaths
+        let coordinator =
+            match group, rxChannel with
+            | Some io, Some rx -> Some (AsyncSessionCoordinator.createWith carrier clock io rx)
+            | _ -> None
+        let poller = match coordinator with Some c -> c.Poller | None -> new Poller()
+        use _stopWake = stopToken.Register(fun () -> poller.Wake())
+        use joinStop = CancellationTokenSource.CreateLinkedTokenSource stopToken
         let targetPaths = min pathCount maxPaths
-        // Forward as soon as path 0 is up; remaining JOINs run asynchronously with bounded
-        // concurrency and are attached on this thread via `pending`.
+        // Exactly one attempt per reservation. PathPool owns concurrency, fresh
+        // incarnations and exponential retry (200 ms to 2 s), including refusals.
+        let pool = PathPool(targetPaths, concurrency, 200_000_000L, 2_000_000_000L, 1)
+        let present = HashSet<uint16>()
+        let refresher = PathRefresher(refreshAgeNs, refreshPerTick, refreshIdle, refreshTickNs, refreshInflight, 10_000_000_000L)
+        refresher.Jitter <- jitter
+        let watch = NoPathWatch(int64 noPathExitMs * 1_000_000L, int64 noPathCapS * 1_000_000_000L)
+        let mutable retired = false
+        let mutable readyLogged = false
+        carrier.KeepAlive <- Some (fun () -> not retired && not stopToken.IsCancellationRequested)
+        let retire reason =
+            if not retired then
+                retired <- true
+                log ("session lost: starting fresh handshake reconnect_reason=" + reason + statsTag)
+                joinStop.Cancel()
+                carrier.RequestClose()
+                poller.Wake()
+
+        let joinOnce (remote: IPEndPoint) id inc attemptMs =
+            task {
+                let join = JoinOffer(p.Keys.PathKey, entropy, p.Keys.SessionId, p.Symbol, p.Caps, maxPaths, id, inc, mss, p.Keys.Suite)
+                let! response = exchange remote join.Frame attemptMs joinStop.Token
+                match response with
+                | Error msg -> return Failed msg
+                | Ok(struct (link, ack)) ->
+                    match join.TryClassify(ReadOnlySpan ack) with
+                    | JoinReply.Accepted _ ->
+                        link.PathId <- id
+                        match link with
+                        | :? PathLink as pl -> pl.Incarnation <- inc
+                        | :? UdpClientPath as up -> up.Incarnation <- inc
+                        | _ -> ()
+                        return Joined link
+                    | JoinReply.SessionClosing ->
+                        link.Close()
+                        return SessionClosing
+                    | JoinReply.Rejected _ | JoinReply.Invalid ->
+                        link.Close()
+                        return Failed "join refused"
+            }
+
+        // Only the owner touches the port cursor, pool and carrier. There is at
+        // most one outstanding completion per id; shutdown joins the publishers
+        // before closing any late successful paths left in the queue.
+        let events = ConcurrentQueue<struct (uint16 * bool * Task<JoinOutcome>)>()
+        let publishers = Array.create pool.Target Task.CompletedTask
+        let mutable hop = portIndex
+        let startJoin id inc refresh =
+            hop <- (hop + 1) % servers.Length
+            let srttMs = if session.Tx.HasMinRttNs then int (session.Tx.SrttNs / 1_000_000.0) else rttMs
+            let attemptMs = JoinBootstrap.rejoinTimeoutMs srttMs noPathCapMs 15_000
+            let work = joinOnce servers.[hop] id inc attemptMs
+            publishers.[int id] <- work.ContinueWith(
+                Action<Task<JoinOutcome>>(fun completed ->
+                    events.Enqueue(struct (id, refresh, completed))
+                    poller.Wake()), TaskContinuationOptions.ExecuteSynchronously)
+        let refreshStart = Array.zeroCreate<int64> pool.Target
+        let mutable refreshMsSum = 0L
+        let mutable refreshMsMax = 0L
+        let drainEvents () =
+            let mutable ev = Unchecked.defaultof<struct (uint16 * bool * Task<JoinOutcome>)>
+            while events.TryDequeue(&ev) do
+                let struct (id, refresh, completed) = ev
+                let outcome = completed.GetAwaiter().GetResult()
+                if joinStop.IsCancellationRequested || session.CloseState <> CloseState.Open then
+                    match outcome with Joined path -> path.Close() | _ -> ()
+                else
+                    let now = clock.FreshNs()
+                    if refresh then
+                        let ms = (now - refreshStart.[int id]) / 1_000_000L
+                        refreshMsSum <- refreshMsSum + ms
+                        refreshMsMax <- max refreshMsMax ms
+                    match outcome with
+                    | Joined link ->
+                        pool.Joined id
+                        if refresh then refresher.OnReplaced(id, now) else refresher.NoteJoined(id, now)
+                        if carrier.HasPath id then carrier.ReplacePath link
+                        else
+                            carrier.AddPath link
+                            log ("path " + string id + " joined, paths=" + string carrier.PathCount)
+                    | Failed _ when refresh ->
+                        pool.Joined id
+                        refresher.OnFailed(id, now)
+                    | Failed msg ->
+                        pool.Failed(id, now)
+                        log ("path " + string id + ": " + msg)
+                    | SessionClosing -> retire "peer-closed"
+        let closeJoins () =
+            joinStop.Cancel()
+            Task.WaitAll publishers
+            drainEvents ()
+
+        let mutable lastReadBytes = bridge.ReadBytes
+        let lastRxGeneration = Array.zeroCreate<uint32> session.Flows.SlotCount
+        let lastRxDelivered = Array.zeroCreate<uint64> session.Flows.SlotCount
+        let mutable lastIdleCheckNs = 0L
+        let mutable sessionIdle = true
+        let planRefresh now =
+            if now - lastIdleCheckNs >= 1_000_000_000L then
+                let readBytes = bridge.ReadBytes
+                let mutable busy = readBytes <> lastReadBytes || session.Tx.QueuedBytes > 0L || session.Tx.FillStepOpen
+                lastReadBytes <- readBytes
+                for i in 0 .. session.Flows.SlotCount - 1 do
+                    let flow = session.Flows.Item i
+                    if flow.Gen <> lastRxGeneration.[i] || flow.RxDelivered <> lastRxDelivered.[i]
+                       || (flow.Active && (flow.Pending.Count > 0 || flow.Reserve.Count > 0)) then
+                        busy <- true
+                    lastRxGeneration.[i] <- flow.Gen
+                    lastRxDelivered.[i] <- flow.RxDelivered
+                sessionIdle <- not busy
+                lastIdleCheckNs <- now
+            // A writer may have stopped after its final unacknowledged bytes.
+            // Do not wait for another write, or for every requested path to join.
+            let idle = sessionIdle && session.Tx.Head <= session.Tx.PeerAck
+            let due =
+                if refreshBlind then refresher.Due(now, carrier.PathIds, readyLogged, idle)
+                else
+                    let health = carrier.SnapshotPathHealth()
+                    let degraded = refresher.DueDegraded(now, health, true, idle)
+                    if not readyLogged || rotateS <= 0 || degraded.Length > 0 || idle
+                       || not (refresher.RotationDue now) then degraded
+                    else
+                        refresher.DueRotation(now, health, carrier.PlateauIds(), true, idle,
+                                              int64 rotateS * 1_000_000_000L, allowAgeFallback = rotateAllowAgeFallback)
+            for id in due do
+                match pool.Reserve id with
+                | ValueSome inc ->
+                    refreshStart.[int id] <- now
+                    startJoin id inc true
+                | ValueNone -> refresher.OnFailed(id, now)
+            refreshBlind || not idle
+
+        // Arms only while work needs a deadline. JOIN completions and shutdown
+        // independently wake this exact poller, including the synchronous loop.
+        use maintenance = new Timer(fun _ -> poller.Wake())
+        let mutable intervalMs = Timeout.Infinite
+        let setInterval ms =
+            if ms <> intervalMs then
+                intervalMs <- ms
+                if asyncMode then maintenance.Change(ms, ms) |> ignore
+        let mutable nextPlanNs = 0L
+        let mutable previousPaths = 0
+        let canAccept () =
+            not retired && not stopToken.IsCancellationRequested && session.CloseState = CloseState.Open
+            && carrier.PathCount > 0
+        // Both loops run this *after* Watch has applied path ops, before a
+        // potentially indefinite wait. In particular, Service may just have
+        // pruned the last path and left no descriptor to wake a later pass.
+        let beforeWait (pl: Poller) =
+            let count = carrier.PathCount
+            if stopToken.IsCancellationRequested then
+                if session.CloseState = CloseState.Open then
+                    log "closing the session"
+                    session.Close 0uy |> ignore
+                    pl.Wake()
+            elif not retired && session.CloseState = CloseState.Open then
+                let now = clock.FreshNs()
+                let noPath = count = 0 && carrier.PathOpsPending = 0
+                // A scheduled retry in backoff is still work. With live local
+                // sockets only the absolute cap may interrupt recovery. With
+                // no flows, give JOIN a short chance before a fresh handshake.
+                let outstanding = if bridge.Active > 0 then pool.Target - count else 0
+                match watch.Evaluate(now, noPath, outstanding) with
+                | NoPathExitReason.AbsoluteCapReached -> retire "cap"
+                | NoPathExitReason.NoJoinsIdleExpired when bridge.Active = 0 -> retire "idle"
+                | NoPathExitReason.NoJoinsIdleExpired
+                | NoPathExitReason.NoneYet ->
+                    if not readyLogged && count >= pool.Target then
+                        readyLogged <- true
+                        log ("paths ready: paths=" + string count)
+                    if count < pool.Target && pool.InFlight < concurrency
+                       && (count <> previousPaths || now >= nextPlanNs) then
+                        present.Clear()
+                        for id in carrier.PathIds do present.Add id |> ignore
+                        let work = pool.Request(now, present)
+                        for struct (id, inc) in work do startJoin id inc false
+                        // Avoid a scan on every data frame while missing ids
+                        // are backing off. Never delay a newly freed JOIN slot.
+                        nextPlanNs <- if work.Length = 0 then now + 100_000_000L else now
+                    previousPaths <- count
+                    let refreshWake = count > 0 && refresher.Enabled && planRefresh now
+                    setInterval (if count < pool.Target then 200 elif refreshWake then 1000 else Timeout.Infinite)
+            elif count = 0 then retire "peer-closed"
+            if canAccept () then pl.WatchRead listener
+        let beforeService (pl: Poller) =
+            drainEvents ()
+            if canAccept () && pl.IsReadable listener then
+                // A continuously full backlog must not starve path service.
+                let mutable budget = 32
+                while budget > 0 && not stopToken.IsCancellationRequested do
+                    match tryAccept listener with
+                    | null -> budget <- 0
+                    | s ->
+                        budget <- budget - 1
+                        if not (bridge.TryAdd s) then s.Dispose()
+
+        let writeStats extra =
+            let finished = refresher.ReplacedCount + refresher.FailedCount
+            let line = "stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
+                       + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
+                       + " refresh_ms=" + string (if finished > 0L then refreshMsSum / finished else 0L) + "/" + string refreshMsMax
+                       + extra + statsTag
+            log line
+            statsFile.WriteLine "client" statsTag line
+            Tbt.Contracts.Trace.flush ()
+
+        carrier.AddPath link0
         log ("session up: S=" + string p.Symbol + " paths=" + string carrier.PathCount
              + " target_paths=" + string targetPaths + " server_max_paths=" + string maxPaths
              + " window_clamp=" + string windowClamp + " " + describeOffer p.Keys.Suite p.Caps)
         if pathCount > maxPaths then
             log ("note: requested --paths " + string pathCount + " exceeds server --max-paths "
                  + string maxPaths + "; aligned to " + string targetPaths)
-        let concurrency = JoinBootstrap.clampConcurrency (o.Int("join-concurrency", JoinBootstrap.DefaultConcurrency))
-        // Cross-thread shutdown deadline (TickCount64 ms, 0 = not requested). The interrupt
-        // callback runs on the signal thread while the session loop waits on this one, so the
-        // word is published with a CAS and read through Volatile: a plain `int64` local may be
-        // hoisted or read torn across threads. A one-element array gives Interlocked/Volatile a
-        // stable address without capturing a mutable local by reference.
-        let stopAt = [| 0L |]
-        let stopDeadline () = System.Threading.Volatile.Read(&stopAt.[0])
-        // Publish the deadline once. A repeated interrupt must not push it out, or a signal
-        // storm could keep the process alive past the 2 s close budget.
-        let requestStop () =
-            System.Threading.Interlocked.CompareExchange(&stopAt.[0], Environment.TickCount64 + 2000L, 0L)
-            |> ignore
-        let stopExpired () =
-            let deadline = stopDeadline ()
-            deadline > 0L && Environment.TickCount64 > deadline
-        // Path rebuild backoff: 100 ms base, doubling per failed attempt, capped at 2 s
-        // (PathPool.Failed), so a dead tuple retries at a bounded rate.
-        let rebuildBaseDelayNs = 100_000_000L
-        let rebuildCapDelayNs = 2_000_000_000L
-        let pool = PathPool(targetPaths, concurrency, rebuildBaseDelayNs, rebuildCapDelayNs, max 1 attempts)
-        poolRef <- pool
-        // Health-targeted refresh (default "degraded"): zero idle churn/allocation, never kills
-        // healthy fast paths; only refreshes aged paths that show genuine Loss/BBR collapse.
-        // --path-refresh-mode blind restores the legacy fixed-age rolling refresh for A/B checks.
-        let refreshBlind = o.TextOr("path-refresh-mode", "degraded").ToLowerInvariant() = "blind"
-        // Rotation cadence is a process constant. Reading it per housekeeping pass
-        // re-parsed the option string for a decision that ticks once a second.
-        let rotateS = o.Int("path-rotate-s", 60)
-        let rotateAllowAgeFallback = o.Has("path-rotate-s")
-        let refresher =
-            PathRefresher(int64 (max 0 (o.Int("path-refresh-s", 60))) * 1_000_000_000L,
-                          max 0 (o.Int("path-refresh-per-tick", 1)),
-                          max 0 (o.Int("path-refresh-idle-per-tick", if refreshBlind then 8 else 0)),
-                          int64 (max 50 (o.Int("path-refresh-tick-ms", 1000))) * 1_000_000L,
-                          max 1 (o.Int("path-refresh-inflight", 12)),
-                          10_000_000_000L)
-        refresher.Jitter <- float (max 0 (min 90 (o.Int("path-refresh-jitter-pct", 0)))) / 100.0
-        let events = ConcurrentQueue<PathEvent>()
-        // Timer notifications do not count as in-flight JOINs for NoPathWatch.
-        let timerEvents = ConcurrentQueue<TimerEvent>()
-        let pending = ResizeArray<IPath>()
-        let applying = HashSet<uint16>()
-        let mutable readyLogged = false
-        use joinCts = new CancellationTokenSource()
-        let joinSem = new SemaphoreSlim(concurrency, concurrency)
-        let wakeCoordinator () =
-            match rxChannel with
-            | Some ch -> ch.Wake()
-            | None -> ()
-        // An authenticated `SessionClosing` is terminal for this session id: further attempts
-        // cannot succeed. Owner-thread state; never written from a JOIN task.
-        let mutable peerSessionClosing = false
-        let noPathCapMs = max 0 (o.Int("no-path-cap-s", 30)) * 1000
-        // Owner-thread timing for one rejoin wave. The per-attempt bound must fit inside the
-        // recovery window several times over: the NoPathWatch cap, the server's no-path grace
-        // and its 15 s pending deadline all bound how long a refusal can stay invisible.
-        // Reading the measured srtt here keeps it on the owner thread.
-        let rejoinTiming () =
-            let srttMs = if session.Tx.HasMinRttNs then int (session.Tx.SrttNs / 1_000_000.0) else 0
-            let attemptMs = JoinBootstrap.rejoinTimeoutMs srttMs noPathCapMs 15_000
-            let budgetMs = if noPathCapMs > 0 then noPathCapMs else 3 * attemptMs
-            struct (attemptMs, budgetMs)
-        // Non-blocking async JOIN: no LongRunning OS threads, no Thread.Sleep backoff.
-        // `attemptMs` bounds the whole attempt: connect, send and reply share one deadline,
-        // so a stalled SYN or a silent blackhole can never outlive it.
-        let joinOnceAsync (id: uint16) (inc: uint32) (attemptMs: int) : Task<JoinOnceOutcome> =
-            task {
-                let join = JoinOffer(p.Keys.PathKey, entropy, p.Keys.SessionId, p.Symbol, p.Caps, maxPaths, id, inc, mss, p.Keys.Suite)
-                let! struct (link, ack) =
-                    if carrierUdp then udpBootstrapAsync (nextServer ()) join.Frame attemptMs joinCts.Token
-                    else tcpBootstrapAsyncAsPath (nextServer ()) host join.Frame windowClamp notsentLowat userTimeoutMs attemptMs joinCts.Token
-                match join.TryClassify(ReadOnlySpan ack) with
-                | JoinReply.Accepted _ ->
-                    link.PathId <- id
-                    // Incarnation is only read back for kernel paths (TCP_INFO export).
-                    match box link with
-                    | :? PathLink as pl -> pl.Incarnation <- inc
-                    | :? UdpClientPath as up -> up.Incarnation <- inc
-                    | _ -> ()
-                    return JoinLanded link
-                | JoinReply.SessionClosing ->
-                    link.Close()
-                    return JoinSessionClosing
-                | JoinReply.Rejected _
-                | JoinReply.Invalid ->
-                    link.Close()
-                    return failwith "join refused"
-            }
-        let joinOneAsync (id: uint16) (baseInc: uint32) (attemptMs: int) (budgetMs: int) : Task =
-            task {
-                let mutable acquired = false
-                // Hoisted above the try so the cancellation handlers can release the pool
-                // reservation: an attempt cancelled mid-flight never reaches the normal
-                // `if not joined` epilogue, and a leaked reservation would keep the pool
-                // believing a join is still in flight forever.
-                let mutable joined = false
-                try
-                    do! joinSem.WaitAsync joinCts.Token
-                    acquired <- true
-                    let startedMs = Environment.TickCount64
-                    let mutable attempt = 0
-                    let mutable lastErr = ""
-                    // Keep whole attempts inside the budget: a wave that overruns the cap could
-                    // never report success in time, and the server has already given up on it.
-                    while not joined && attempt < attempts && not joinCts.IsCancellationRequested
-                          && int (Environment.TickCount64 - startedMs) + attemptMs <= budgetMs do
-                        let mutable retryDelay = 0
-                        try
-                            let! outcome = joinOnceAsync id (baseInc + uint32 attempt) attemptMs
-                            match outcome with
-                            | JoinLanded link ->
-                                events.Enqueue(PathJoined(id, link))
-                                joined <- true
-                            | JoinSessionClosing ->
-                                events.Enqueue(PathSessionClosing id)
-                                joined <- true
-                        with ex ->
-                            lastErr <- ex.Message
-                            attempt <- attempt + 1
-                            if attempt < attempts && not joinCts.IsCancellationRequested then
-                                retryDelay <- backoff (attempt - 1)
-                        if retryDelay > 0 then
-                            do! Task.Delay(retryDelay, joinCts.Token)
-                    if not joined then
-                        events.Enqueue(PathFailed(id, lastErr))
-                with
-                | :? OperationCanceledException ->
-                    // Cancelled mid-attempt: the pool still holds this id's reservation, so
-                    // report the failure exactly once. `joined` is hoisted for this check.
-                    if not joined then events.Enqueue(PathFailed(id, "cancelled"))
-                | :? ObjectDisposedException ->
-                    if not joined then events.Enqueue(PathFailed(id, "cancelled"))
-                if acquired then
-                    try joinSem.Release() |> ignore with _ -> ()
-                wakeCoordinator ()
-            }
-        // One attempt: on failure the old connection simply stays.
-        let refreshOneAsync (id: uint16) (inc: uint32) (attemptMs: int) : Task =
-            task {
-                try
-                    let! outcome = joinOnceAsync id inc attemptMs
-                    match outcome with
-                    | JoinLanded link -> events.Enqueue(PathRefreshed(id, link))
-                    | JoinSessionClosing -> events.Enqueue(PathSessionClosing id)
-                with ex ->
-                    events.Enqueue(PathRefreshFailed(id, ex.Message))
-                wakeCoordinator ()
-            }
-        let refreshStart = Dictionary<uint16, int64>()
-        let mutable lastReadBytes = bridge.ReadBytes
-        let lastRxGeneration = Array.zeroCreate<uint32> session.Flows.SlotCount
-        let lastRxDelivered = Array.zeroCreate<uint64> session.Flows.SlotCount
-        let mutable lastIdleCheckNs = 0L
-        let mutable sessionIdle = false
-        let mutable refreshWakePending = false
-        let mutable noPathWakePending = false
-        let mutable refreshMsSum = 0L
-        let mutable refreshMsMax = 0L
-        let refreshDone (id: uint16) =
-            match refreshStart.TryGetValue id with
-            | true, t0 ->
-                let ms = (clock.FreshNs() - t0) / 1_000_000L
-                refreshMsSum <- refreshMsSum + ms
-                refreshMsMax <- max refreshMsMax ms
-                refreshStart.Remove id |> ignore
-            | _ -> ()
-        let drainEvents () =
-            let mutable ev = Unchecked.defaultof<PathEvent>
-            while events.TryDequeue(&ev) do
-                match ev with
-                | PathJoined(id, link) ->
-                    pool.Joined id
-                    refresher.NoteJoined(id, clock.FreshNs())
-                    if session.Closed || stopDeadline () > 0L then link.Close()
-                    else pending.Add link
-                | PathFailed(id, msg) ->
-                    pool.Failed(id, clock.FreshNs())
-                    log ("path " + string id + ": " + msg)
-                | PathRefreshed(id, link) ->
-                    pool.Joined id
-                    refreshDone id
-                    refresher.OnReplaced(id, clock.FreshNs())
-                    if session.Closed || stopDeadline () > 0L then link.Close()
-                    else pending.Add link
-                | PathRefreshFailed(id, _) ->
-                    pool.Joined id
-                    refreshDone id
-                    refresher.OnFailed(id, clock.FreshNs())
-                | PathSessionClosing id ->
-                    // Authenticated and terminal: this session id is dead, so another JOIN
-                    // cannot be accepted. Stop the in-flight and future attempts; the only
-                    // useful work left is draining what the live paths still carry.
-                    peerSessionClosing <- true
-                    pool.Failed(id, clock.FreshNs())
-                    if not joinCts.IsCancellationRequested then joinCts.Cancel()
-            let mutable timer = Unchecked.defaultof<TimerEvent>
-            while timerEvents.TryDequeue(&timer) do
-                match timer with
-                | RefreshWake -> refreshWakePending <- false
-                | NoPathWake -> noPathWakePending <- false
-        let attachJoined () =
-            if pending.Count > 0 then
-                for link in pending do
-                    // A refresh replaces the live connection of the same id; the server already
-                    // swapped it when it accepted the higher incarnation, so the local swap must
-                    // be just as atomic: the incumbent keeps serving until the replacement is
-                    // published, then it is closed exactly once.
-                    let refresh = carrier.HasPath link.PathId
-                    if refresh then carrier.ReplacePath link
-                    else carrier.AddPath link
-                    applying.Add link.PathId |> ignore
-                    if not refresh || not readyLogged then
-                        log ("path " + string link.PathId + " joined, paths=" + string carrier.PathCount)
-                pending.Clear()
-            // In async mode AddPath posts to the carrier and the session thread
-            // applies it. Paths.Count read before that queue drains reported
-            // paths=1 in the e2e handshake check while the session already had
-            // every path. Report readiness only after the posted adds are applied.
-            if carrier.PathOpsPending = 0 then applying.Clear()
-            if not readyLogged && pool.InFlight = 0 && pending.Count = 0
-               && carrier.PathOpsPending = 0 && carrier.PathCount >= pool.Target then
-                readyLogged <- true
-                log ("paths ready: paths=" + string carrier.PathCount)
-        let presentIds () =
-            let s = HashSet<uint16>()
-            // Path 0 is the one the handshake itself created. While its first
-            // PathAdd is still queued nothing for it is in `carrier.Paths`, so
-            // hide it: otherwise the first pass would JOIN a second path 0
-            // beside the handshake path. Once the add is applied, `Paths`
-            // reports it and, after a loss, the pool rebuilds it.
-            if carrier.PathOpsPending > 0 then s.Add 0us |> ignore
-            for id in carrier.PathIds do s.Add id |> ignore
-            for link in pending do s.Add link.PathId |> ignore
-            for id in applying do s.Add id |> ignore
-            s
-        let plan () =
-            // A terminal SessionClosing makes every further JOIN futile: planning stops, the
-            // live paths drain, and `housekeeping` takes the peer-closed exit.
-            if not session.Closed && stopDeadline () = 0L && not peerSessionClosing then
-                let struct (attemptMs, budgetMs) = rejoinTiming ()
-                let work = pool.Request(clock.FreshNs(), presentIds ())
-                for i in 0 .. work.Length - 1 do
-                    let struct (id, baseInc) = work.[i]
-                    joinOneAsync id baseInc attemptMs budgetMs |> ignore
-                if readyLogged then
-                    // Compare application progress, not carrier frames: ACKs and keepalives
-                    // do not make an idle session busy, and uploads need no inbound DATA.
-                    let now = clock.FreshNs()
-                    if now - lastIdleCheckNs >= 1_000_000_000L then
-                        let readBytes = bridge.ReadBytes
-                        let mutable busy = readBytes <> lastReadBytes || session.Tx.QueuedBytes > 0L || session.Tx.FillStepOpen
-                        lastReadBytes <- readBytes
-                        for i in 0 .. session.Flows.SlotCount - 1 do
-                            let flow = session.Flows.Item i
-                            if flow.Gen <> lastRxGeneration.[i] || flow.RxDelivered <> lastRxDelivered.[i]
-                               || (flow.Active && (flow.Pending.Count > 0 || flow.Reserve.Count > 0)) then
-                                busy <- true
-                            lastRxGeneration.[i] <- flow.Gen
-                            lastRxDelivered.[i] <- flow.RxDelivered
-                        sessionIdle <- not busy
-                        lastIdleCheckNs <- now
-                    // Only blind-mode refresh needs an idle 1 s timer; degraded mode does zero work when idle.
-                    if refreshBlind && refresher.Enabled && not refreshWakePending then
-                        match rxChannel with
-                        | Some ch ->
-                            refreshWakePending <- true
-                            task {
-                                do! Task.Delay 1000
-                                timerEvents.Enqueue RefreshWake
-                                ch.Wake()
-                            } |> ignore
-                        | None -> ()
-                    let due =
-                        if refreshBlind then refresher.Due(now, carrier.PathIds, true, sessionIdle)
-                        else
-                            let degraded = refresher.DueDegraded(now, carrier.SnapshotPathHealth(), true, sessionIdle)
-                            // Rotation runs on its own tick and never while idle, and it is
-                            // skipped whenever degraded work already filled the pass. On all
-                            // those passes DueRotation returns empty after its own gate, so
-                            // test the gate first: building its inputs means PlateauIds, which
-                            // scans every path on every housekeeping pass.
-                            if rotateS <= 0 || degraded.Length > 0 || sessionIdle
-                               || not (refresher.RotationDue now) then
-                                degraded
-                            else
-                                let rotated =
-                                    refresher.DueRotation(now, carrier.SnapshotPathHealth(), carrier.PlateauIds(),
-                                                          true, sessionIdle, int64 rotateS * 1_000_000_000L,
-                                                          allowAgeFallback = rotateAllowAgeFallback)
-                                if rotated.Length > 0 then rotated else degraded
-                    for id in due do
-                        match pool.Reserve id with
-                        | ValueSome inc ->
-                            refreshStart.[id] <- clock.FreshNs()
-                            refreshOneAsync id inc attemptMs |> ignore
-                        | ValueNone -> refresher.OnFailed(id, clock.FreshNs())
-        let closePool () =
-            drainEvents ()
-            for link in pending do link.Close()
-            pending.Clear()
-        attachJoined ()
-        plan ()
-        let listener = new Socket(listenAt.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
-        listener.Bind listenAt
-        SocketTuning.fastOpenListen(listener, 512)
-        listener.Listen 128
-        listener.Blocking <- false
-        use poller = new Poller()
-        let statsMs = int64 (o.Int("stats-s", 0)) * 1000L
-        // --stats-file: JSONL mirror of the same stats lines, for post-hoc analysis
-        // (stderr / journald are lossy and hard to join). Mirror semantics: written
-        // exactly where the stderr line is written, so it is gated by --stats-s
-        // together with stderr (stats-s 0 disables both).
-        use statsFile = statsFileFromOptions o
-        let mutable lastStats = Environment.TickCount64
-        // SIGINT/SIGTERM (or Ctrl-C on Windows): close the session with SESSION_CLOSE (spec 6.10a), at most 2 s.
-        // The async main thread blocks on the coordinator's signal; the interrupt must
-        // wake it, else SIGTERM set stopAt and nobody looked at it again (a client with
-        // no path ignored SIGTERM until kill -9).
-        use interrupted = new ManualResetEventSlim(false)
-        use _interrupt = onInterrupt (fun () ->
-            requestStop ()
-            interrupted.Set()
-            // The sync fallback waits in poller.Wait, not WaitAny: wake it too.
-            poller.Wake())
-        // Registration must happen before Wait: a WatchRead after Wait clears
-        // the readiness Wait just filled. Accept runs after Wait, where the
-        // listener's readiness is still visible.
-        let watchListener (pl: Poller) = pl.WatchRead listener
-        let noPathExitMs = int64 (max 0 (o.Int("no-path-exit-ms", 3000)))
-        let noPathWatch = NoPathWatch(noPathExitMs * 1_000_000L, int64 (max 0 (o.Int("no-path-cap-s", 30))) * 1_000_000_000L)
-        let housekeeping () =
-            drainEvents ()
-            attachJoined ()
-            plan ()
-            // Every path is gone but the pool still wants paths: the handshake
-            // session itself died, and a JOIN cannot rebuild it in this process.
-            // Exit so the service manager starts a fresh handshake. JOINs still in
-            // flight (initial joins right after the handshake, or rejoins after a
-            // mass reset into a session the server keeps --no-path-grace-s) hold the
-            // exit off; see NoPathWatch.
-            let noPath = carrier.PathOpsPending = 0 && carrier.PathCount = 0 && pending.Count = 0
-            // One transition per pass: the reason rides along for the exit log, so an
-            // operator can tell "nothing was being tried" from "the attempts never landed".
-            let pathExit = noPathWatch.Evaluate(clock.FreshNs(), noPath, pool.InFlight + events.Count)
-            let exitNow = pathExit <> NoPathExitReason.NoneYet
-            if noPathWatch.Watching && not noPathWakePending then
-                // Nothing else may wake an empty session: come back every 250 ms.
-                match rxChannel with
-                | Some ch ->
-                    noPathWakePending <- true
-                    task {
-                        do! Task.Delay 250
-                        timerEvents.Enqueue NoPathWake
-                        ch.Wake()
-                    } |> ignore
-                | None -> ()
-            if stopDeadline () = 0L && not session.Closed && pool.Target > 0 then
-                if peerSessionClosing && noPath then
-                    // The peer proved this session id dead. Retrying cannot help, and waiting for
-                    // the absolute cap would spend 30 s on a foregone conclusion.
-                    log "session lost: peer session closing, exiting for restart exit_reason=peer-closed"
-                    Environment.Exit 75
-                elif exitNow then
-                    log ("session lost: no path remains, exiting for restart exit_reason="
-                         + (if pathExit = NoPathExitReason.AbsoluteCapReached then "cap" else "idle"))
-                    Environment.Exit 75
-            if stopDeadline () > 0L && session.CloseState = CloseState.Open then
-                log "closing the session"
-                session.Close 0uy |> ignore
-            // In async mode the coordinator emits the stats line on its own
-            // thread, where the per-window counters live; this path serves the
-            // synchronous fallback.
-            if not asyncMode && statsMs > 0L && Environment.TickCount64 - lastStats >= statsMs then
-                lastStats <- Environment.TickCount64
-                let line = "stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
-                           + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
-                           + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax + statsTag
-                log line
-                statsFile.WriteLine "client" statsTag line
-                Tbt.Contracts.Trace.flush ()
-        let acceptNow (pl: Poller) =
-            if pl.IsReadable listener then
-                let mutable go = true
-                while go do
-                    match tryAccept listener with
-                    | null -> go <- false
-                    | s -> if not (bridge.TryAdd s) then s.Dispose()
-        let beforeWait (pl: Poller) =
-            watchListener pl
-            housekeeping ()
-        let serve (pl: Poller) =
-            housekeeping ()
-            acceptNow pl
-
-        if asyncMode then
+        match coordinator with
+        | Some c ->
             log "async mode: session loop on its own thread (TBTUN_ASYNC_MODE)"
-            let coordinator =
-                match ioGroup, rxChannel with
-                | Some group, Some rx -> AsyncSessionCoordinator.createWith carrier clock group rx
-                | _ -> AsyncSessionCoordinator.create carrier clock
-            coordinator.BeforeWait <- watchListener
-            coordinator.BeforeService <- serve
-            coordinator.StatsEveryMs <- statsMs
-            coordinator.OnStats <-
-                (fun () ->
-                    lastStats <- Environment.TickCount64
-                    let line = "stats " + carrier.Describe() + " rss_kib=" + string (rssKiB ())
-                               + " refresh=" + string refresher.StartedCount + "/" + string refresher.ReplacedCount + "/" + string refresher.FailedCount
-                               + " refresh_ms=" + string (if refresher.ReplacedCount + refresher.FailedCount > 0L then refreshMsSum / (refresher.ReplacedCount + refresher.FailedCount) else 0L) + "/" + string refreshMsMax
-                               + coordinator.Stats.DescribeWindow() + statsTag
-                    log line
-                    statsFile.WriteLine "client" statsTag line
-                    Tbt.Contracts.Trace.flush ())
-            coordinator.Start()
-            // Wait on the coordinator's own signals. `carrier.Alive` reads owner-thread state
-            // (the path set, pending ops, the session clock) from this thread; the coordinator
-            // closes the carrier and publishes `Stopped` after releasing its descriptors, so that
-            // is the only completion fact this thread needs. Each iteration takes one deadline
-            // snapshot, so the wait and the loop condition cannot disagree.
-            let mutable go = true
-            while go do
-                if stopExpired () then go <- false
-                else
-                    let deadline = stopDeadline ()
-                    let waitMs =
-                        if deadline <= 0L then Timeout.Infinite
-                        else max 1 (int (deadline - Environment.TickCount64))
-                    if deadline <= 0L then
-                        let i = WaitHandle.WaitAny([| coordinator.Stopped.WaitHandle; interrupted.WaitHandle |], waitMs)
-                        go <- i <> 0
-                    else go <- not (coordinator.Stopped.Wait waitMs)
-            coordinator.Stop()
-        else
-            // This thread owns the carrier: `carrier.Alive` is a local-owned read here.
-            while carrier.Alive && not (stopExpired ()) do
-                beforeWait poller
-                carrier.Watch poller
-                // WaitMs() is milliseconds; Poller.Wait takes microseconds.
-                // While a JOIN is in flight, cap the wait so the result reaches
-                // this thread without a second event source.
-                let waitUs = carrier.WaitMs() * 1000
-                let waitUs = if pool.InFlight > 0 then min waitUs 50_000 else waitUs
-                poller.Wait waitUs
-                clock.Tick() |> ignore
-                acceptNow poller
-                carrier.Service poller
-        // Which terminal state, not just that it ended: a peer-confirmed close and a local
-        // retry limit both set Closed, and an operator needs to tell them apart. The existing
-        // prefix is kept so current readers still match.
-        let closeOutcome =
-            match session.CloseOutcome with
-            | CloseOutcome.PeerConfirmed -> "peer-confirmed"
-            | CloseOutcome.PeerResponseAcknowledged -> "peer-acknowledged"
-            | CloseOutcome.RetryExhausted -> "retry-exhausted"
-            | _ -> "none"
-        log (if session.Closed
-             then "session closed close_outcome=" + closeOutcome
-             else "all paths closed")
-        joinCts.Cancel()
-        if not asyncMode then attachJoined ()
-        closePool ()
-        carrier.Close()
-        if session.Closed then 0 else 1
+            c.BeforeWait <- beforeWait
+            c.BeforeService <- beforeService
+            c.OnOwnerExit <- closeJoins
+            c.StatsEveryMs <- statsMs
+            c.OnStats <- (fun () -> writeStats (c.Stats.DescribeWindow()))
+            try
+                c.Start()
+                if WaitHandle.WaitAny([| c.Stopped.WaitHandle; stopToken.WaitHandle |]) = 1 then
+                    c.Stopped.Wait(2000) |> ignore
+            finally
+                c.Stop()
+                if c.Stopped.IsSet then c.Stopped.Dispose()
+        | None ->
+            use pl = poller
+            let mutable lastStats = Environment.TickCount64
+            let mutable stopBy = Int64.MaxValue
+            try
+                while carrier.Alive && Environment.TickCount64 < stopBy do
+                    carrier.Watch pl
+                    beforeWait pl
+                    let now = Environment.TickCount64
+                    if stopToken.IsCancellationRequested && stopBy = Int64.MaxValue then stopBy <- now + 2000L
+                    let mutable waitMs = if carrier.PathCount = 0 then 200 else carrier.WaitMs()
+                    if intervalMs > 0 then waitMs <- min waitMs intervalMs
+                    if statsMs > 0L then waitMs <- int (min (int64 waitMs) (max 0L (lastStats + statsMs - now)))
+                    if stopBy <> Int64.MaxValue then waitMs <- min waitMs 50
+                    pl.Wait(waitMs * 1000)
+                    clock.Tick() |> ignore
+                    beforeService pl
+                    carrier.Service pl
+                    if statsMs > 0L && Environment.TickCount64 - lastStats >= statsMs then
+                        lastStats <- Environment.TickCount64
+                        writeStats ""
+            finally
+                closeJoins ()
+                carrier.Close()
+        if session.Closed then
+            let closeOutcome =
+                match session.CloseOutcome with
+                | CloseOutcome.PeerConfirmed -> "peer-confirmed"
+                | CloseOutcome.PeerResponseAcknowledged -> "peer-acknowledged"
+                | CloseOutcome.RetryExhausted -> "retry-exhausted"
+                | _ -> "none"
+            log ("session closed close_outcome=" + closeOutcome)
+        elif session.Faulted then log ("session fault: " + session.Fault + statsTag)
+        elif not retired then log "all paths closed"
+
+    try
+        while not stopToken.IsCancellationRequested do
+            let wave = JoinBootstrap.tryRepeatedAsync attempts JoinBootstrap.HandshakeBudgetMs backoff stopToken handshakeOnce
+            let delay =
+                match wave.GetAwaiter().GetResult() with
+                | Ok(struct (link, p, maxPaths)) ->
+                    if stopToken.IsCancellationRequested then link.Close()
+                    else runSession link p maxPaths
+                    // Also rate-limit a peer that accepts then immediately closes.
+                    backoff 0
+                | Error msg ->
+                    if not stopToken.IsCancellationRequested then log ("handshake failed: " + msg + "; retrying")
+                    backoff (attempts - 1)
+            stopToken.WaitHandle.WaitOne(delay) |> ignore
+        0
+    finally
+        if ioGroup.IsValueCreated then ioGroup.Value |> Option.iter (fun group -> group.Stop())
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--carrier kernel|udp] [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,16)] [--window 1024] [--join-concurrency 32] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0] [--stats-file PATH]"
+        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--carrier kernel|udp] [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,16)] [--window 1024] [--join-concurrency 32] [--no-path-cap-s 90 (0 unlimited)] [--no-path-exit-ms 3000 (no live flows)] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0] [--stats-file PATH]"
         0
     else runCore o

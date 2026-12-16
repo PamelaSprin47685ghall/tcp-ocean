@@ -510,6 +510,48 @@ let ``a session whose every path dropped stays joinable for the no-path grace`` 
     Assert.False(c0.Alive)
 
 [<Fact>]
+let ``pathless time does not consume rekey or half-close deadlines and the owner wakes to expire grace`` () =
+    let pair = Pair(SessionConfig.defaults, 1, 0.0, 65)
+    let c = pair.Client
+    let bridge = FlowBridge ValueNone
+    bridge.Attach c
+    let carrier = SessionCarrier(c, bridge)
+    carrier.NoPathGraceNs <- 105_000_000_000L
+    use poller = new Poller()
+    carrier.AddPath(stubPath 0us)
+    let mutable slot = -1
+    Assert.True(c.TryOpenFlow(&slot))
+    let flow = c.Flows.[slot]
+    c.Flows.NextEnvelope(slot, 0, true) |> ignore
+    c.Flows.NoteEndStep(slot, 0UL)
+    c.Flows.OnPeerAck 1UL
+    c.Tick()
+    Assert.True(flow.Active && flow.TxDone && not flow.RxDone)
+    Assert.True(c.BeginRekey())
+    let frame = Array.zeroCreate<byte> c.FrameLength
+    Assert.True(c.TryProduce(0us, Span frame))
+    Assert.Equal(1L, int64 c.CtrlSent)
+    carrier.RemovePath 0us
+    pair.Clock.Now <- pair.Clock.Now + 80_000_000_000L
+    carrier.Service poller
+    Assert.True(carrier.Alive, c.Fault)
+    Assert.Equal(25_000_000, carrier.WaitUs())
+    Assert.Equal(25_000, carrier.WaitMs())
+    carrier.AddPath(stubPath 0us)
+    c.Tick()
+    Assert.False(c.Faulted, c.Fault)
+    Assert.True(flow.Active)
+    Assert.True(c.TryProduce(0us, Span frame))
+    Assert.Equal(2L, int64 c.CtrlSent)
+    // Once there is a path, time counts again, even if the peer stays silent.
+    pair.Clock.Now <- pair.Clock.Now + 121_000_000_000L
+    c.Tick()
+    Assert.True(c.Faulted)
+    Assert.Equal("control retry limit", c.Fault)
+    Assert.False(flow.Active)
+    carrier.Close()
+
+[<Fact>]
 let ``a brand-new session is alive for the no-path grace before its first path lands`` () =
     // Bench: the server logged "session up" and "closed" in the same millisecond when
     // its main loop checked Alive before the coordinator applied the handshake path.
@@ -735,6 +777,87 @@ let private classVerdict (carrier: SessionCarrier) id =
 let private sampledHealth timestamp rate =
     { PathHealth.unknown with
         SampledNs = timestamp; DeliveryRate = rate; Valid = true; RateValid = true }
+
+let private feedbackScenario () =
+    let pair = Pair(SessionConfig.defaults, 2, 0.0, 98)
+    let bridge = FlowBridge ValueNone
+    bridge.Attach pair.Client
+    let carrier = SessionCarrier(pair.Client, bridge)
+    let health = { sampledHealth pair.Clock.Now 1_000_000L with RttUs = 80_000u; BytesAcked = 0L }
+    let path = HealthStubPath(1us, 0, health)
+    carrier.AddPath path
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    Assert.Equal(1000, pair.Feed(pair.Client, slot, ReadOnlySpan(Array.create 1000 5uy), false))
+    Assert.True(carrier.WriteBatch 64 > 0)
+    Assert.True(pair.Client.Tx.Head > pair.Client.Tx.PeerAck)
+    carrier.RefreshHealthNow()
+    // This path joined later and has never been used: session-wide silence is
+    // not evidence against every member of the pool.
+    let unused = HealthStubPath(0us, 0, health)
+    unused.Block <- true
+    carrier.AddPath unused
+    struct (pair, carrier, path, unused)
+
+[<Fact>]
+let ``a silent peer with outstanding custody probes one sender despite TCP ACK progress; feedback and replay are distinct`` () =
+    let struct (pair, carrier, path, unused) = feedbackScenario ()
+    let s = 1_000_000_000L
+    let r = PathRefresher(60L * s, 4, 0, s, 4, 10L * s)
+    let sample () =
+        pair.Clock.Now <- pair.Clock.Now + s
+        let now = pair.Clock.Now
+        path.HealthState <- { path.HealthState with SampledNs = now; BytesAcked = path.HealthState.BytesAcked + 10L }
+        unused.HealthState <- { unused.HealthState with SampledNs = now }
+        carrier.RefreshHealthNow()
+        r.DueDegraded(now, carrier.SnapshotPathHealth(), true, false)
+    let owner = carrier :> IPathOwner
+    let cell = Array.zeroCreate<byte> pair.Client.FrameLength
+    Assert.True(pair.Server.ProduceFill(1us, Span cell))
+    for _ in 1 .. 7 do Assert.Empty(sample ())
+    // A real authenticated cell restarts observation, even without a custody ACK.
+    owner.OnFrame(1us, Span(Array.copy cell)) |> ignore
+    Assert.Equal(1L, pair.Client.Rx.Counters.Cells)
+    Assert.True(pair.Client.Tx.Head > pair.Client.Tx.PeerAck)
+    for _ in 1 .. 8 do
+        owner.OnFrame(1us, Span(Array.copy cell)) |> ignore
+        Assert.Empty(sample ())
+    Assert.Equal(1L, pair.Client.Rx.Counters.Cells)
+    Assert.Equal<uint16[]>([| 1us |], sample ())
+    Assert.Equal(2, carrier.PathCount)
+    Assert.Empty(sample ())
+    let replacement = HealthStubPath(1us, 0, path.HealthState)
+    Assert.True(carrier.ReplacePathOnOwner replacement)
+    r.OnReplaced(1us, pair.Clock.Now)
+    for _ in 1 .. 10 do
+        replacement.HealthState <- { replacement.HealthState with SampledNs = pair.Clock.Now + s }
+        Assert.Empty(sample ())
+    carrier.CloseNow()
+
+[<Fact>]
+let ``carrier keeps sampling a blocked sender after the activity gate until custody is acknowledged`` () =
+    let struct (pair, carrier, path, _) = feedbackScenario ()
+    path.Block <- true
+    use poller = new Poller()
+    let s = 1_000_000_000L
+    let r = PathRefresher(60L * s, 1, 0, s, 1, 10L * s)
+    let sample () =
+        pair.Clock.Now <- pair.Clock.Now + s
+        let now = pair.Clock.Now
+        path.HealthState <- { path.HealthState with SampledNs = now; BytesAcked = 1234L; UnackedBytes = 1448u }
+        carrier.Service poller
+        r.DueDegraded(now, carrier.SnapshotPathHealth(), true, false)
+    for _ in 1 .. 4 do Assert.Empty(sample ())
+    Assert.Equal<uint16[]>([| 1us |], sample ())
+    pair.Client.Tx.OnPeerAck(pair.Client.Tx.Head, 256us)
+    path.HealthState <- { path.HealthState with UnackedBytes = 0u }
+    r.OnFailed(1us, pair.Clock.Now)
+    for _ in 1 .. 20 do
+        pair.Clock.Now <- pair.Clock.Now + s
+        path.HealthState <- { path.HealthState with SampledNs = pair.Clock.Now }
+        carrier.RefreshHealthNow()
+        Assert.Empty(r.DueDegraded(pair.Clock.Now, carrier.SnapshotPathHealth(), true, false))
+    carrier.CloseNow()
 
 [<Fact>]
 let ``path classification counts only increasing nonzero observations independently`` () =

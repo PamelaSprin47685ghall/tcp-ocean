@@ -143,6 +143,16 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let mutable lastBacklogSampleNs = 0L
     let mutable framesIn = 0L
     let mutable framesOut = 0L
+    // A TCP relay can acknowledge bytes without delivering any to the peer. Both
+    // receive modes increment Cells only after authentication and replay checks;
+    // framesIn, in contrast, includes rejected frames. Probe only the most recent
+    // sender, never an unused member of the pool. State stays on the owner thread.
+    let client = session.Role = Role.Client
+    let rxCounters = session.Rx.Counters
+    let mutable lastSender: IPath voption = ValueNone
+    let mutable lastFeedbackCells = 0L
+    let mutable feedbackWaitNs = -1L
+    let awaitingCustody () = session.Tx.Head > session.Tx.PeerAck
     let mutable lastActivityFrames = 0L
     let mutable lastActivityNs = 0L
     let mutable healthCursor = 0
@@ -316,6 +326,20 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let mutable healthy = false
         let keys = Array.zeroCreate<struct (int * int64 * int)> n
         let pSnap = Array.zeroCreate<struct (uint16 * PathHealth)> n
+        let mutable probe = ValueNone
+        if client then
+            let cells = rxCounters.Cells
+            if n = 0 || not (awaitingCustody ()) then
+                feedbackWaitNs <- -1L
+                lastSender <- ValueNone
+            elif cells <> lastFeedbackCells || feedbackWaitNs < 0L then
+                feedbackWaitNs <- session.Clock.NowNs()
+            else
+                // Wait through several one-second keepalives and adapt to the
+                // session RTT, but do not let an inflated estimate veto recovery.
+                let limit = Math.Clamp(int64 session.Tx.SrttNs * 8L, 8_000_000_000L, 20_000_000_000L)
+                if session.Clock.NowNs() - feedbackWaitNs >= limit then probe <- lastSender
+            lastFeedbackCells <- cells
         let sSnap = ResizeArray<struct (System.Net.Sockets.Socket * PathHealth)>(n)
         // P2 experiment (--rate-group-bdp-exp). With the switch off, pathBdpSum is written as
         // 0, so `Cwnd` keeps its pre-experiment formula. The freshness window and the per-path
@@ -329,7 +353,11 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             pathTiers.[i] <- t
             if t < 2 then healthy <- true
             keys.[i] <- struct (t, healthRank h, i)
-            pSnap.[i] <- struct (p.PathId, h)
+            let published =
+                match probe with
+                | ValueSome sender when obj.ReferenceEquals(sender, p) -> { h with FeedbackStalled = true }
+                | _ -> h
+            pSnap.[i] <- struct (p.PathId, published)
             match p with
             | :? PathLink as l -> sSnap.Add(struct (l.Socket, h))
             | :? AsyncPathLink as l -> sSnap.Add(struct (l.Socket, h))
@@ -353,6 +381,12 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         // One publish for the pair: `publishClass` records the rate samples and hands back the
         // verdicts for this very snapshot, so health and class go out atomically.
         let verdicts = publishClass live pSnap
+        match lastSender with
+        | ValueSome sender when not (classTracks.ContainsKey sender) ->
+            // Give a replacement its own feedback window before any further probe.
+            lastSender <- ValueNone
+            feedbackWaitNs <- -1L
+        | _ -> ()
         System.Threading.Volatile.Write(&healthClassSnap, { Health = pSnap; Classes = verdicts })
         System.Threading.Volatile.Write(&socketHealthSnap, sSnap.ToArray())
 
@@ -369,7 +403,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         if totalFrames <> lastActivityFrames || lastActivityNs = 0L then
             lastActivityFrames <- totalFrames
             lastActivityNs <- nowNs
-        let idleLong = lastHealthRefreshNs > 0L && nowNs - lastActivityNs >= 2_000_000_000L
+        let idleLong =
+            lastHealthRefreshNs > 0L && nowNs - lastActivityNs >= 2_000_000_000L
+            && not (client && awaitingCustody ())
         if n > 0 && not idleLong && (lastHealthRefreshNs = 0L || nowNs - lastHealthRefreshNs >= 50_000_000L) then
             lastHealthRefreshNs <- nowNs
             // Refresh the whole active working set within one 50 ms tick. Amortising over
@@ -434,7 +470,11 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         System.Threading.Volatile.Write(&pathSockets, socks.ToArray())
         let previous = System.Threading.Volatile.Read(&pathLiveness)
         let emptySince =
-            if a.Length > 0 then None
+            if a.Length > 0 then
+                match previous.EmptySinceNs with
+                | Some since -> session.ResumeTransport(session.Clock.NowNs() - since)
+                | None -> ()
+                None
             else
                 match previous.EmptySinceNs with
                 | Some since -> Some since
@@ -785,6 +825,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// Record `fl` bytes leaving on this path inside the current batch. Every site that commits a
     /// frame calls this, so the estimate tracks what the kernel backlog has become.
     let noteQueued (idx: int) (fl: int) : unit =
+        if client then lastSender <- ValueSome rankSnap.[idx]
         if batchNotSent.[idx] >= 0 then
             let room = Int32.MaxValue - batchNotSent.[idx]
             batchDelta.[idx] <- min room (batchDelta.[idx] + fl)
@@ -1533,15 +1574,31 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     member _.HasPendingRx = rxMore
     member _.UplinkPace = pace
     member _.TupleMbit = tupleMbit
+    /// Pathless owners wait for a posted JOIN, cancellation or the server's
+    /// grace deadline. An outstanding payload is not itself a wake source.
+    member private this.PathlessWaitUs() =
+        if System.Threading.Volatile.Read(&closed) <> 0 then -1
+        elif this.PathOpsPending > 0 then 1000
+        else
+            match System.Threading.Volatile.Read(&pathLiveness).EmptySinceNs with
+            | Some since when this.NoPathGraceNs > 0L ->
+                let left = this.NoPathGraceNs - max 0L (session.Clock.NowNs() - since)
+                // The poll backends round up by adding 999 before converting to ms.
+                int (min (int64 Int32.MaxValue - 999L) ((max 0L left + 999L) / 1000L))
+            | _ -> -1
+
     /// Poller wait when the uplink group is token-limited: a 5 s wait would stall the pipe.
     /// Pure query (no side-effecting group.Service(); Watch/Service advance the group).
-    member _.WaitMs() =
+    member this.WaitMs() =
         // Same order as WaitUs, in this member's own unit (milliseconds). A round that put
         // nothing on the wire while the session still has data is backpressure, not an idle
         // link: `rxMore` reports that reading can proceed, never that a path can accept a
         // frame. Asked first, it made every token-limited round wait 0 and the host spun at
         // the read-event rate.
-        if lastRoundSent = 0 && session.WantsToSend then 1
+        if paths.Count = 0 then
+            let us = this.PathlessWaitUs()
+            if us < 0 then -1 else int ((int64 us + 999L) / 1000L)
+        elif lastRoundSent = 0 && session.WantsToSend then 1
         elif rxMore then 0
         // A partly filled step is real, unsealed data: it never enters WantsToSend (it is not
         // renderable yet), so without this clause a 1 KiB tail could sit for the 5 s fallback
@@ -1556,26 +1613,8 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
 
     /// Microseconds to block before the next Watch/Service; -1 blocks until a
     /// descriptor fires. Pure query: group.Service() runs in Watch/Service only.
-    member _.WaitUs() =
-        // No path can carry anything: a socket or listener event is the only thing
-        // that can change this, so do not spin on a control cell that has nowhere to go.
-        //
-        // But "no path" is not the same as "nothing to do": a join is posted from another
-        // thread, and its only trace here is `pathOpsPending`. Blocking indefinitely while an
-        // op is queued means the session thread waits for an unrelated socket event even
-        // though `ApplyPathOps` already has work — the loop that owns `paths` is the only
-        // place that work can happen. Verified shape: `AddPath`/`RemovePath` enqueue and
-        // increment `pathOpsPending`, and no code path wakes this poller (there is no
-        // `Poller.Wake`, and the carrier holds no handle to the session's `Poller`).
-        // With `--stats-s` the stats deadline bounds the wait to ≤1 s; with stats off
-        // (`StatsEveryMs = 0`) the wait is unbounded, so the queued add would sit until some
-        // unrelated descriptor fired. 1 ms is a backoff, not a poll: it applies only while an
-        // op is pending, and the next call finds `pathOpsPending = 0`.
-        if paths.Count = 0 then
-            // A closed carrier has no future: no op will be applied and no path will appear.
-            if System.Threading.Volatile.Read(&closed) <> 0 then -1
-            elif System.Threading.Interlocked.CompareExchange(&pathOpsPending, 0, 0) > 0 then 1000
-            else -1
+    member this.WaitUs() =
+        if paths.Count = 0 then this.PathlessWaitUs()
         // A round that put nothing on the wire while the session still has data is blocked on
         // transport backpressure (every path's ring full, gated, or one frame already in
         // flight), not waiting for an event. It must sleep BEFORE the `rxMore` branch: `rxMore`
@@ -2155,8 +2194,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         // backoff, and a draining ring wakes this channel directly through `FlushTxWake`/`Wake`.
         let backpressure =
             io.IsSome && channel.IsSome && paths.Count > 0 && progressRetryDue ()
-        let suppressBulkRead = backpressure && not session.Tx.CanFill
-        let suppressInteractiveRead = backpressure && not session.Tx.CanFillUrgent
+        let pathless = paths.Count = 0
+        let suppressBulkRead = pathless || (backpressure && not session.Tx.CanFill)
+        let suppressInteractiveRead = pathless || (backpressure && not session.Tx.CanFillUrgent)
         // Arm the local sockets unless a read would be refused this instant. This is narrower
         // than the old `not CanFill` rule that starved a download to 1.5 Mbit/s: suppression
         // additionally requires `progressRetryDue ()`, i.e. the previous round put nothing on
@@ -2246,7 +2286,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let mutable remaining = 256
         let mutable totalSent = 0
         let mutable passes = 0
-        let mutable progress = true
+        // The last path can die between Watch and Service. Drain received
+        // bytes above, but leave new bytes on their original local sockets.
+        let mutable progress = paths.Count > 0
         if pace then
             primeSample ()
             let now = session.Clock.NowNs()

@@ -92,6 +92,14 @@ type ControlLog(retryLimitNs: int64) =
             if used.[i] && firstNs.[i] >= 0L && now - firstNs.[i] > retryLimitNs then failed <- true
         failed
 
+    /// No peer could ACK during this interval. Preserve time already spent
+    /// waiting on viable paths, but let the first new path retransmit at once.
+    member internal _.ResumeAfter(outageNs: int64) =
+        for i in 0 .. capacity - 1 do
+            if used.[i] && firstNs.[i] >= 0L then
+                firstNs.[i] <- firstNs.[i] + outageNs
+                sentNs.[i] <- -1L
+
     /// True while the entry with this control_seq waits for its acknowledgement.
     member _.Contains(seq: uint32) =
         let mutable found = false

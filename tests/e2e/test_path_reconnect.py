@@ -507,7 +507,7 @@ def line_count(text):
 
 
 TERMINAL_RE = re.compile(
-    r"session lost: no path remains, exiting for restart exit_reason=([a-z]+)")
+    r"session lost: starting fresh handshake reconnect_reason=([a-z-]+)\b")
 
 
 def lines_after(text, offset):
@@ -614,10 +614,8 @@ def run_all_paths(app, relay, client_log, server_log, tag, inc_before,
 
     Order matters: block new carriers *before* dropping the live pairs, or the
     tunnel can replace one before the zero-path state is observable and the
-    test turns into a race. The block is short by construction - the client
-    gives up after `no-path-exit-ms` (3 s by default) - so the window is capped
-    well below that and an unobserved zero is an explicit failure, never a
-    pass.
+    test turns into a race. Hold past the no-flow shortcut: this established
+    socket must keep the original session eligible for JOIN.
     """
     if len(inc_before) != args.paths:
         print("SETUP: %d carriers were reported before the outage, expected %d - "
@@ -671,6 +669,8 @@ def run_all_paths(app, relay, client_log, server_log, tag, inc_before,
         return 5
     print("outage: local TCP accepted %d bytes on the original socket while "
           "every carrier was down" % outage_bytes)
+    if args.hold_s:
+        time.sleep(args.hold_s)
     relay.unblock()
 
     rest = os.urandom(REST_BYTES)
@@ -721,10 +721,7 @@ def run_all_paths(app, relay, client_log, server_log, tag, inc_before,
             return 3
         print("RESULT: deadline without completion (recv_err=%s)" % (recv_err or "none"))
         return 4
-    if "session lost: no path remains" in client_text:
-        # The client abandons a session after a bounded no-path window and
-        # asks its supervisor to restart it. That is a real, bounded outcome:
-        # the old application connection did not survive, so it cannot pass.
+    if terminal_reason_after(client_text, client_offset) is not None:
         print("RESULT: client abandoned the session while every path was down")
         return 5
     if tags_now != {tag} or tag not in tags_in(server_text):
@@ -737,71 +734,65 @@ def run_all_paths(app, relay, client_log, server_log, tag, inc_before,
     return 0
 
 
-def run_cap_exit(app, relay, client_proc, client_log, server_log, tag,
-                 inc_before, accepted_before, args):
-    """A total outage that is never released: the client must give up at its cap.
-
-    A separate terminal contract, not a recovery test. The client runs with a
-    test-private cap (5 s) and an idle window pushed past it (60 s), so only the
-    absolute cap can end the wait; the exit code and the terminal line must both
-    name it. An unobserved zero, another exit code, a missing reason or an idle
-    label all fail: the run proves nothing about the cap unless the session was
-    established and then emptied on both ends.
-    """
-    if len(inc_before) != args.paths:
-        print("SETUP: %d carriers were reported before the outage, expected %d"
-              % (len(inc_before), args.paths))
-        return 1
+def run_cap_recovery(app, relay, client_proc, client_log, server_log, tag,
+                     inc_before, args):
+    """Only the old session may end at the cap, not the process or listener."""
     client_offset = line_count(read_text(client_log))
     server_offset = line_count(read_text(server_log))
-
+    started = time.monotonic()
     retired, closed_ok = relay.fault()
-    if retired < len(inc_before) or closed_ok != retired:
-        print("SETUP: retired %d live pairs (locally closed both=%d) - the "
-              "outage is not total" % (retired, closed_ok))
+    if retired != len(inc_before) or closed_ok != retired:
+        print("SETUP: outage is not total")
         return 1
-    print("fault: retired every owned pair (%d), new carriers blocked and never "
-          "released" % retired)
-
-    seen_client, seen_server = await_total_outage(
-        client_log, server_log, tag, client_offset, server_offset, args.timeout)
-    if seen_client != 0 or seen_server != 0:
-        print("RESULT: no new zero on both ends (client active_paths=%s, server "
-              "paths=%s) - the cap was not reached from an emptied session"
-              % (seen_client, seen_server))
+    seen = await_total_outage(client_log, server_log, tag, client_offset,
+                              server_offset, args.timeout)
+    if seen != (0, 0):
+        print("RESULT: no new zero on both ends: %s" % (seen,))
         return 6
-    print("outage: same session reports zero on both ends (client active_paths=0,"
-          " server paths=0)")
 
-    # The watch starts when the last path goes and the cap is 5 s, so the exit
-    # belongs well inside this window; a process still alive at the deadline is
-    # a failure, not something to wait out.
-    exit_by = time.monotonic() + args.timeout
-    code = client_proc.poll()
-    while code is None and time.monotonic() < exit_by:
-        time.sleep(0.05)
-        code = client_proc.poll()
-    # Lines, not characters: the anchor is a line count, and the terminal
-    # record has to be one line carrying both the prefix and the reason.
-    reason = terminal_reason_after(read_text(client_log), client_offset)
-    print("exit: code=%s exit_reason=%s" % (code, reason or "none"))
-    if code is None:
-        print("RESULT: the client was still running at the deadline - no "
-              "bounded exit was observed")
-        return 4
-    if code != 75:
-        print("RESULT: the client ended with code %s, not the no-path exit 75"
-              % code)
+    # Connect *before* retirement. A listener that closes/rebinds, or a client
+    # accepting this flow into the old bridge, will reset this queued socket.
+    with socket.create_connection(app.getpeername(), timeout=2) as queued:
+        marker = os.urandom(4096)
+        queued.sendall(marker)
+        app.sendall(os.urandom(4096))
+        app.settimeout(min(args.timeout, 8.0))
+        try:
+            if app.recv(1):
+                print("RESULT: old flow delivered unexpected bytes during outage")
+                return 2
+        except ConnectionResetError:
+            pass
+        except socket.timeout:
+            print("RESULT: old flow was not released within the cap window")
+            return 4
+        elapsed = time.monotonic() - started
+        reason = terminal_reason_after(read_text(client_log), client_offset)
+        if not (4.9 <= elapsed <= 8.0) or reason != "cap" or client_proc.poll() is not None:
+            print("RESULT: expected live process and cap at 5s, got %.2fs reason=%s code=%s"
+                  % (elapsed, reason, client_proc.poll()))
+            return 5
+        relay.unblock()
+        end = time.monotonic() + min(args.timeout, 12.0)
+        got, err = recv_exact(queued, len(marker), end)
+        if err or got != marker:
+            print("RESULT: queued flow did not resume on a fresh handshake: %s" % err)
+            return 5
+
+    def new_session_ready():
+        client = read_text(client_log)
+        new = tags_in(client) - {tag}
+        if len(new) != 1:
+            return False
+        fresh = next(iter(new))
+        roster = snapshot_for(client, fresh)
+        return len(roster) == args.paths and roster == snapshot_for(read_text(server_log), fresh)
+
+    if not wait_for(new_session_ready, end) or client_proc.poll() is not None:
+        print("RESULT: no single authenticated replacement session on the same client")
         return 5
-    # A single check: no reason at all means the terminal line is absent or
-    # malformed, and any other reason means a different rule ended the wait.
-    if reason != "cap":
-        print("RESULT: exit code 75 but the terminal reason is %s, not cap - "
-              "the absolute cap was not what ended the wait"
-              % (reason or "missing"))
-        return 5
-    print("RESULT: cap exit - established session emptied on both ends, client "
-          "exited 75 with exit_reason=cap")
+    print("RESULT: old flow ended at cap, queued socket survived on fresh session, pid=%d"
+          % client_proc.pid)
     return 0
 
 
@@ -815,20 +806,23 @@ def main(argv=None):
     ap.add_argument("--sync", action="store_true",
                     help="run synchronous CLI mode instead of async (default: async)")
     ap.add_argument("--timeout", type=float, default=45.0)
-    ap.add_argument("--all-paths", action="store_true",
+    ap.add_argument("--hold-s", type=float, default=3.5,
+                    help="additional outage after both ends report zero in --all-paths mode")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--all-paths", action="store_true",
                     help="close every owned carrier at once (relay refuses new "
                          "ones until the same session has reported zero active "
                          "paths) and require that session to carry the stream "
                          "afterwards. Default is the single-carrier contract. "
                          "Exit 6 means the zero-path state was never observed, "
                          "so nothing was proven")
-    ap.add_argument("--expect-cap-exit", action="store_true",
-                    help="total outage that is never released: after both ends "
-                         "report zero for the same session the client must exit "
-                         "75 with exit_reason=cap. Exit 6 means the zero was "
-                         "never observed, 5 that the code or reason was wrong")
+    modes.add_argument("--expect-cap-recovery", action="store_true",
+                       help="hold every path down through the cap; require a fresh session "
+                            "on the same process with the listener backlog intact")
     args = ap.parse_args(argv)
 
+    if args.hold_s < 0:
+        ap.error("--hold-s must be nonnegative")
     if args.paths < 2:
         print("SETUP: --paths must be at least 2 (one path must survive the fault)")
         return 1
@@ -864,8 +858,7 @@ def main(argv=None):
 
         env = dict(os.environ)
         env.pop("TBT_TRACE", None)
-        if not args.sync:
-            env["TBTUN_ASYNC_MODE"] = "1"
+        env["TBTUN_ASYNC_MODE"] = "0" if args.sync else "1"
 
         server_cmd = [exe, "server",
                       "--listen", "%s:%d" % (LOCAL, server_port),
@@ -880,10 +873,8 @@ def main(argv=None):
                       "--stats-s", "1",
                       "--paths", str(args.paths),
                       "--path-refresh-s", str(args.refresh_s)]
-        if args.expect_cap_exit:
-            # Test-private termination window: the cap (5 s) must be the rule
-            # that fires, so the idle window is pushed well past it. Both are
-            # real options; no default changes.
+        if args.expect_cap_recovery:
+            # Only the absolute cap can end this established session.
             client_cmd += ["--no-path-cap-s", "5", "--no-path-exit-ms", "60000"]
 
         def spawn(cmd, log_path):
@@ -996,11 +987,9 @@ def main(argv=None):
         print("setup: carrier_acks=%d live_pairs=%d survivors=%s"
               % (accepted_before, live_before, survivors_before))
 
-        if args.expect_cap_exit:
-            # Terminal contract: the block stays up, so the session cannot
-            # recover and the client's own cap must end it.
-            return run_cap_exit(app, relay, procs[1], client_log, server_log,
-                                tag, inc_before, accepted_before, args)
+        if args.expect_cap_recovery:
+            return run_cap_recovery(app, relay, procs[1], client_log, server_log,
+                                    tag, inc_before, args)
 
         if args.all_paths:
             # Separate contract with its own evidence: after the total outage
@@ -1075,8 +1064,8 @@ def main(argv=None):
         elif extra_accepts > 1:
             print("note: %d replacement carriers opened; the single-fault "
                   "attribution is lost" % extra_accepts)
-        if "session lost: no path remains" in client_text:
-            print("note: client logged 'session lost: no path remains'")
+        if terminal_reason_after(client_text, 0) is not None:
+            print("note: client started a fresh handshake")
 
         exact = len(got) == REST_BYTES and hashlib.sha256(got).hexdigest() == want
         session_ok = (tag_after == {tag} and shared)

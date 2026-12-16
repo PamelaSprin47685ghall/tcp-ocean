@@ -130,5 +130,125 @@ def check(binary):
             print(f"Session {index}: 256 paths, 1 MiB received, then closed")
 
 
+def check_recovery(binary):
+    """Real loopback peers; no stats timer, supervisor, namespaces, or privileged tools."""
+    with TemporaryDirectory(prefix="tbt-client-recovery-") as tmp, ExitStack() as stack:
+        work = Path(tmp)
+        key = work / "psk"
+        key.write_text(os.urandom(32).hex() + "\n")
+        keys = work / "client-keys"
+        keys.write_text(os.urandom(32).hex() + "\n" + key.read_text())
+
+        def listen():
+            sock = stack.enter_context(socket())
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            sock.settimeout(6)
+            return sock
+
+        def receive(sock, expected):
+            sock.settimeout(4)
+            data = bytearray()
+            while len(data) < len(expected):
+                chunk = sock.recv(len(expected) - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if data != expected:
+                raise AssertionError(f"Received {data!r}, expected {expected!r}")
+
+        silent = listen()
+        silent_port = silent.getsockname()[1]
+        # SIGTERM must cancel the first pending reply, not wait for the deadline
+        # or exit via the default signal disposition before handlers are installed.
+        log = work / "silent.log"
+        blocked = start(stack, [binary, "client", "--server", f"127.0.0.1:{silent_port}",
+                                "--listen", f"127.0.0.1:{free_port()}", "--psk-file", key], log)
+        with silent.accept()[0] as half_open:
+            half_open.settimeout(2)
+            if not half_open.recv(4096):
+                raise AssertionError("Silent peer did not receive an offer")
+            blocked.terminate()
+            if blocked.wait(timeout=2) != 0:
+                raise AssertionError(log.read_text())
+
+        target = listen()
+        port = free_port()
+        endpoint = f"127.0.0.1:{port}"
+
+        def serve(index):
+            log = work / f"peer-{index}.log"
+            server = start(stack, [binary, "server", "--listen", endpoint, "--psk-file", key,
+                                   "--target", "127.0.0.1:%d" % target.getsockname()[1]], log)
+            wait_for(server, log, "readiness wait:")
+            return server
+
+        server = serve(1)
+        app_address = ("127.0.0.1", free_port())
+        client_log = work / "recovery.log"
+        # Only the second key works on the first port. Rotating both cursors
+        # together would never visit that pair. The other port slow-drips a head.
+        client = start(stack, [binary, "client", "--server", endpoint, "--paths", "2",
+                               "--server-ports", f"{port},{silent_port}", "--psk-file", keys,
+                               "--listen", "%s:%d" % app_address, "--no-path-cap-s", "2",
+                               "--rtt-ms", "20", "--loss", "0"], client_log)
+        with silent.accept()[0] as drip:
+            app = stack.enter_context(socket())
+            app.settimeout(3)
+            app.connect(app_address)
+            app.sendall(b"queued before authentication")
+            drip.settimeout(0.1)
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                try:
+                    drip.sendall(b"x")
+                    if not drip.recv(4096):
+                        break
+                except TimeoutError:
+                    continue
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+            else:
+                raise AssertionError("A partial reply extended the handshake deadline")
+        with target.accept()[0] as backend:
+            receive(backend, b"queued before authentication")
+            backend.sendall(b"same socket")
+            receive(app, b"same socket")
+            # The first JOIN goes to the silent port. No stats, further writes
+            # or new accepts can wake the retry after its backoff expires.
+            wait_for(client, client_log, "paths ready: paths=2")
+            baseline = eventfd_count(client) if sys.platform == "linux" else None
+            # Abrupt removal: no authenticated close and no session keys left
+            # on the replacement server. Data from this flow must not replay.
+            server.kill()
+            server.wait(timeout=3)
+            app.sendall(b"belongs only to the old session")
+        serve(2)
+        wait_for(client, client_log, "session up:", count=2)
+        try:
+            if app.recv(1):
+                raise AssertionError("Retired application stream delivered unexpected bytes")
+        except ConnectionResetError:
+            pass
+        with socket() as fresh:
+            fresh.settimeout(3)
+            fresh.connect(app_address)
+            fresh.sendall(b"new stream")
+            with target.accept()[0] as backend:
+                receive(backend, b"new stream")
+                backend.sendall(b"new session")
+                receive(fresh, b"new session")
+        wait_for(client, client_log, "paths ready: paths=2", count=2)
+        if baseline is not None and eventfd_count(client) != baseline:
+            raise AssertionError("Client leaked session descriptors across rebootstrap")
+        client.terminate()
+        if client.wait(timeout=4) != 0:
+            raise AssertionError(client_log.read_text())
+        print("Client: bounded silent reply, queued socket, server replacement and fresh flow")
+
+
 if __name__ == "__main__":
-    check(str(Path(sys.argv[1]).resolve(strict=True)))
+    binary = str(Path(sys.argv[1]).resolve(strict=True))
+    if "--recovery-only" not in sys.argv[2:]:
+        check(binary)
+    check_recovery(binary)
