@@ -270,6 +270,7 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
     let mutable flowStatesSent = 0L
     let mutable flowStatesRejected = 0L
     let resets = Collections.Generic.Queue<int>()
+    let reapReset = Action<int>(fun slot -> if flows.ResetPending slot then resets.Enqueue slot)
     let winAckPeriodNs = 10_000_000L
     let keepAliveNs = 1_000_000_000L
     let mutable lastAckLo = 0UL
@@ -1024,7 +1025,9 @@ type Session(role: Role, p: SessionParams, port: IFlowPort, clock: IClock, confi
         // of the shared pool. Live: flows=55 with zero established sockets, a live flow capped
         // at C0, the carrier buffer full and the peer's cwnd at 1-2 MSS. A minute is far above
         // any carrier RTT seen live, and Reap refreshes on byte progress, so a slow flow lives.
-        flows.Reap(now, 60_000_000_000L)
+        // Reclaim half-open flows only; live full-duplex flows are never cut on silence.
+        // If our send side has not yet sent FIN/RST, queue an RST so the peer closes too.
+        flows.Reap(now, 60_000_000_000L, reapReset)
         // StepRing allocates capacity * 16 * symbol once and never returns it.
         // Decoder rows have no public byte owner, so they are not guessed.
         // PoolUsed is a credit promise and is never reported as memory.

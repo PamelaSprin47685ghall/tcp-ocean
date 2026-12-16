@@ -531,7 +531,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 acc <- acc + float k * rho
                 let share = min 48 (int (floor acc))
                 acc <- acc - float share
-                if small then max share (max (int (ceil (float k * rho))) smallParities.[k])
+                if small then max share smallParities.[k]
                 else share
             elif small then max (int (ceil (float k * rho))) smallParities.[k]
             else
@@ -867,8 +867,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             rttRatio <- srttNs / float minRtt
         adaptRho mean burst
         // Rebuild against the last value the table was built from, not against this report's
-        // previous sample. A slow drift (每步 <= 0.007) can never cross a per-step threshold.
-        if abs (erasure - smallParitiesErasure) > 0.01 then
+        // previous sample. Also rebuild across the 0.001 zero-loss boundary where k=1 drops
+        // from 1 parity to 0.
+        if abs (erasure - smallParitiesErasure) > 0.01
+           || ((erasure <= 0.001) <> (smallParitiesErasure <= 0.001)) then
             smallParitiesErasure <- erasure
             for k in 1 .. 16 do smallParities.[k] <- SmallStep.parities k erasure
 

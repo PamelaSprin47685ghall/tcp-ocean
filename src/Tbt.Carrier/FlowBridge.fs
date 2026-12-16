@@ -133,7 +133,16 @@ type FlowBridge(target: EndPoint voption) =
     /// Send the staged bytes of slot. True when the stage is empty afterwards.
     let flushSlot (slot: int) =
         let len = stageLen.[slot]
-        if len = 0 then true
+        if len = 0 then
+            match locals.[slot] with
+            | null -> true
+            | socket ->
+                if connecting.[slot] && not (finishConnect slot socket) then false
+                else
+                    if finishAfterStage.[slot] then
+                        finishAfterStage.[slot] <- false
+                        try socket.Shutdown SocketShutdown.Send with :? SocketException -> ()
+                    true
         else
             match locals.[slot] with
             | null ->
@@ -286,9 +295,10 @@ type FlowBridge(target: EndPoint voption) =
             locals.[slot] <- socket
             active <- active + 1
             opened.Add slot
-            // OPEN goes out at once, so that server-first protocols work (zero-length source).
+            // OPEN rides the interactive lane so bulk traffic cannot hold up new connections
+            // or reorder the first data cells ahead of OPEN.
             let mutable app = Span<byte>.Empty
-            if session.TryBeginSource(&app) then session.CommitSource(slot, 0, false)
+            if session.TryBeginSourceFor(slot, &app) then session.CommitSource(slot, 0, false)
             rearm slot
             true
 
@@ -474,10 +484,13 @@ type FlowBridge(target: EndPoint voption) =
             match locals.[slot] with
             | null -> ()
             | socket ->
-                // FIN goes after the staged bytes.
+                // FIN goes after any pending connect and staged bytes.
                 if flushSlot slot then
                     try socket.Shutdown SocketShutdown.Send with :? SocketException -> ()
-                else finishAfterStage.[slot] <- true
+                else
+                    finishAfterStage.[slot] <- true
+                    wantWrite.[slot] <- true
+                    writers.Add slot
 
         member _.Reset(slot) =
             match locals.[slot] with

@@ -211,7 +211,24 @@ type PathRefresher(maxAgeNs: int64, perTick: int, perTickIdle: int, tickNs: int6
                                         cands <- ValueSome items
                                         items
                                 items.Add(struct (severity, id))
-                        | true, _ -> ()
+                        | true, _ ->
+                            // Fast-evict a freshly joined path that immediately blackholes in
+                            // TCP_CA_Loss with zero delivery and unacked bytes, instead of
+                            // sitting dead for 30 s until TCP_USER_TIMEOUT kills it.
+                            if room > 0 && h.Valid && h.CaState >= 4uy && h.UnackedBytes > 0u && h.DeliveryRate = 0L then
+                                let age =
+                                    match joinedAt.TryGetValue id with
+                                    | true, j -> nowNs - j
+                                    | _ -> 0L
+                                if (medRate > 0L && age >= 4_000_000_000L) || age >= 8_000_000_000L then
+                                    let items =
+                                        match cands with
+                                        | ValueSome items -> items
+                                        | ValueNone ->
+                                            let items = ResizeArray<struct (int64 * uint16)>()
+                                            cands <- ValueSome items
+                                            items
+                                    items.Add(struct (0L, id))
                         | _ when room > 0 ->
                             joinedAt.[id] <- nowNs
                             dueAt.[id] <- nowNs + ageFor ()

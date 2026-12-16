@@ -1869,9 +1869,9 @@ let ``erasure drifting slowly down rebuilds the small-step parity table`` () =
     tx.Flush()
     let pi = tx.ParityInitial
     drain tx
-    // rho has decayed to its floor, so a k=1 step carries ceil(rho) = 1 parity at
-    // most; the stale table would have forced 2.
-    Assert.True(tx.ParityInitial - pi <= 1L)
+    // On a zero-loss link (erasure <= 0.001), smallParities.[1] = 0 and rho = 0.02, so a
+    // single k=1 interactive step must not emit a forced 1:1 parity frame.
+    Assert.Equal(0L, tx.ParityInitial - pi)
     // Up: rising erasure must rebuild too, adding parities for the same step width.
     for _ in 1 .. 120 do
         tx.OnPeerErasure 16384us

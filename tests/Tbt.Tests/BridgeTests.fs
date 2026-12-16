@@ -1887,4 +1887,61 @@ let ``an idle session reports no rejected WIN_ACK head`` () =
     Assert.Equal(0L, pair.Server.WinAcksRejected)
     Assert.Equal(0L, pair.Client.WinAcksRejected)
 
+[<Fact>]
+let ``window session preserves idle full-duplex flows past 60s and resets idle half-open flows cleanly`` () =
+    let pair = Pair(SessionConfig.defaults, 2, 0.0, 77, window = true)
+    let mutable slot = -1
+    Assert.True(pair.Client.TryOpenFlow(&slot))
+    let ping1 = Array.init 16 (fun i -> byte (i + 1))
+    Assert.Equal(16, pair.Feed(pair.Client, slot, ReadOnlySpan ping1, false))
+    for _ in 1 .. 20 do pair.Round() |> ignore
+    Assert.Equal(16L, pair.ServerPort.Stream(slot).Length)
+    let pong1 = Array.init 16 (fun i -> byte (i + 101))
+    Assert.Equal(16, pair.Feed(pair.Server, slot, ReadOnlySpan pong1, false))
+    for _ in 1 .. 20 do pair.Round() |> ignore
+    Assert.Equal(16L, pair.ClientPort.Stream(slot).Length)
+
+    // 125 s of total silence: neither side may reap a live full-duplex flow.
+    for _ in 1 .. 5 do
+        pair.Clock.Now <- pair.Clock.Now + 25_000_000_000L
+        for _ in 1 .. 10 do pair.Round() |> ignore
+    Assert.True(pair.Client.Flows.[slot].Active)
+    Assert.True(pair.Server.Flows.[slot].Active)
+    Assert.Equal(0L, pair.Client.Flows.Reaped)
+    Assert.Equal(0L, pair.Server.Flows.Reaped)
+    Assert.Empty(pair.ClientPort.Closed)
+    Assert.Empty(pair.ServerPort.Closed)
+
+    // Traffic resumes cleanly after 125 s of silence with zero stale drops.
+    let ping2 = Array.init 16 (fun i -> byte (i + 33))
+    Assert.Equal(16, pair.Feed(pair.Client, slot, ReadOnlySpan ping2, false))
+    for _ in 1 .. 20 do pair.Round() |> ignore
+    Assert.Equal(32L, pair.ServerPort.Stream(slot).Length)
+    Assert.Equal(0L, pair.Server.Flows.Counters.StaleSources)
+
+    // Client sends FIN (half-open); server sends one trailing byte after 10 s (delaying
+    // client's last progress behind server's), then server target never sends FIN. When
+    // server reaches 60 s idle before client, server's reap queues and transmits an RST so
+    // client closes cleanly via Reset instead of sitting half-open.
+    Assert.Equal(0, pair.Feed(pair.Client, slot, ReadOnlySpan<byte>.Empty, true))
+    for _ in 1 .. 20 do pair.Round() |> ignore
+    Assert.Contains(slot, pair.ServerPort.Finished)
+    pair.Delay <- 5_000_000_000L
+    Assert.Equal(1, pair.Feed(pair.Server, slot, ReadOnlySpan [| 42uy |], false))
+    pair.Round() |> ignore // server IdleSinceNs starts now; trailing byte is in flight for 5 s
+    pair.Clock.Now <- pair.Clock.Now + 5_000_000_000L
+    pair.Delay <- 0L
+    for _ in 1 .. 10 do pair.Round() |> ignore // client receives trailing byte (+5 s later)
+    pair.Clock.Now <- pair.Clock.Now + 56_000_000_000L // server idle = 61 s, client idle = 56 s
+    for _ in 1 .. 30 do
+        pair.Round() |> ignore
+        pair.Server.FlushPendingResets()
+        pair.Server.Flush()
+        pair.Client.FlushPendingResets()
+        pair.Client.Flush()
+    Assert.False(pair.Server.Flows.[slot].Active)
+    Assert.False(pair.Client.Flows.[slot].Active)
+    Assert.Contains(slot, pair.ClientPort.Resets)
+
+
 

@@ -509,6 +509,28 @@ let ``PathPool Saturated reflects live exhaustion and clears when no requested s
     Assert.False(pool.Saturated)
 
 [<Fact>]
+let ``PathRefresher DueDegraded evicts a freshly blackholed path without waiting for maxAge`` () =
+    let s = 1_000_000_000L
+    let r = PathRefresher(60L * s, 2, 0, s, 4, 10L * s)
+    for id in 0us .. 3us do r.NoteJoined(id, 0L)
+    let blackholed = { mkHealth 4uy 0L 1.0 0 with UnackedBytes = 1448u }
+    let paths =
+        [| struct (0us, mkHealth 0uy 2_000_000L 0.01 0)
+           struct (1us, mkHealth 0uy 2_100_000L 0.01 0)
+           struct (2us, mkHealth 0uy 1_900_000L 0.02 0)
+           struct (3us, blackholed) |]
+    // Too young (< 4 s): do not react to handshake/first-RTT noise.
+    Assert.Empty(r.DueDegraded(3L * s, paths, true, false))
+    // At 4 s with healthy peers: evict the blackholed path immediately.
+    Assert.Equal<uint16[]>([| 3us |], r.DueDegraded(4L * s, paths, true, false))
+    // When all paths are blackholed (medRate = 0), evict after 8 s instead of 30 s.
+    let rAll = PathRefresher(60L * s, 2, 0, s, 4, 10L * s)
+    for id in 0us .. 3us do rAll.NoteJoined(id, 0L)
+    let allBlackholed = [| for id in 0us .. 3us -> struct (id, blackholed) |]
+    Assert.Empty(rAll.DueDegraded(6L * s, allBlackholed, true, false))
+    Assert.Equal(2, rAll.DueDegraded(8L * s, allBlackholed, true, false).Length)
+
+[<Fact>]
 let ``PathPool rebuilds an id only after the carrier stops reporting it`` () =
     let pool = PathPool(1, 1, 0L, 0L, 1)
     let present = HashSet<uint16>([ 0us ])

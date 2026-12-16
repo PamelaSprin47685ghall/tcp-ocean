@@ -290,66 +290,135 @@ let ``custody ACK with pending FIN reserve retains mark until actual drain close
     Assert.Equal(0,flows.ReportsDue)
     Assert.Single(port.Closed) |> ignore
 
-// ---- S4: zombies that never finish ---------------------------------------------------
+// ---- S4: half-open zombies and cross-generation liveness ------------------------------
 
-/// A peer that drops a connection without a FIN leaves the slot Active for ever, because
-/// tryClose needs both RxDone and TxDone. Live, 55 such slots pinned their C0 of the shared
-/// credit pool: a live flow could never be promised more than C0 (64 KiB), the carrier receive
-/// buffer filled to 80-95 %, the peer's advertised window fell to 14-45 KiB and its cwnd to
-/// 1-2 MSS, and the downlink ran at 26-79 kbit/s instead of the netns matrix's 105 Mbit/s.
+/// Healthy full-duplex open flows (WebSockets, SSE streams, HTTP/2 keep-alive, smux) must
+/// survive arbitrary silence. Only genuinely half-open flows (one direction already closed
+/// or FIN/RST sent) are reaped after idleNs, and when the local send side has not yet sent
+/// FIN/RST, reap queues an RST first so the peer closes instead of becoming a blackhole.
 [<Fact>]
-let ``reap reclaims a half-open flow that stopped making progress`` () =
+let ``reap never kills a live full-duplex idle flow and reclaims half-open flows cleanly`` () =
     let port = RecordingPort()
     let flows = FlowTable(port, ZeroStore(), Action<uint64, int>(fun _ _ -> ()), CreditPolicy.defaults)
-    // Data arrives, the local application takes it, then both ends go silent: no FIN in
-    // either direction, so neither RxDone nor TxDone can ever be set by the normal path.
-    let e = { RealLength = 10; FlowSlot = 4uy; Flags = StreamFlags.Open
-              FlowGeneration = 1u; StreamOffset = 0UL }
-    Assert.True(flows.OnSource(0UL, 0, e))
+    // Slot 4: live full-duplex open flow (neither RxDone nor TxDone nor TxEndSent).
+    let open4 = { RealLength = 10; FlowSlot = 4uy; Flags = StreamFlags.Open
+                  FlowGeneration = 1u; StreamOffset = 0UL }
+    Assert.True(flows.OnSource(0UL, 0, open4))
     flows.Pump 4
-    let f = flows.[4]
-    Assert.True(f.Active)
-    Assert.False(f.RxDone || f.TxDone)
-    let poolBefore = flows.PoolUsed
-    // The first sample only starts the clock: one look is not evidence of a zombie.
+    let f4 = flows.[4]
+    Assert.True(f4.Active)
+    Assert.False(f4.RxDone || f4.TxDone || f4.TxEndSent)
+    // Even after 10 minutes of silence, a healthy full-duplex flow stays alive.
     flows.Reap(1_000_000_000L, 60_000_000_000L)
-    Assert.True(f.Active)
+    flows.Reap(600_000_000_000L, 60_000_000_000L)
+    Assert.True(f4.Active)
     Assert.Equal(0L, flows.Reaped)
-    // A full idle interval passes without a byte moving, so the slot goes back.
-    flows.Reap(62_000_000_000L, 60_000_000_000L)
-    Assert.False(f.Active)
-    Assert.Equal(1L, flows.Reaped)
-    Assert.True(flows.PoolUsed <= poolBefore)
+    Assert.Empty(port.Closed)
+
+    // Slot 6: half-open flow where peer sent FIN (RxDone=true) but local never closes TX.
+    let openFin6 = { RealLength = 10; FlowSlot = 6uy; Flags = StreamFlags.Open ||| StreamFlags.Fin
+                     FlowGeneration = 1u; StreamOffset = 0UL }
+    Assert.True(flows.OnSource(1UL, 0, openFin6))
+    flows.Pump 6
+    let f6 = flows.[6]
+    Assert.True(f6.Active && f6.RxDone && not f6.TxEndSent)
+    let resets = ResizeArray<int>()
+    let onReset = Action<int>(fun s -> resets.Add s)
+    flows.Reap(1_000_000_000L, 60_000_000_000L, onReset)
+    Assert.Empty(resets)
+    Assert.True(f6.Active)
+    // After one idle interval, Reap queues an RST to notify the peer instead of vanishing silently.
+    flows.Reap(62_000_000_000L, 60_000_000_000L, onReset)
+    Assert.Equal<int[]>([| 6 |], resets.ToArray())
+    Assert.True(flows.ResetPending 6)
+    Assert.True(f6.Active)
+    // Once the RST is committed and peer acknowledges it, OnPeerAck closes slot 6 cleanly.
+    let rstEnv = flows.NextEnvelope(6, 0, false)
+    Assert.True(rstEnv.Flags.HasFlag StreamFlags.Rst)
+    flows.NoteEndStep(6, 10UL)
+    flows.OnPeerAck 11UL
+    Assert.False(f6.Active)
     Assert.Single(port.Closed) |> ignore
 
-/// Reaping must never cut a flow that is still moving bytes, nor one that still owes the local
-/// application reserved data: the first would break a slow download, the second would drop user
-/// bytes. Both are checked against the same idle rule the live reaper uses.
+    // Slot 7: client sent FIN (TxEndSent=true, TxDone=true), peer never sends FIN.
+    let mutable slot7 = -1
+    Assert.True(flows.TryAllocate(&slot7))
+    let finEnv = flows.NextEnvelope(slot7, 0, true)
+    Assert.True(finEnv.Flags.HasFlag StreamFlags.Fin)
+    flows.NoteEndStep(slot7, 12UL)
+    flows.OnPeerAck 13UL
+    let f7 = flows.[slot7]
+    Assert.True(f7.Active && f7.TxDone && not f7.RxDone)
+    let poolBefore = flows.PoolUsed
+    flows.Reap(100_000_000_000L, 60_000_000_000L, onReset)
+    Assert.True(f7.Active)
+    flows.Reap(161_000_000_000L, 60_000_000_000L, onReset)
+    Assert.False(f7.Active)
+    Assert.Equal(1L, flows.Reaped)
+    Assert.True(flows.PoolUsed <= poolBefore)
+
+/// When a peer moves on to gen+1 on a slot whose old generation is still Active (with no
+/// reserved bytes left), Pump must evict the dead generation and open gen+1 immediately so
+/// f.Pending never pins stepUndelivered and CustodyFrontier cannot deadlock.
+[<Fact>]
+let ``next generation OPEN evicts dead old generation instead of deadlocking pending and custody`` () =
+    let port = RecordingPort()
+    let undelivered = System.Collections.Generic.Dictionary<uint64, int>()
+    let noteUndel = Action<uint64, int>(fun step delta ->
+        let cur = match undelivered.TryGetValue step with | true, v -> v | _ -> 0
+        undelivered.[step] <- cur + delta)
+    let flows = FlowTable(port, ZeroStore(), noteUndel, CreditPolicy.defaults)
+    // Gen 1 opened on slot 4, never closed (simulating an older peer that silently reaped gen 1).
+    let g1 = { RealLength = 10; FlowSlot = 4uy; Flags = StreamFlags.Open
+               FlowGeneration = 1u; StreamOffset = 0UL }
+    Assert.True(flows.OnSource(0UL, 0, g1))
+    flows.Pump 4
+    Assert.True(flows.[4].Active)
+    Assert.Equal(1u, flows.[4].Gen)
+    Assert.Equal(0, undelivered.[0UL])
+    // Peer allocates gen 2 on slot 4 and sends OPEN + payload.
+    let g2 = { RealLength = 12; FlowSlot = 4uy; Flags = StreamFlags.Open
+               FlowGeneration = 2u; StreamOffset = 0UL }
+    Assert.True(flows.OnSource(5UL, 0, g2))
+    Assert.Equal(1, undelivered.[5UL])
+    flows.Pump 4
+    Assert.True(flows.[4].Active)
+    Assert.Equal(2u, flows.[4].Gen)
+    Assert.Equal(12UL, flows.[4].RxDelivered)
+    Assert.Equal(0, undelivered.[5UL])
+    Assert.Equal(1L, flows.Reaped)
+
+/// Reaping must never cut a half-open flow that is still moving bytes or holding reserved data:
+/// the first would break a slow half-closed response, the second would drop user bytes.
 [<Fact>]
 let ``reap never cuts a flow that is still moving bytes or holding reserved data`` () =
     let port = RecordingPort()
     let flows = FlowTable(port, ZeroStore(), Action<uint64, int>(fun _ _ -> ()), CreditPolicy.defaults)
-    // The first symbol of a flow must carry Open: that flag is what opens the rx side, and a
-    // data symbol without it is not a valid first source.
+    // Client-side half-open flow: local sent FIN (TxEndSent=true), still reading server response.
+    let mutable slot = -1
+    Assert.True(flows.TryAllocate(&slot))
+    let _ = flows.NextEnvelope(slot, 0, true)
+    flows.NoteEndStep(slot, 0UL)
+    flows.OnPeerAck 1UL
     let source step offset length flags =
-        let e = { RealLength = length; FlowSlot = 5uy; Flags = flags
+        let e = { RealLength = length; FlowSlot = byte slot; Flags = flags
                   FlowGeneration = 1u; StreamOffset = offset }
         Assert.True(flows.OnSource(step, 0, e))
-        flows.Pump 5
+        flows.Pump slot
     source 0UL 0UL 10 StreamFlags.Open
     flows.Reap(1_000_000_000L, 60_000_000_000L)
     // A second source arrives well inside the interval: progress restarts the clock.
     source 1UL 10UL 10 StreamFlags.None
     flows.Reap(61_000_000_000L, 60_000_000_000L)
-    Assert.True(flows.[5].Active)
+    Assert.True(flows.[slot].Active)
     Assert.Equal(0L, flows.Reaped)
     // Now the local socket stops taking bytes, so the reserve holds data owed to the
     // application. That flow is not a candidate however long it idles.
     port.WriteLimit <- 0
     source 2UL 20UL 10 StreamFlags.None
-    Assert.True(flows.[5].Reserve.Count > 0)
+    Assert.True(flows.[slot].Reserve.Count > 0)
     flows.Reap(400_000_000_000L, 60_000_000_000L)
-    Assert.True(flows.[5].Active)
+    Assert.True(flows.[slot].Active)
     Assert.Equal(0L, flows.Reaped)
     Assert.Empty(port.Closed)
 

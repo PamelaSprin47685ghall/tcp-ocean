@@ -447,6 +447,7 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
             if f.ReportsDue > 0 then
                 f.ReportsDue <- 0
                 reportsDue <- reportsDue - 1
+            if closing.Count > 0 then closing.Remove f.Index |> ignore
             counters.Closed <- counters.Closed + 1L
             port.Close f.Index
             true
@@ -751,23 +752,56 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
     /// Only a flow with no pending source and no reserved byte is a candidate, so no user data
     /// is discarded here, and any byte progress refreshes the timestamp, so a slow but live flow
     /// is never cut. One idle interval is far above the 4.7 s worst carrier RTT seen live.
-    member this.Reap(nowNs: int64, idleNs: int64) =
+    /// Reclaim idle half-open flows only (one side already finished or sent FIN/RST).
+    /// Healthy full-duplex open flows (such as idle WebSockets, SSE streams, HTTP/2 or smux
+    /// connections) are never reaped on silence.
+    ///
+    /// When the local send side has not yet sent FIN/RST, queue an RST via `onReset` first so
+    /// the peer is notified instead of leaving a one-way zombie flow; force-close on the next
+    /// interval if the peer never acknowledges. Pending sources belonging to a newer generation
+    /// must not keep an old generation alive.
+    member private this.reapCore(nowNs: int64, idleNs: int64, onReset: Action<int> voption) =
         for i in 0 .. flows.Length - 1 do
             let f = flows.[i]
             if f.Active && not (f.RxDone && f.TxDone) then
-                let progress = f.TxOffset + f.RxDelivered
-                if progress <> f.LastProgress || f.Pending.Count > 0 || f.Reserve.Count > 0 then
-                    f.LastProgress <- progress
-                    f.IdleSinceNs <- nowNs
-                elif f.IdleSinceNs = 0L then
-                    f.IdleSinceNs <- nowNs
-                elif nowNs - f.IdleSinceNs >= idleNs then
-                    // Both flags first, then tryClose: the guard above already proved the flow
-                    // carries no undelivered source and no reserved byte.
-                    f.RxDone <- true
-                    f.TxDone <- true
-                    f.RxFinPending <- false
-                    if tryClose f then reaped <- reaped + 1L
+                let halfOpen = f.RxDone || f.TxDone || f.TxEndSent || f.TxResetPending
+                if not halfOpen then
+                    f.IdleSinceNs <- 0L
+                else
+                    let mutable psrc = Unchecked.defaultof<PendingSource>
+                    let mutable pkey = Unchecked.defaultof<FlowKey>
+                    let hasCurrentPending = f.Pending.TryPeek(&psrc, &pkey) && pkey.Gen = f.Gen
+                    let progress = f.TxOffset + f.RxDelivered
+                    if progress <> f.LastProgress || hasCurrentPending || f.Reserve.Count > 0 then
+                        f.LastProgress <- progress
+                        f.IdleSinceNs <- nowNs
+                    elif f.IdleSinceNs = 0L then
+                        f.IdleSinceNs <- nowNs
+                    elif nowNs - f.IdleSinceNs >= idleNs then
+                        if not f.TxEndSent && not f.TxResetPending then
+                            dropGen f f.Gen
+                            f.Reserve.Clear()
+                            noteReserve f.Index false
+                            f.RxFinPending <- false
+                            f.RxDone <- true
+                            f.TxResetPending <- true
+                            f.IdleSinceNs <- nowNs
+                            match onReset with
+                            | ValueSome cb -> cb.Invoke i
+                            | ValueNone -> ()
+                        else
+                            // Either FIN/RST was already sent to the peer, or a previous reap's
+                            // RST could not flush for a full idle interval. Close locally and
+                            // pump any queued next generation immediately.
+                            f.RxDone <- true
+                            f.TxDone <- true
+                            f.RxFinPending <- false
+                            if tryClose f then
+                                reaped <- reaped + 1L
+                                if f.Pending.Count > 0 then this.Pump i
+
+    member this.Reap(nowNs: int64, idleNs: int64) = this.reapCore(nowNs, idleNs, ValueNone)
+    member this.Reap(nowNs: int64, idleNs: int64, onReset: Action<int>) = this.reapCore(nowNs, idleNs, ValueSome onReset)
 
     /// Slots reclaimed as idle half-open flows. A number that keeps growing on an idle session
     /// means the peer is dropping connections without a FIN.
@@ -884,7 +918,19 @@ type FlowTable(port: IFlowPort, store: ISourceStore, stepUndelivered: Action<uin
                 dropHead f
             elif key.Gen > f.MaxGen then
                 // A new generation starts only on a free slot, with its OPEN source.
-                if f.Active || not isOpen then go <- false
+                // If the peer already allocated key.Gen > f.MaxGen and sent OPEN while our
+                // old generation is still Active with no reserved bytes left to drain, the old
+                // generation is already dead on the peer (e.g. WIN_ACK for our FIN is still in
+                // flight, or an older peer reaped silently). Evict it instead of deadlocking
+                // f.Pending and freezing the decoder custody frontier.
+                if not isOpen then go <- false
+                elif f.Active then
+                    if f.TxEndSent || f.Reserve.Count > 0 then go <- false
+                    else
+                        f.RxDone <- true
+                        f.TxDone <- true
+                        f.RxFinPending <- false
+                        if tryClose f then reaped <- reaped + 1L
                 else
                     f.Start(key.Gen, credit)
                     noteReserve f.Index false
