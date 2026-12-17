@@ -11,6 +11,7 @@ open System.Security.Cryptography
 open Tbt.Contracts
 open Tbt.Crypto.Bootstrap
 open Tbt.Session
+open Tbt.Carrier
 
 [<Sealed>]
 type SystemClock() =
@@ -41,27 +42,137 @@ exception UsageError of message: string
 
 let failUsage (message: string) : 'T = raise (UsageError message)
 
+/// Normalizes a configuration boolean to the CLI representation. A false value removes
+/// the key so `Has` and defaulted numeric reads both see it as absent/off.
+let private normalizeConfigValue (value: string) =
+    match value.Trim().ToLowerInvariant() with
+    | "true" | "yes" | "on" -> Some "1"
+    | "false" | "no" | "off" -> None
+    | _ -> Some value
+
+let private configValueText (path: string) (lineNo: int) (raw: string) =
+    let value = raw.Trim()
+    if value.StartsWith "\"" || value.StartsWith "'" then
+        let quote = value.[0]
+        let endAt = value.IndexOf(quote, 1)
+        if endAt < 0 then failUsage ("config line " + string lineNo + " in " + path + " has an unterminated quoted value")
+        value.Substring(1, endAt - 1)
+    else
+        let mutable cut = value.Length
+        for i in 0 .. value.Length - 1 do
+            if value.[i] = '#' && i > 0 && Char.IsWhiteSpace value.[i - 1] then
+                cut <- min cut i
+        value.Substring(0, cut).Trim()
+
+/// Returns the effective values plus every key the file named, including keys whose
+/// boolean-off value removed them from the values: a misspelled or wrong-role key must
+/// still be a usage error, never silently swallowed because it happened to be `false`.
+let private parseConfigFile (path: string) : Dictionary<string, string> * HashSet<string> =
+    let lines =
+        try File.ReadAllLines path
+        with
+        | :? UnauthorizedAccessException -> failUsage ("config file is not readable: " + path)
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> failUsage ("config file not found: " + path)
+        | :? IOException as e -> failUsage ("config file cannot be read: " + path + ": " + e.Message)
+    let values = Dictionary<string, string>()
+    let namedKeys = HashSet<string>()
+    for idx in 0 .. lines.Length - 1 do
+        let lineNo = idx + 1
+        let line = lines.[idx].Trim()
+        if line.Length > 0 && not (line.StartsWith "#") then
+            let eqAt = line.IndexOf '='
+            let wsAt = line.IndexOfAny([| ' '; '\t' |])
+            let colonAt = line.IndexOf ':'
+            let badLine () = failUsage ("bad config line " + string lineNo + " in " + path + ": " + line)
+            let keyRaw, valueRaw =
+                if eqAt >= 0 then line.Substring(0, eqAt), line.Substring(eqAt + 1)
+                elif colonAt >= 0 && (wsAt < 0 || colonAt < wsAt) then line.Substring(0, colonAt), line.Substring(colonAt + 1)
+                elif wsAt > 0 then line.Substring(0, wsAt), line.Substring(wsAt + 1)
+                else line, "1"
+            let key = keyRaw.Trim().TrimStart('-').ToLowerInvariant()
+            if key = "config" then failUsage ("nested --config is not supported (config line " + string lineNo + " in " + path + ")")
+            if key.Length = 0 || (key |> Seq.exists (fun c -> not (Char.IsLetterOrDigit c || c = '-'))) then badLine ()
+            let value = configValueText path lineNo valueRaw
+            namedKeys.Add key |> ignore
+            match normalizeConfigValue value with
+            | Some normalized -> values.[key] <- normalized
+            | None -> values.Remove key |> ignore
+    values, namedKeys
+
+let private parseCliArgs (args: string[]) =
+    let values = Dictionary<string, string>()
+    let mutable i = 0
+    while i < args.Length do
+        let a = args.[i]
+        if a = "-h" || a = "--help" then
+            values.["help"] <- "1"
+            i <- i + 1
+        elif not (a.StartsWith "--") || a.Length < 3 then
+            failUsage ("bad option: " + a)
+        else
+            let name = a.Substring(2).ToLowerInvariant()
+            // A bare flag is allowed when it is last, or the next token is another --option.
+            if i + 1 < args.Length && not (args.[i + 1].StartsWith "--") then
+                values.[name] <- args.[i + 1]
+                i <- i + 2
+            else
+                values.[name] <- "1"
+                i <- i + 1
+    values
+
+let private profilePresetValues (name: string) =
+    let values = Dictionary<string, string>()
+    match name with
+    | "default" -> ()
+    | "production" ->
+        values.["carrier"] <- "kernel"
+        values.["codec"] <- "window"
+        values.["window-clamp"] <- "16777216"
+        values.["max-paths"] <- "64"
+    | "low-mem" ->
+        values.["carrier"] <- "kernel"
+        values.["codec"] <- "window"
+        values.["window-clamp"] <- "2097152"
+        values.["max-paths"] <- "8"
+        values.["flow-window-mib"] <- "4"
+        values.["credit-pool-mib"] <- "8"
+    | _ -> failUsage ("option --profile must be default, production, or low-mem; got: " + name)
+    values
+
 /// Options of the form --name value.
 [<Sealed>]
 type Options(args: string[]) =
+    let cliValues = parseCliArgs args
+    let explicitKeys = HashSet<string>(cliValues.Keys)
+    let configPath =
+        match cliValues.TryGetValue "config" with
+        | true, v -> Some (v.Trim())
+        | false, _ -> None
+    let configValues, configKeys =
+        match configPath with
+        | None -> Dictionary<string, string>(), HashSet<string>()
+        | Some path when path.Length = 0 -> failUsage "option --config needs a file path"
+        | Some path -> parseConfigFile path
+    // Role validation covers what the operator actually typed — CLI keys and every key
+    // the config file named (including boolean-off ones) — but never profile presets:
+    // `--profile production` legitimately supplies server-only `max-paths` to a client
+    // invocation, where it is simply inert.
+    let validatedKeys = HashSet<string>(explicitKeys)
+    do validatedKeys.UnionWith configKeys
+    let profileName =
+        match cliValues.TryGetValue "profile" with
+        | true, v -> v.Trim().ToLowerInvariant()
+        | false, _ ->
+            match configValues.TryGetValue "profile" with
+            | true, v -> v.Trim().ToLowerInvariant()
+            | false, _ -> "default"
     let values = Dictionary<string, string>()
     do
-        let mutable i = 0
-        while i < args.Length do
-            let a = args.[i]
-            if a = "-h" || a = "--help" then
-                values.["help"] <- "1"
-                i <- i + 1
-            elif not (a.StartsWith "--") || a.Length < 3 then failUsage ("bad option: " + a)
-            else
-                let name = a.Substring 2
-                // A bare flag is allowed when it is last, or the next token is another --option.
-                if i + 1 < args.Length && not (args.[i + 1].StartsWith "--") then
-                    values.[name] <- args.[i + 1]
-                    i <- i + 2
-                else
-                    values.[name] <- "1"
-                    i <- i + 1
+        let profileValues = profilePresetValues profileName
+        for kv in profileValues do values.[kv.Key] <- kv.Value
+        for kv in configValues do values.[kv.Key] <- kv.Value
+        for kv in cliValues do values.[kv.Key] <- kv.Value
     member _.Text(name: string) =
         match values.TryGetValue name with
         | true, v -> v
@@ -85,6 +196,12 @@ type Options(args: string[]) =
             | true, n -> n
             | _ -> failUsage ("option --" + name + " needs a number, got: " + v)
         | _ -> fallback
+    member _.ProfileName = profileName
+    member _.ExplicitKeys = explicitKeys
+    member _.ValidateRoleKeys (role: string) (allowed: Set<string>) =
+        for key in validatedKeys do
+            if not (allowed.Contains key) then
+                failUsage ("unknown option --" + key + " for " + role)
     member _.Has(name: string) = values.ContainsKey name
 
 /// --carrier kernel|udp. "kernel" (or "tcp") is the kernel TCP carrier and the default;
@@ -96,20 +213,11 @@ let isUdpCarrier (o: Options) =
     | "udp" -> true
     | other -> failUsage ("--carrier must be kernel or udp; got: " + other)
 
-/// The build's version label, for `--version`. Answering "what am I" needs the assembly
-/// identity, and `GetName()` is the one reflection call NativeAOT cannot trim: the runtime
-/// needs that metadata to load the assembly at all. Nothing else here reads attributes —
-/// `GetCustomAttributesData()` and `GetCustomAttribute<T>` are trimming-sensitive (ILC drops
-/// unreferenced attribute blobs, and the generic overload is RequiresUnreferencedCode), so they
-/// would silently degrade to the fallback in the published AOT image.
-/// This repo bakes no source revision, so the label identifies the version only; per-build
-/// identity stays the sha256 of the artifact. If a revision is ever baked in, extend this from a
-/// build-generated literal, not from attribute reflection. `typeof<Options>` binds this assembly
-/// at compile time, so no `GetEntryAssembly()` (whose result is nullable) is involved.
-let versionLine () =
-    match typeof<Options>.Assembly.GetName().Version with
-    | null -> "tbtun 0.0.0.0"
-    | v -> "tbtun " + v.ToString()
+/// The build's version label, for `--version`. The SemVer, short Git SHA and dirty flag
+/// are baked into a generated F# literal module at compile time (`GenerateBuildVersion`),
+/// so this line needs no assembly-attribute reflection and stays safe under NativeAOT
+/// trimming. Per-build identity is that baked SHA, not the artifact hash alone.
+let versionLine () = BuildVersion.Full
 
 /// --codec legacy|window. Bit 11 and the window record are offered only for "window";
 /// an unknown name is the operator's mistake and must not silently run legacy.
@@ -153,8 +261,12 @@ let fecTuning () : struct (bool * float) =
         | v -> v <> "0"
     let rho0 =
         match Environment.GetEnvironmentVariable "TBTUN_RHO" with
-        | null | "" -> SessionConfig.defaults.Rho
-        | v -> float v
+        | null
+        | "" -> SessionConfig.defaults.Rho
+        | v ->
+            match Double.TryParse(v, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+            | true, n -> n
+            | _ -> failUsage ("environment variable TBTUN_RHO needs a number, got: " + v)
     struct (fecAdaptive, rho0)
 
 /// The floor that keeps enough independent tuples open: explicit when given,
@@ -168,7 +280,9 @@ let fecTuning () : struct (bool * float) =
 /// Cost above 16 paths: the first scan limit is 16, so a 64-path bundle reaches its
 /// full width only through the expansion gate. That is the intended elastic working
 /// set, but it must be measured at 64 paths before a >16-path rollout.
-let minActivePathsDefaultCap = 16
+/// The cap lives once in `Tbt.Carrier.SessionCarrierInternals.MinActivePathsCap`; this
+/// alias keeps the CLI-side name while removing the former second copy of the literal.
+let minActivePathsDefaultCap = SessionCarrierInternals.MinActivePathsCap
 
 let defaultMinActivePaths (explicitValue: int option) (bundleWidth: int) =
     match explicitValue with
@@ -253,6 +367,58 @@ let bounded (o: Options) (name: string) (fallback: int) (lo: int) (hi: int) =
     let n = o.Int(name, fallback)
     if n < lo || n > hi then failUsage ("option --" + name + " must be " + string lo + ".." + string hi + ", got: " + string n)
     n
+
+/// Raised after a `--check` invocation has validated every option and input file.
+/// It carries the one-line pass summary; `Client.run` / `Server.run` turn it into
+/// exit 0 before any socket, TUN device or session exists.
+exception CheckPassed of summary: string
+
+/// Bounded shutdown drain in milliseconds. The server defaults to its historical
+/// 5 s and the client to its historical 2 s.
+let shutdownDrainMs (o: Options) (fallback: int) =
+    bounded o "shutdown-drain-ms" fallback 100 60000
+
+/// Every switch the client role understands. Unknown explicit switches are a usage
+/// error rather than being silently ignored, so a typo cannot start a half-configured
+/// production session. The permanently rejected `--rate-group-bdp-exp` is absent.
+let clientAllowedKeys : Set<string> =
+    set [ "help"; "config"; "profile"; "check"; "shutdown-drain-ms"
+          "server"; "listen"; "psk-file"; "paths"; "server-ports"; "host"; "mss"
+          "window"; "window-clamp"; "carrier"; "codec"; "mark"
+          "min-active-paths"; "no-path-cap-s"; "no-path-exit-ms"
+          "path-refresh-s"; "path-refresh-per-tick"; "path-refresh-idle-per-tick"
+          "path-refresh-tick-ms"; "path-refresh-inflight"; "path-refresh-jitter-pct"
+          "path-refresh-mode"; "path-rotate-s"; "join-concurrency"; "rtt-ms"; "loss"
+          "io-threads"; "stats-s"; "stats-file"; "notsent-lowat"
+          "user-timeout-ms"; "tx-slots"; "gate-pass2"; "uplink-pace"; "tuple-mbit"
+          "flow-window-mib"; "credit-pool-mib"; "policed-passthrough"
+          "new-repair"; "repair-clock"; "suites"; "x25519" ]
+
+/// Every switch the server role understands; see `clientAllowedKeys`.
+let serverAllowedKeys : Set<string> =
+    set [ "help"; "config"; "profile"; "check"; "shutdown-drain-ms"
+          "listen"; "listen-ports"; "target"; "psk-file"; "tun"; "tun-listen"
+          "max-paths"; "max-sessions"; "max-pending"; "no-path-grace-s"
+          "min-active-paths"; "mss"; "window"; "window-clamp"; "carrier"; "codec"; "mark"
+          "pace"; "cc-nudge-s"; "cc-nudge-pick"; "cc-nudge-via"; "gate-pass2"
+          "tun-drain"; "tun-recv-budget"; "tun-recv-yield-us"; "tun-sndbuf"; "tun-txqueuelen"
+          "notsent-lowat"; "user-timeout-ms"; "tx-slots"; "io-threads"
+          "stats-s"; "stats-file"; "flow-window-mib"; "credit-pool-mib"
+          "policed-passthrough"; "new-repair"; "repair-clock"; "suites"; "x25519" ]
+
+let validateClientOptions (o: Options) = o.ValidateRoleKeys "client" clientAllowedKeys
+let validateServerOptions (o: Options) = o.ValidateRoleKeys "server" serverAllowedKeys
+
+/// The single authoritative usage text, shared by Program, Client and Server.
+let usageText =
+    "usage:\n"
+    + "  tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [options]\n"
+    + "  tbtun server --target HOST:PORT --psk-file FILE (--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT) [options]\n"
+    + "  tbtun --version            print this build's version label\n"
+    + "  Configuration: --config FILE (key=value or key value; CLI > config > profile > default), --profile default|production|low-mem, --check (validate only), --shutdown-drain-ms 100..60000\n"
+    + "  Client: --paths 4 --server-ports PORTS --host HOST --mss 1448 --window 1024 --window-clamp 600000 --carrier kernel|udp --codec window|legacy --mark MARK --min-active-paths N --no-path-cap-s 90 --no-path-exit-ms 3000 --path-refresh-s 60 --path-refresh-per-tick 1 --path-refresh-idle-per-tick N --path-refresh-tick-ms 1000 --path-refresh-inflight 12 --path-refresh-jitter-pct 0 --path-refresh-mode degraded|blind --path-rotate-s 60 --join-concurrency 32 --rtt-ms N --loss FLOAT --io-threads N --stats-s 0 --stats-file PATH --notsent-lowat N --user-timeout-ms 30000 --tx-slots 64 --gate-pass2 262144 --uplink-pace 0|1 --tuple-mbit 0 --flow-window-mib 8 --credit-pool-mib 32 --policed-passthrough 0|1 --new-repair 0|1 --repair-clock srtt|minrtt --suites SUITES --x25519\n"
+    + "  Server: --listen-ports PORTS --max-paths 64 --max-sessions 32 --max-pending 64 --no-path-grace-s 105 --min-active-paths N --mss 1448 --window 1024 --window-clamp 600000 --carrier kernel|udp --codec window|legacy --mark MARK --pace 0|1 --cc-nudge-s 0 --cc-nudge-pick degraded|worst|oldest --cc-nudge-via ALG --gate-pass2 262144 --tun-drain adaptive|full|main --tun-recv-budget N --tun-recv-yield-us N --tun-sndbuf N --tun-txqueuelen 20000 --notsent-lowat N --user-timeout-ms 30000 --tx-slots 64 --io-threads N --stats-s 0 --stats-file PATH --flow-window-mib 8 --credit-pool-mib 32 --policed-passthrough 0|1 --new-repair 0|1 --repair-clock srtt|minrtt --suites SUITES --x25519\n"
+    + "  Environment: TBTUN_ASYNC_MODE TBTUN_SO_MARK TBTUN_TCP_CONGESTION TBTUN_PREOPEN TBTUN_FEC_ADAPTIVE TBTUN_RHO TBT_TRACE\n"
 
 /// host:port, or [IPv6]:port. Literal addresses keep their family. A host name
 /// prefers an IPv4 result when one exists, and falls back to the first address
@@ -393,22 +559,31 @@ type StatsFile(path: string) =
             stream <- s
             s
         | s -> s
-    /// One self-contained JSON record per call: ts (unix ms), role, tag, and the stats line
-    /// itself as one string field. The line stays the single source of truth — this file is
-    /// an outlet for it, not a parallel accounting.
+    /// One self-contained JSON record per call: schema/build versions, ts (unix ms),
+    /// role, a clean tag (any leading ` session_tag=` prefix is removed; the stderr
+    /// log line keeps its original form), and the stats line itself as one string field.
+    /// The line stays the single source of truth — this file is an outlet for it, not a
+    /// parallel accounting. `schema=1` is the additive envelope version: later fields may
+    /// be appended, but existing key names and meanings do not change.
     member this.WriteLine (role: string) (tag: string) (line: string) =
         if enabled && not disabled then
             lock gate (fun () ->
                 if not disabled then
                     try
                         let s = this.Open()
+                        let cleanTag =
+                            let trimmed = tag.Trim()
+                            if trimmed.StartsWith "session_tag=" then trimmed.Substring("session_tag=".Length)
+                            else trimmed
                         sb.Clear() |> ignore
-                        sb.Append "{\"ts\":" |> ignore
+                        sb.Append "{\"schema\":1,\"build\":\"" |> ignore
+                        appendJsonEscaped sb (versionLine ())
+                        sb.Append "\",\"ts\":" |> ignore
                         sb.Append(unixMs ()) |> ignore
                         sb.Append ",\"role\":\"" |> ignore
                         appendJsonEscaped sb role
                         sb.Append "\",\"tag\":\"" |> ignore
-                        appendJsonEscaped sb tag
+                        appendJsonEscaped sb cleanTag
                         sb.Append "\",\"line\":\"" |> ignore
                         appendJsonEscaped sb line
                         sb.Append "\"}\n" |> ignore

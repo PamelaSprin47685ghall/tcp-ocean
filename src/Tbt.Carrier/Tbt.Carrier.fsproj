@@ -23,6 +23,9 @@
          place relative to UdpPath.fs does not matter. -->
     <Compile Include="UdpDemux.fs" />
     <Compile Include="UdpPath.fs" />
+    <Compile Include="SessionRateMember.fs" />
+    <Compile Include="PathHealthRank.fs" />
+    <Compile Include="CarrierDescribe.fs" />
     <Compile Include="SessionCarrier.fs" />
   </ItemGroup>
   <ItemGroup>

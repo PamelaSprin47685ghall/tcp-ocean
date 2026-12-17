@@ -1,0 +1,39 @@
+# TBTun server (kernel TCP carrier, production default).
+#
+# Install:
+#   sudo install -m644 deploy/tbtun-server@.service /etc/systemd/system/
+#   sudo install -m600 deploy/tbtun-server.conf.example /etc/tbtun/server-<name>.conf
+#   # edit the .conf (PSK file path, listen host/port, --target, ...), then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tbtun-server@<name>.service
+#
+# Config validation without starting the server:
+#   /usr/local/bin/tbtun server --config /etc/tbtun/server-<name>.conf --check
+#
+# The unit deliberately takes every option from the config file so the
+# ExecStart line stays stable across upgrades (scripts/fleet/tbt-upgrade-host.sh
+# only swaps the binary). Graceful drain on SIGTERM is bounded by
+# --shutdown-drain-ms in the config (server default 5000 ms), well inside
+# TimeoutStopSec below.
+
+[Unit]
+Description=TBTun server (kernel TCP) - %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tbtun server --config /etc/tbtun/server-%i.conf
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DynamicUser=no
+
+[Install]
+WantedBy=multi-user.target

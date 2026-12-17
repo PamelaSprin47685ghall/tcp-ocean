@@ -1,5 +1,5 @@
 [Unit]
-Description=Watch the tbt4 proxy vless inbound backlog
+Description=Watch the external proxy backend local-entry backlog
 
 [Timer]
 OnBootSec=90

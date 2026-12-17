@@ -1,0 +1,99 @@
+# Tag-driven release: builds NativeAOT artifacts for linux-x64 and
+# linux-arm64, verifies the tag matches the repo-root VERSION file, and
+# publishes a GitHub Release with sha256sums.txt.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runner: ubuntu-24.04
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+          dotnet-version: '10.0.x'
+      - name: Verify tag matches VERSION
+        run: |
+          ver="$(tr -d '[:space:]' <VERSION)"
+          tag="${GITHUB_REF_NAME#v}"
+          test -n "$ver" || { echo "VERSION file missing or empty" >&2; exit 1; }
+          if [ "$tag" != "$ver" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION ($ver)" >&2
+            exit 1
+          fi
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+      - name: NativeAOT publish via scripts/publish.sh
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang zlib1g-dev
+          chmod +x scripts/publish.sh
+          ./scripts/publish.sh cli "${{ matrix.rid }}" "out/${{ matrix.rid }}"
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          tar -czf "dist/tbtun-${VERSION}-${{ matrix.rid }}.tar.gz" \
+              -C "out/${{ matrix.rid }}" tbtun
+          (cd dist && sha256sum "tbtun-${VERSION}-${{ matrix.rid }}.tar.gz" \
+              >> "sha256sums-${{ matrix.rid }}.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tbtun-${{ matrix.rid }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify tag matches VERSION
+        run: |
+          ver="$(tr -d '[:space:]' <VERSION)"
+          tag="${GITHUB_REF_NAME#v}"
+          test -n "$ver" || { echo "VERSION file missing or empty" >&2; exit 1; }
+          if [ "$tag" != "$ver" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION ($ver)" >&2
+            exit 1
+          fi
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tbtun-*
+          path: dist
+          merge-multiple: true
+      - name: Assemble combined sha256sums.txt
+        run: |
+          cd dist
+          ls -l
+          cat sha256sums-*.txt > sha256sums.txt
+          cat sha256sums.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: TBTun ${{ env.VERSION }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/sha256sums.txt

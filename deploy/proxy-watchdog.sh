@@ -1,13 +1,14 @@
 #!/bin/sh
-# Restart the tbt4 proxy unit when its vless inbound on 127.0.0.1:18443 stops
-# moving bytes.
+# Restart the external proxy backend unit when its inbound on the local
+# proxy entry port stops moving bytes.
 #
-# The failure mode this guards against: the proxy stays alive and keeps listening
-# on 127.0.0.1:18443, but it stops reading (or writing) the bytes on that hop.
-# Queues on the 18443 sockets grow and bulk throughput collapses to zero, while
-# the process never exits, so `Restart=always` does not help.
+# The failure mode this guards against: the backend stays alive and keeps
+# listening on its loopback entry port, but it stops reading (or writing)
+# the bytes on that hop. Queues on those sockets grow and bulk throughput
+# collapses to zero, while the process never exits, so `Restart=always`
+# does not help.
 #
-# A big queue alone is NOT a stall.  On the client host the local side of 18443
+# A big queue alone is NOT a stall.  On the client host the local side
 # is tbtun itself: during a healthy upload tbtun holds back on flow credit and
 # its 8 MB flow receive buffer fills, so Recv-Q sits at 6-11 MB while bytes move
 # at full speed.  The old size-only check restarted the proxy in the middle of
@@ -15,14 +16,17 @@
 # any backlogged socket across a sampling interval.
 #
 # Usage: proxy-watchdog.sh <unit>
-# Env:   PROXY_WATCHDOG_BYTES    backlog threshold, default 4194304 (4 MiB)
+# Env:   PROXY_WATCHDOG_PORT     local entry port to watch (required; a site
+#                                detail, set it in the unit's Environment= and
+#                                never commit a real production port here)
+#        PROXY_WATCHDOG_BYTES    backlog threshold, default 4194304 (4 MiB)
 #        PROXY_WATCHDOG_SAMPLE_S progress sampling interval, default 5
 set -eu
 
 unit="${1:?usage: proxy-watchdog.sh <unit>}"
 limit="${PROXY_WATCHDOG_BYTES:-4194304}"
 gap="${PROXY_WATCHDOG_SAMPLE_S:-5}"
-port="${PROXY_WATCHDOG_PORT:-18443}"
+port="${PROXY_WATCHDOG_PORT:?set PROXY_WATCHDOG_PORT to the local entry port to watch}"
 stamp="/run/proxy-watchdog.${unit}.stamp"
 now=$(date +%s)
 

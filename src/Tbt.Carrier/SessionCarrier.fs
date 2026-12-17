@@ -8,45 +8,6 @@ open System.Collections.Concurrent
 open Tbt.Contracts
 open Tbt.Session
 
-/// One session-level member of the client uplink RateGroup. Delivery for rate
-/// samples is arrival evidence (WIN_ACK t_hi / UniqueArrived), not only
-/// cumulative peer_ack: a later-seen step means the bottleneck already carried
-/// those cells even if a hole still sits at the frontier. Inflight stays
-/// custody-based so a hole cannot shrink the 1.25 BDP cap. Not kernel TCP ACK:
-/// the kernel can ACK while the server decoder lags.
-type private SessionRateMember(session: Session, frameOf: unit -> int, uniqueOut: unit -> int64, wireOut: unit -> int64,
-                               bdpOf: unit -> int64) =
-    let mutable lastAck = 0UL
-    let mutable lastSeen = 0UL
-    let mutable lastNs = 0L
-    interface IRateMember with
-        // Unique payload still awaiting custody, not every BOOSTER copy: counting copies
-        // against cwnd left the group unable to send after a repair burst.
-        member _.Inflight =
-            let fl = int64 (frameOf())
-            int (max 0L (uniqueOut() - session.Tx.UniqueAcked * fl))
-        member _.Delivered = session.Tx.UniqueArrived * int64 (frameOf())
-        member _.CopyEstimate = max 0L (wireOut() - uniqueOut())
-        // RateGroup.Service will not take a bw sample while minRTT is unknown.
-        // Karn can skip every seal-to-custody sample when BOOSTERs start before
-        // the first ack (8-path rtt400 sat at the 64-frame startup cap for 40 s
-        // with pace_bw=0). Fall back to SRTT so the group can still estimate.
-        member _.MinRttNs =
-            // One predicate for "a baseline RTT sample exists". The sentinel is
-            // represented exactly once inside TxHalf; asking HasMinRttNs here keeps a
-            // second, drift-prone copy of `<> Int64.MaxValue` out of the carrier. The
-            // production `minrtt_ms=-` incident was this same sentinel written three ways.
-            if session.Tx.HasMinRttNs then session.Tx.MinRttNs else max 1L (int64 session.Tx.SrttNs)
-        member _.LastDeliveredNs =
-            if session.Tx.PeerAck > lastAck || session.Tx.PeerSeenHi > lastSeen then
-                lastAck <- session.Tx.PeerAck
-                lastSeen <- session.Tx.PeerSeenHi
-                lastNs <- session.Clock.NowNs()
-            lastNs
-        /// Summed per-path capacity BDP (bytes) from the carrier's ranking rebuild;
-        /// 0 while --rate-group-bdp-exp is off.
-        member _.BdpBytes = bdpOf()
-
 /// A path change posted to the thread that owns SessionCarrier.paths.
 /// The accept loop joins and replaces paths from its own thread while an async
 /// session enumerates `paths` in Watch/Service; mutating the list from both
@@ -92,12 +53,9 @@ type private HealthClassSnapshot =
 [<Sealed>]
 type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tupleMbit: float,
                     ?rxChannel: RxChannel, ?asyncIo: AsyncPollerGroup, ?gatePass2: int, ?txSlots: int,
-                    ?minActivePaths: int, ?rateGroupBdpExp: bool, ?policedPassthrough: bool) =
+                    ?minActivePaths: int, ?policedPassthrough: bool) =
     let pace = defaultArg uplinkPace false
     let tupleMbit = defaultArg tupleMbit 0.0
-    /// P2 experiment (--rate-group-bdp-exp). Off by default: `Cwnd` then uses the
-    /// pre-experiment formula and `pathBdpSum` stays 0.
-    let bdpExp = defaultArg rateGroupBdpExp false
     /// Experimental (--policed-passthrough). Off by default: the session aggregate window
     /// gates traffic exactly as before. When a per-path policer is inferred, turning this
     /// on lets `groupAllows` bypass the aggregate window for that session (per-path gates
@@ -124,9 +82,6 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// reader can never pair a fresh health array with a stale class array.
     let mutable healthClassSnap: HealthClassSnapshot =
         { Health = Array.Empty(); Classes = Array.Empty() }
-    /// Sum of per-path capacity BDPs (bytes) from the last ranking rebuild: the P2
-    /// experiment's alternative in-flight bound. 0 means no estimate, or the switch is off.
-    let mutable pathBdpSum = 0L
     /// Widen observer: infers whether adding paths raised delivered goodput, so the
     /// expansion gate stops widening on a shared bottleneck and releases on a policer.
     /// Owner-thread only; reads the group's delivered-measured goodput (never inflight).
@@ -162,8 +117,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let mutable sessionKind = PathKind.Unknown
     // Floor of paths kept in the working set so a new tuple can be measured.
     // It is an exploration width, not a promise that each of them gets 1/N of the frames.
-    let defaultMinActivePaths = 16
-    let minActivePaths = max 1 (defaultArg minActivePaths defaultMinActivePaths)
+    let minActivePaths = max 1 (defaultArg minActivePaths SessionCarrierInternals.MinActivePathsCap)
     let mutable activeTarget = minActivePaths
     let mutable lastShrinkCheckNs = 0L
     let mutable overflowInWindow = false
@@ -186,51 +140,6 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// fills behind a slow reader, so read it with `reserve` and the `flow_credit` frontier.
     let pendDiagBuf = System.Text.StringBuilder(128)
     let describeBuf = System.Text.StringBuilder(4096)
-
-    /// The one health source. Every path that owns a kernel socket declares `IPathHealth`;
-    /// the rest (TUN, unit-test stubs) are neutral by definition, so this is one case and a
-    /// fallback rather than a type ladder that has to grow with each new path kind.
-    let healthOf (link: IPath) : PathHealth =
-        match link with
-        | :? IPathHealth as h -> h.Health
-        | _ -> PathHealth.unknown
-
-    let refreshPathHealth (link: IPath) (nowNs: int64) (minIntervalNs: int64) =
-        match link with
-        | :? IPathHealth as h -> h.RefreshHealth(nowNs, minIntervalNs)
-        | _ -> ()
-
-    /// Tier 0 = healthy Open with headroom (or neutral non-kernel path),
-    /// Tier 1 = CWR / SACK Recovery / reordering / queueing: normal on a lossy link,
-    /// Tier 2 = TCP_CA_Loss (a real RTO stall) only.
-    ///
-    /// `TCP_CA_Recovery` (3) and `TCP_CA_CWR` (2) are what Linux does continuously at 24 %
-    /// packet loss while still carrying line rate. Treating them as sick put nearly every
-    /// socket of the live 24 %-loss link into Tier 2, so the write loop skipped them all,
-    /// output froze for seconds and `hskip` reached 28 million. Only a socket stuck in
-    /// `TCP_CA_Loss` (4) is genuinely not moving right now.
-    let healthTier (h: PathHealth) =
-        if not h.Valid then 0
-        // A path retransmitting more than it delivers is not "lossy but working": it spends
-        // capacity without carrying payload (live: 1.09 retransmissions per byte sent, 14.3 %
-        // of the queued bytes, cwnd 29, 205 kbit/s). Tier 2 lets the write loop skip it until
-        // the kernel's retransmission count falls back below the line.
-        elif h.CaState >= 4uy || h.RetransRate > 0.5 then 2
-        elif h.CaState >= 2uy || h.Lost > 0u then 1
-        elif h.CaState = 0uy && h.Retrans = 0u && h.RetransRate < 0.15
-             && (h.CwndBytes = 0u || h.UnackedBytes < (h.CwndBytes * 9u) / 10u)
-             && PathHealth.rttNearFloor h then 0
-        else 1
-
-    let healthRank (h: PathHealth) =
-        if not h.Valid then 0L
-        else
-            let lossPenalty = int64 (h.RetransRate * 10000.0) * 1_000_000L
-            let rttTerm = int64 h.RttUs
-            // Stale rate evidence earns no ranking bonus: a path that was once fast
-            // but stopped ACKing must not keep winning rank on its history.
-            let rateBonus = if h.RateValid then min 500_000L (h.DeliveryRate / 1000L) else 0L
-            lossPenalty + rttTerm - rateBonus
 
     /// The snapshot the current `rankedOrder` was built from.
     ///
@@ -341,11 +250,6 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 if session.Clock.NowNs() - feedbackWaitNs >= limit then probe <- lastSender
             lastFeedbackCells <- cells
         let sSnap = ResizeArray<struct (System.Net.Sockets.Socket * PathHealth)>(n)
-        // P2 experiment (--rate-group-bdp-exp). With the switch off, pathBdpSum is written as
-        // 0, so `Cwnd` keeps its pre-experiment formula. The freshness window and the per-path
-        // sum live in SessionCarrierInternals so they are unit-testable without a live carrier;
-        // the sum reads the published snapshot, so it allocates nothing, and with bdpExp off it
-        // is not even called.
         for i in 0 .. n - 1 do
             let p = live.[i]
             let h = healthOf p
@@ -362,11 +266,6 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             | :? PathLink as l -> sSnap.Add(struct (l.Socket, h))
             | :? AsyncPathLink as l -> sSnap.Add(struct (l.Socket, h))
             | _ -> ()
-        pathBdpSum <-
-            if bdpExp then
-                SessionCarrierInternals.freshBdpSumFromSnap
-                    (session.Clock.NowNs()) (SessionCarrierInternals.freshnessWindowNs n) pSnap
-            else 0L
         if n > 1 then
             System.Array.Sort(keys, System.Comparison(fun (struct (ta, ra, ia)) (struct (tb, rb, ib)) ->
                 let c1 = compare ta tb
@@ -522,10 +421,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// First successfully rendered DATA/initial PARITY bytes on charged submissions.
     /// Repeated DATA and BOOSTER copies remain in wireOut, not uniqueOut.
     let mutable uniqueOut = 0L
-    let group = RateGroup(session.Clock, rateGroupBdpExp = bdpExp)
+    let group = RateGroup(session.Clock)
     let member' =
-        SessionRateMember(session, (fun () -> session.FrameLength), (fun () -> uniqueOut), (fun () -> wireOut),
-                          (fun () -> pathBdpSum))
+        SessionRateMember(session, (fun () -> session.FrameLength), (fun () -> uniqueOut), (fun () -> wireOut))
     let mutable lastWidenSeq = -1L
     /// Feed the widen observer at most once per closed sample and advance its reopen
     /// clock. Owner thread only; one int64 compare per service round, no allocation.
@@ -554,7 +452,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     ///
     /// `ConcurrentDictionary`, not `Dictionary`: a path can be removed from the accept thread.
     /// With the async IO group the removal runs through `ApplyPathOps` on the owning thread, but
-    /// with `TBT_ASYNC_MODE=0` the carrier is inline (`pathOpsInline = io.IsNone`) and `AddPath` /
+    /// with `TBTUN_ASYNC_MODE=0` the carrier is inline (`pathOpsInline = io.IsNone`) and `AddPath` /
     /// `RemovePath` execute on the thread that accepted the connection. A plain `Dictionary`
     /// mutated there while `writeBatch` reads it is undefined behaviour — a lost entry at best,
     /// an unbounded probe loop at worst. Reads stay allocation-free either way.
@@ -745,13 +643,6 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let backlog = session.Tx.Queued
         for link in paths do link.Backlog <- backlog
         backlog
-
-    // Calculate credits outside the batch loop so the compiler does not need to
-    // infer these helpers inside the scheduler's large control-flow expression.
-    let effectiveDeliveryRate (h: PathHealth) : int64 =
-        if h.Valid && h.RateValid && h.DeliveryRate > 0L then
-            int64 (float h.DeliveryRate * (1.0 - min 1.0 h.RetransRate))
-        else 0L
 
     let ensureCredit (link: IPath) (rankPos: int) : int64 =
         if not batchCreditLoaded.[rankPos] then
@@ -1686,32 +1577,7 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
         let creditDiag = creditDiagBuf.Clear()
         let peerDiag = peerDiagBuf.Clear()
         let pendDiag = pendDiagBuf.Clear()
-        let mutable shown = 0
-        let mutable fs = 0
-        while fs < 256 && shown < 4 do
-            let f = session.Flows.[fs]
-            if f.Active then
-                if creditDiag.Length > 0 then creditDiag.AppendValue(' ') |> ignore
-                creditDiag.AppendValue(fs).AppendValue(':').AppendValue(f.Gen).AppendValue(':')
-                    .AppendValue(f.TxOffset).AppendValue('/').AppendValue(f.TxLimit).AppendValue(':')
-                    .AppendValue(f.RxDelivered).AppendValue('/').AppendValue(f.Reserve.Count) |> ignore
-                if peerDiag.Length > 0 then peerDiag.AppendValue(' ') |> ignore
-                // `TxDeliveredReported` is the peer's rx CUSTODY frontier as last reported, so it
-                // lags by one FLOW_STATE page and is not its read position. `ageMs` is a LOCAL
-                // age of that acceptance (needs no clock agreement with the peer); `-` means no
-                // report has been accepted for this generation yet. stale/foreign/regr are
-                // cumulative counters, so read their deltas between stats lines.
-                peerDiag.AppendValue(fs).AppendValue(':').AppendValue(f.Gen).AppendValue(':')
-                    .AppendValue(f.TxDeliveredReported).AppendValue(':')
-                    .AppendValue(if f.TxReportNs > 0L then (now - f.TxReportNs) / 1_000_000L else -1L).AppendValue(':')
-                    .AppendValue(f.TxReportsStale).AppendValue('/').AppendValue(f.TxReportsForeign).AppendValue('/')
-                    .AppendValue(f.TxDeliveredRegressions) |> ignore
-                if pendDiag.Length > 0 then pendDiag.AppendValue(' ') |> ignore
-                let head = f.PendingHeadOffset
-                pendDiag.AppendValue(fs).AppendValue(':').AppendValue(f.Gen).AppendValue(':').AppendValue(f.Pending.Count).AppendValue(':')
-                    .AppendValue(if head = System.UInt64.MaxValue then -1L else int64 head) |> ignore
-                shown <- shown + 1
-            fs <- fs + 1
+        CarrierDescribe.appendFlowDiagnostics session now creditDiag peerDiag pendDiag
         let ackRate =
             if kernel.Count = 0 || not ackKnown || statsAck < 0L || consAck < statsAck
                || pathVersion <> statsPathVersion || now <= statsNs then "-"
@@ -1869,22 +1735,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
               .AppendValue(" pace_repair_kib=").AppendValue(group.RepairBytes / 1024L) |> ignore
         // Widen classification: whether adding paths raised delivered goodput. Testbed
         // readouts; always present so a bed can falsify the verdict without a new logger.
-        let classStr =
-            match sessionKind with
-            | PathKind.Physical -> "Physical"
-            | PathKind.Policed -> "Policed"
-            | PathKind.Mixed -> "Mixed"
-            | _ -> "Unknown"
-        let hintStr =
-            match widenObserver.Hint with
-            | None -> "none"
-            | Some true -> "true"
-            | Some false -> "false"
-        let evStr =
-            match widenObserver.Evidence with
-            | WidenEvidence.Inconclusive -> "Inconclusive"
-            | WidenEvidence.Raised -> "Raised"
-            | WidenEvidence.Stalled -> "Stalled"
+        let classStr = CarrierDescribe.sessionKindText sessionKind
+        let hintStr = CarrierDescribe.hintText widenObserver.Hint
+        let evStr = CarrierDescribe.evidenceText widenObserver.Evidence
         sb.AppendValue(" class=").AppendValue(classStr)
           .AppendValue(" hint=").AppendValue(hintStr)
           .AppendValue(" ev=").AppendValue(evStr)

@@ -377,3 +377,271 @@ let ``server exits promptly on SIGTERM and logs graceful shutdown`` () =
                 try p.Kill(true) with _ -> ()
                 p.WaitForExit(2000) |> ignore
         )
+
+// ---- 0.3.0 maturation contract: version provenance, config/profile/check, drain bounds, stats schema ----
+
+let private validPskContent = String.replicate 32 "ab"
+
+let private withTempFile (name: string) (content: string) (f: string -> 'T) =
+    let dir = tempDir ()
+    let path = System.IO.Path.Combine(dir, name)
+    System.IO.File.WriteAllText(path, content)
+    try f path
+    finally System.IO.Directory.Delete(dir, true)
+
+let private clientMainArgs (pskPath: string) (port: int) (extra: string[]) =
+    Array.append
+        [| "client"; "--server"; "127.0.0.1:9"; "--listen"; sprintf "127.0.0.1:%d" port; "--psk-file"; pskPath |]
+        extra
+
+let private serverMainArgs (pskPath: string) (port: int) (extra: string[]) =
+    Array.append
+        [| "server"; "--target"; "127.0.0.1:9"; "--psk-file"; pskPath; "--listen"; sprintf "127.0.0.1:%d" port |]
+        extra
+
+let private clientCheckChildArgs (pskPath: string) (port: int) (extra: string list) =
+    [ "client"; "--server"; "127.0.0.1:9"; "--listen"; sprintf "127.0.0.1:%d" port; "--psk-file"; pskPath; "--check" ]
+    @ extra
+
+[<Fact>]
+let ``versionLine carries the baked SemVer plus source revision`` () =
+    let line = versionLine ()
+    Assert.True(line.StartsWith "tbtun 0.3.0+", "versionLine lost its SemVer+sha shape: " + line)
+    Assert.DoesNotContain("0.0.0.0", line)
+    Assert.Equal(0, Tbt.Cli.Program.main [| "--version" |])
+
+[<Fact>]
+let ``unknown and removed K3 options are usage errors on both roles`` () =
+    withPsk validPskContent (fun pskPath ->
+        let port = freeLoopbackPort ()
+        Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--bogus-unknown-flag"; "1" |]))
+        Assert.Equal(2, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--bogus-unknown-flag"; "1" |]))
+        // DECISIONS K3: --rate-group-bdp-exp was permanently rejected and removed in 0.3.0.
+        Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--rate-group-bdp-exp"; "1" |]))
+        Assert.Equal(2, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--rate-group-bdp-exp"; "1" |])))
+
+[<Fact>]
+let ``check mode validates profiles without binding the listen port`` () =
+    withPsk validPskContent (fun pskPath ->
+        for profile in [ "production"; "low-mem" ] do
+            let port = freeLoopbackPort ()
+            Assert.Equal(0, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--profile"; profile; "--check" |]))
+            // --check must not have bound (or left bound) the listen endpoint.
+            use probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+            probe.Bind(IPEndPoint(IPAddress.Loopback, port))
+        let port = freeLoopbackPort ()
+        Assert.Equal(0, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--profile"; "production"; "--check" |]))
+        use probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        probe.Bind(IPEndPoint(IPAddress.Loopback, port)))
+
+[<Fact>]
+let ``unknown profiles and missing or nested config files are usage errors`` () =
+    withPsk validPskContent (fun pskPath ->
+        let port = freeLoopbackPort ()
+        Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--profile"; "unknown-prof"; "--check" |]))
+        Assert.Equal(2, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--profile"; "unknown-prof"; "--check" |]))
+        Assert.Equal(2, Tbt.Cli.Program.main [| "client"; "--config"; "/nonexistent/tbt-missing.conf"; "--check" |])
+        // A config file must not point at another config file.
+        withTempFile "nested.conf" "config = other.conf\n" (fun cfg ->
+            Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--config"; cfg; "--check" |])))
+        withTempFile "malformed.conf" "= orphan-value\n" (fun cfg ->
+            Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--config"; cfg; "--check" |]))))
+
+[<Fact>]
+let ``a config file supplies required values including comments blanks and boolean text`` () =
+    withPsk validPskContent (fun pskPath ->
+        let port = freeLoopbackPort ()
+        let content =
+            "# full-line comment\n\nserver = 127.0.0.1:9\nlisten 127.0.0.1:" + string port
+            + "\npsk-file = " + pskPath + "\ncodec = window\ncarrier = kernel\nx25519 = false\n"
+        withTempFile "client.conf" content (fun cfg ->
+            Assert.Equal(0, Tbt.Cli.Program.main [| "client"; "--config"; cfg; "--check" |])))
+
+[<Fact>]
+let ``config file keys are role-validated including boolean-off and wrong-role names`` () =
+    withPsk validPskContent (fun pskPath ->
+        let port = freeLoopbackPort ()
+        // A misspelled key in --config is a usage error on both roles, not silently ignored.
+        withTempFile "bogus.conf" "bogus-unknown-flag = 1\n" (fun cfg ->
+            Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--config"; cfg; "--check" |]))
+            Assert.Equal(2, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--config"; cfg; "--check" |])))
+        // Boolean-off still names the key: removal from the values must not smuggle it past validation.
+        withTempFile "bogus-off.conf" "bogus-unknown-flag = false\n" (fun cfg ->
+            Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--config"; cfg; "--check" |])))
+        // A server-only key named by a client config is rejected for the client role...
+        withTempFile "serverkey.conf" "max-paths = 64\n" (fun cfg ->
+            Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--config"; cfg; "--check" |])))
+        // ...and a client-only key named by a server config is rejected for the server role.
+        withTempFile "clientkey.conf" "paths = 4\n" (fun cfg ->
+            Assert.Equal(2, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--config"; cfg; "--check" |]))))
+
+[<Fact>]
+let ``config precedence is CLI over config over profile over default`` () =
+    withPsk validPskContent (fun pskPath ->
+        let port = freeLoopbackPort ()
+        // Config beats the production profile's 16777216 clamp.
+        withTempFile "clamp.conf" (sprintf "window-clamp = 1111111\n") (fun cfg ->
+            let rc, err = runCliCapturing (clientCheckChildArgs pskPath port [ "--config"; cfg; "--profile"; "production" ])
+            Assert.Equal(0, rc)
+            Assert.Contains("1111111", err)
+            Assert.DoesNotContain("16777216", err)
+            // An explicit CLI value beats the config file.
+            let rc2, err2 =
+                runCliCapturing (clientCheckChildArgs pskPath port [ "--config"; cfg; "--profile"; "production"; "--window-clamp"; "2222222" ])
+            Assert.Equal(0, rc2)
+            Assert.Contains("2222222", err2)
+            Assert.DoesNotContain("1111111", err2))
+        // The profile beats the compiled-in default when neither CLI nor config sets the value.
+        let rc3, err3 = runCliCapturing (clientCheckChildArgs pskPath port [ "--profile"; "low-mem" ])
+        Assert.Equal(0, rc3)
+        Assert.Contains("2097152", err3)
+        Assert.DoesNotContain("600000", err3)
+        // With nothing layered on top, the historical default is what the summary reports.
+        let rc4, err4 = runCliCapturing (clientCheckChildArgs pskPath port [])
+        Assert.Equal(0, rc4)
+        Assert.Contains("600000", err4))
+
+[<Fact>]
+let ``server carrier and listener contradictions exit two instead of an unhandled exception`` () =
+    withPsk validPskContent (fun pskPath ->
+        let port = freeLoopbackPort ()
+        let listenArg = sprintf "127.0.0.1:%d" port
+        // udp + tun were a failwith pair; both must now be the exit-2 usage contract.
+        Assert.Equal(2, Tbt.Cli.Program.main
+            [| "server"; "--target"; "127.0.0.1:9"; "--psk-file"; pskPath
+               "--listen"; listenArg; "--tun"; "tbt0"; "--tun-listen"; listenArg; "--carrier"; "udp" |])
+        Assert.Equal(2, Tbt.Cli.Program.main
+            [| "server"; "--target"; "127.0.0.1:9"; "--psk-file"; pskPath
+               "--listen"; listenArg; "--listen-ports"; "19192"; "--carrier"; "udp" |])
+        Assert.Equal(2, Tbt.Cli.Program.main
+            [| "server"; "--target"; "127.0.0.1:9"; "--psk-file"; pskPath |])
+        Assert.Equal(2, Tbt.Cli.Program.main
+            [| "server"; "--target"; "127.0.0.1:9"; "--psk-file"; pskPath; "--carrier"; "udp" |]))
+
+[<Fact>]
+let ``shutdown drain bounds are enforced before any socket is opened`` () =
+    withPsk validPskContent (fun pskPath ->
+        let port = freeLoopbackPort ()
+        Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--shutdown-drain-ms"; "50"; "--check" |]))
+        Assert.Equal(2, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--shutdown-drain-ms"; "99999"; "--check" |]))
+        Assert.Equal(0, Tbt.Cli.Program.main (clientMainArgs pskPath port [| "--shutdown-drain-ms"; "500"; "--check" |]))
+        Assert.Equal(2, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--shutdown-drain-ms"; "50"; "--check" |]))
+        Assert.Equal(0, Tbt.Cli.Program.main (serverMainArgs pskPath port [| "--shutdown-drain-ms"; "500"; "--check" |])))
+
+[<Fact>]
+let ``role help advertises config profile check and drain without the removed K3 flag`` () =
+    let clientRc, clientErr = runCliCapturing [ "client"; "--help" ]
+    Assert.Equal(0, clientRc)
+    Assert.Contains("--config", clientErr)
+    Assert.Contains("--profile", clientErr)
+    Assert.Contains("--check", clientErr)
+    Assert.Contains("--shutdown-drain-ms", clientErr)
+    Assert.DoesNotContain("--rate-group-bdp-exp", clientErr)
+    let serverRc, serverErr = runCliCapturing [ "server"; "--help" ]
+    Assert.Equal(0, serverRc)
+    Assert.Contains("--config", serverErr)
+    Assert.Contains("--shutdown-drain-ms", serverErr)
+    Assert.DoesNotContain("--rate-group-bdp-exp", serverErr)
+
+[<Fact>]
+let ``stats file emits schema one and the build label with a cleaned tag`` () =
+    let dir = tempDir ()
+    try
+        let path = System.IO.Path.Combine(dir, "stats.jsonl")
+        use sf = new StatsFile(path)
+        sf.WriteLine "client" " session_tag=abc123" "payload \"quoted\" value"
+        sf.WriteLine "server" "plain-tag" "second line"
+        let text = System.IO.File.ReadAllText(path)
+        Assert.Contains("\"schema\":1", text)
+        Assert.Contains("\"build\":\"tbtun 0.3.0+", text)
+        Assert.Contains("\"tag\":\"abc123\"", text)
+        Assert.DoesNotContain("session_tag=", text)
+        Assert.Contains("\"tag\":\"plain-tag\"", text)
+        use doc = System.Text.Json.JsonDocument.Parse(text.Trim().Split('\n').[0])
+        Assert.Equal(1, doc.RootElement.GetProperty("schema").GetInt32())
+        Assert.True(doc.RootElement.GetProperty("build").GetString().StartsWith "tbtun 0.3.0+")
+        Assert.Equal("abc123", doc.RootElement.GetProperty("tag").GetString())
+        Assert.Contains("quoted", doc.RootElement.GetProperty("line").GetString())
+    finally
+        System.IO.Directory.Delete(dir, true)
+
+[<Fact>]
+let ``stats file to an unwritable path disables itself without throwing`` () =
+    let dir = tempDir ()
+    try
+        let path = System.IO.Path.Combine(dir, "no-such-dir", "stats.jsonl")
+        use sf = new StatsFile(path)
+        sf.WriteLine "client" "tag" "must not throw"
+        sf.WriteLine "client" "tag" "second write stays disabled"
+    finally
+        System.IO.Directory.Delete(dir, true)
+
+let private runClientSignal (signal: string) =
+    withPsk validPskContent (fun pskPath ->
+        let dll = cliDll ()
+        let port = freeLoopbackPort ()
+        let clientArgs =
+            [ dll
+              "client"
+              "--server"; "127.0.0.1:9"
+              "--listen"; sprintf "127.0.0.1:%d" port
+              "--psk-file"; pskPath ]
+        // A non-interactive shell runs background jobs with SIGINT (and SIGQUIT)
+        // set to SIG_IGN, and that ignored disposition is inherited across exec.
+        // .NET deliberately preserves an inherited SIG_IGN for SIGINT/SIGQUIT, so
+        // a client started that way never installs its handler and ignores -INT.
+        // The product must not override the inherited disposition (a daemonized
+        // client may rely on it); instead the test resets SIGINT to its default
+        // at the launch boundary, restoring the interactive-terminal semantics
+        // the test means to exercise. SIGTERM is never ignored by shells, so it
+        // needs no reset.
+        let psi =
+            if System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Linux)
+               && System.IO.File.Exists "/usr/bin/env" then
+                let p = ProcessStartInfo "/usr/bin/env"
+                p.ArgumentList.Add "--default-signal=INT"
+                p.ArgumentList.Add "dotnet"
+                for a in clientArgs do p.ArgumentList.Add a
+                p
+            else
+                let p = ProcessStartInfo "dotnet"
+                for a in clientArgs do p.ArgumentList.Add a
+                p
+        psi.UseShellExecute <- false
+        psi.RedirectStandardError <- true
+        psi.RedirectStandardOutput <- true
+        use p = Process.Start psi
+        let lines = ConcurrentQueue<string>()
+        use ready = new ManualResetEventSlim(false)
+        let recordLine (line: string) =
+            if not (isNull line) then
+                lines.Enqueue line
+                if line.Contains "client listening" then ready.Set()
+        p.OutputDataReceived.Add(fun e -> recordLine e.Data)
+        p.ErrorDataReceived.Add(fun e -> recordLine e.Data)
+        p.BeginOutputReadLine()
+        p.BeginErrorReadLine()
+        let logText () = String.concat "\n" (lines.ToArray())
+        try
+            Assert.True(ready.Wait(10_000), "client never printed 'client listening': " + logText ())
+            use killer = Process.Start(ProcessStartInfo("/bin/kill", signal + " " + string p.Id))
+            Assert.True(killer.WaitForExit(5000), "kill did not return")
+            Assert.Equal(0, killer.ExitCode)
+            Assert.True(p.WaitForExit(5000), sprintf "client ignored %s: %s" signal (logText ()))
+            p.WaitForExit() |> ignore
+            Assert.Equal(0, p.ExitCode)
+            logText ()
+        finally
+            if not p.HasExited then
+                try p.Kill(true) with _ -> ()
+                p.WaitForExit(2000) |> ignore)
+
+[<Fact>]
+let ``client exits promptly on SIGTERM in the handshake wait`` () =
+    let text = runClientSignal "-TERM"
+    Assert.Contains("client listening", text)
+
+[<Fact>]
+let ``client exits promptly on SIGINT in the handshake wait`` () =
+    let text = runClientSignal "-INT"
+    Assert.Contains("client listening", text)

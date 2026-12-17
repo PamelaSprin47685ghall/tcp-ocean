@@ -68,6 +68,15 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             | _ -> invalidArg (nameof encoder) "window mode requires IWindowEncoderMeta"
         else None
     let windowRepairs = WindowRepairDispatch(encoder.Capacity)
+    /// Windowed RTT estimation for this direction (SRTT/RTTVAR, the 60 s minimum
+    /// buckets and the carrier baseline); see TxMinRtt.fs. Owner-thread only.
+    let rtt = TxRttTracker()
+    /// Adaptive parity-ratio control for this direction (rho, both erasure
+    /// estimates, the window redundancy law and its diagnostics); see
+    /// TxRhoController.fs. `uniqueAcked`/`sealedCells` stay here and are passed
+    /// into each Adapt round.
+    let rhoCtrl =
+        TxRhoController(rho0, fecAdaptive, windowMode, rhoMax, rhoFloor, rhoGain, fecWindowCells)
     /// Per-step rings. A power of two that covers the encoder window: at the default
     /// 4096-step window this is 4096 slots instead of a fixed 65536, which removed about
     /// 3 MiB of per-session arrays that no window could ever index.
@@ -101,14 +110,13 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// not yet filled, so t_hi is the per-step signal we actually get.
     let mutable peerSeenHi = 0UL
     let mutable grantLimit = 0UL
-    let mutable erasure = 0.05
     let smallParities = Array.init 17 (fun k -> if k = 0 then 0 else SmallStep.parities k 0.05)
     /// The erasure value `smallParities` was last rebuilt from. Comparing a new estimate
     /// against the *previous sample* silenced the rebuild forever: `erasure` moves by at most
     /// `0.45 * smooth` = 0.007 per report, and the threshold was 0.01, so the table never left
     /// its construction value — two parities on a lossless link, none on a 25 %-loss one. A
     /// baseline is the only quantity that can cross the threshold after a slow drift.
-    let mutable smallParitiesErasure = erasure
+    let mutable smallParitiesErasure = rhoCtrl.Erasure
     let mutable cellsSent = 0L
     let mutable windowParityFrames = 0L
     let mutable windowRepairFrames = 0L
@@ -121,174 +129,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     let mutable repairFirstWasDataFirst = 0L
     let mutable parityInitial = 0L
     let repairEmitted: uint16[] = Array.zeroCreate encoder.Capacity
-    /// Adaptive parity ratio (spec 5.7). Each direction owns its TxHalf, so the
-    /// uplink and the downlink estimate their loss from their own NACKs and never
-    /// copy each other's ratio.
-    let mutable rho = rho0
-    // Window-mode hole-driven controller state. NACK bitmaps are exact measurements of
-    // the holes the receiver still has, so rho adapts to keep them rare-but-possible:
-    // too many holes means parity undershoots, zero holes everywhere means overshoot.
-    let mutable wndHoles = 0.0
-    let mutable wndNackReports = 0.0
-    /// The peer's own measurement of this direction's cell loss. `RxHalf` counts
-    /// every missing cell, including those FEC repaired, so this signal is
-    /// unbiased: raising rho does not hide loss from the estimator.
-    let mutable peerErasure = 0.05
+    let mutable uniqueAcked = 0L
+    let mutable sealedCells = 0L
     /// Recent srtt / minRtt ratio, refreshed by `OnPeerErasure`. Above 1.65 the path is
     /// queueing behind its own sends, and that is the spec's congestion signal: the loss is
     /// then ours, so adding parity only feeds the queue that causes it.
     let mutable rttRatio = 1.0
-    let smooth = 1.0 / float (max 1 fecWindowCells)
-    /// First-principles window redundancy law, built once per direction: the physical
-    /// target q/(1-q) + sqrt(q(1-q)/k) plus a bounded hole boost. `CodeK` is the step's
-    /// source-symbol count, which sets the finite-block variance term.
-    let redundancyCfg: RedundancyConfig =
-        { RhoMin = rhoFloor
-          RhoMax = rhoMax
-          RhoFloor = rhoFloor
-          TargetHoles = 1.0
-          CodeK = 16.0
-          Smooth = smooth }
-    let redundancyState = WindowRedundancy.initState rho
-    /// Progress-per-byte efficiency, diagnostic only: custody cells newly acknowledged per
-    /// sealed cell (EWMA 0.25), reported as `Eff`. No control law reads it, so a noisy
-    /// ratio can never hold redundancy hostage.
-    let mutable lastAcked = 0L
-    let mutable lastSealed = 0L
-    let mutable eff = 0.0
-    let mutable uniqueAcked = 0L
-    let mutable sealedCells = 0L
-    /// Sustained-loss baseline, one update per adaptation round (smooth 1/128). The
-    /// instantaneous peer report swings with burstiness; a ceiling must be derived from the
-    /// loss the path actually holds.
-    let mutable lossBase = 0.0
-    // Owner-thread diagnostics. Verdict counters are cumulative in the law's own state and
-    // are never reset by Describe.
-    let mutable rhoRounds = 0L
-    let mutable rhoMean = 0.0
-    let mutable rhoP95 = 0.0
-    let mutable rhoHoles = 0.0
-    let mutable rhoReports = 0.0
-    let mutable rhoFloorSnapshot = 0.0
-    let mutable rhoLimitSnapshot = 0.0
-    let mutable rhoLastBranch = 0
-    let mutable nackPrecise = 0L
-    let mutable nackOther = 0L
-    let mutable nackUnknown = 0L
-
-    /// Track rho = safety * loss / (1 - loss): the parity ratio that covers the
-    /// measured loss, floored so a quiet path still carries protection. Each
-    /// direction owns its TxHalf, so uplink and downlink never copy each other.
-    let adaptRho (mean: float) (burst: float) =
-        // Spec 6.10 gives the peer both the mean and the p95 of its 10 ms window series.
-        // Sizing rho on the mean alone leaves every burst step short of parity, and a step
-        // cannot borrow parity from its neighbours, so blend the two.
-        // Mean-anchored blend. A 0.65 weight on `burst` was over-taxing a lossy link: the peer's
-        // p95 is taken over 10 ms windows, and on a path that queues past the cell deadline that
-        // percentile saturates at 1.0 while the mean is still 0.32 — so `0.65*1.0` alone asked for
-        // rho 0.65, i.e. 40 % of the wire spent on parity that then queues further (live round 5:
-        // rho 0.406, srtt 748-825 ms, probes p50 829 ms on a 16 %-loss link).
-        //
-        // Two guards, both on the consumer side because the percentile itself is spec 6.10 and must
-        // keep reporting the window series unchanged:
-        //   · `burst` is truncated at `mean + 0.25`. A p95 of 1.00 from a two-cell window may add a
-        //     tail allowance, it may not weigh as one full window; the allowance scales with the
-        //     mean, so a genuinely bursty link (mean high) still gets the extra parity.
-        //   · the mean keeps its own weight, so the report that actually tracks the wire rate is
-        //     never diluted below `0.70 * mean`.
-        let tail = min burst (mean + 0.25)
-        let e = max mean (0.70 * mean + 0.30 * tail)
-        // In window mode the pure law owns the erasure EWMA and hands the smoothed value
-        // back, so smoothing it here as well would only halve the response rate.
-        if not (fecAdaptive && windowMode) then
-            peerErasure <- peerErasure + (e - peerErasure) * smooth
-        if fecAdaptive then
-            let target =
-                min rhoMax (max rhoFloor (rhoGain * peerErasure / max 0.05 (1.0 - peerErasure)))
-            // Rise fast enough to cover a loss step within a couple of reports, fall
-            // slowly so one quiet moment cannot strip the protection off a lossy path.
-            // A standing queue (srtt well above minRtt) means the loss is our own, so do not
-            // chase it upward: more parity would add load to the queue that caused it.
-            // Congestion means a standing queue well beyond the loss-driven stall. At 24 %
-            // loss with rho at 0.32 the frontier is still waiting on TCP retransmissions, so
-            // srtt sits near 2x minRtt from loss alone; treating 1.65x as congestion parked
-            // rho at 0.324, gave only 5 parities per 16 sources (54 % first-round decode) and
-            // kept the stall that produced the ratio. 2.0x separates them: loss-driven waiting
-            // stays under it, real queueing does not.
-            // In window mode srtt is inflated by repair round trips, not by queueing: a hole
-            // in a window must wait for parity or a bitmap-NACK retransmission, and that wait
-            // enters the seal-to-ack sample. Reading 2x minRtt as congestion then suppressed
-            // the very parity that would have closed the hole, pinning rho at its floor while
-            // the peer still reported real loss (e2e: rho 0.028 at 5 % loss, 13 Mbit/s against
-            // 176 lossless). Queueing protection stays: the controller still cannot climb past
-            // `target`, and `target` itself is capped by RhoMax.
-            if windowMode then
-                // The whole window control law is one pure function. Its target is the
-                // physics of the erasure the code must cover, its evidence comes from the
-                // peer, and it returns exactly one verdict per round. Progress-per-byte is a
-                // diagnostic only: a noisy ratio must never steer parity.
-                let prod = uniqueAcked - lastAcked
-                let sealedDelta = sealedCells - lastSealed
-                lastAcked <- uniqueAcked
-                lastSealed <- sealedCells
-                if sealedDelta > 0L then
-                    eff <- eff + (float prod / max 1.0 (float sealedDelta) - eff) * 0.25
-                let evidence: RedundancyEvidence =
-                    { PeerMean = mean
-                      PeerBurst = burst
-                      WndHoles = wndHoles
-                      WndNackReports = wndNackReports }
-                let verdict = WindowRedundancy.step redundancyCfg evidence redundancyState
-                rho <- redundancyState.Rho
-                peerErasure <- redundancyState.PeerErasure
-                lossBase <- redundancyState.LossBase
-                rhoLastBranch <-
-                    match verdict with
-                    | HardMax _ -> 1
-                    | FloorViolation _ -> 2
-                    | CeilingViolation _ -> 3
-                    | SelfHarmRollback _ -> 4
-                    | HoleResponse _ -> 5
-                    | IdleDecay _ -> 6
-                    | Hold -> 0
-                rhoRounds <- rhoRounds + 1L
-                rhoMean <- mean
-                rhoP95 <- burst
-                rhoHoles <- wndHoles
-                rhoReports <- wndNackReports
-                rhoFloorSnapshot <- redundancyState.Floor
-                rhoLimitSnapshot <- redundancyState.Limit
-                // Each hole report is one measurement. The accumulators decay whether or not
-                // a verdict acted on them, so stale evidence cannot steer a new traffic
-                // phase; the hole branch additionally halves what it acted on.
-                match verdict with
-                | HoleResponse _ ->
-                    wndHoles <- wndHoles * 0.5
-                    wndNackReports <- wndNackReports * 0.5
-                | _ -> ()
-                wndHoles <- if wndHoles < 0.05 then 0.0 else wndHoles * 0.98
-                wndNackReports <- if wndNackReports < 0.05 then 0.0 else wndNackReports * 0.98
-            else
-                let congested = rttRatio > 2.0
-                // A standing queue alone must never hold redundancy at zero while the peer still
-                // reports real loss and the path is not queued. Cover that erasure first.
-                let neededFloor = min 0.40 target
-                // Congestion (srtt well above minRtt) means the queue is ours. Climbing rho, or
-                // parking it at 0.30, feeds the queue that produced the report (live: 4 220 boosters,
-                // srtt 347 ms on a 115 ms path). Drain toward the floor; do not hold a 30 % tax.
-                if congested && rho > max rhoFloor target + 0.01 then
-                    rho <- max (max rhoFloor target) (rho - 0.04)
-                elif rho < max rhoFloor neededFloor then
-                    rho <- min (max rhoFloor target) (rho + 0.06)
-                elif target > rho + 0.01 then
-                    rho <- min target (rho + 0.08)
-                elif target < rho - 0.01 then
-                    rho <- max target (rho - 0.02)
-        // A reliable TCP carrier hides most loss behind retransmission, so the reported rate
-        // must never be read as pure "wire" truth: cap it where the controller can still
-        // trust it. Above this the parity ratio only adds queueing, which the live run showed
-        // as 0.92 reported loss, rho 0.65 and 400-790 ms SRTT (a self-feeding loop).
-        erasure <- max 1e-4 (min 0.45 peerErasure)
     /// First-copy DATA/PARITY cells per step (not BOOSTERs), still in the window.
     let uniqueCells: int[] = Array.zeroCreate capacity
     // DATA can be selected from either the original queue or a repair fallback.
@@ -373,67 +219,6 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// `InteractiveWaiting` is a queue fact rather than a peek into the bulk head.
     let urgentOverflow = Queue<Candidate>(64)
     let mutable spillPending = false
-    let mutable srttNs = 100_000_000.0
-    /// Jacobson/Karels EWMA of |sample − SRTT|; used with SRTT for the repair deadline.
-    let mutable rttvarNs = 0.0
-    /// Windowed minimum of clean RTT samples: the min of this bucket and minPrevNs.
-    let mutable minCurNs = Int64.MaxValue
-    let mutable minPrevNs = Int64.MaxValue
-    /// Smallest RTT over the LIVE paths, pushed by the carrier each batch from the kernel's
-    /// own per-path minimum (TCP_INFO). The buckets above are an ack-derived refinement and
-    /// can stay unknown for a whole session: repair pollution, a seal stamped before the
-    /// handshake, or a clock-domain skew between `Seal` and `OnPeerAck` each silence them
-    /// silently. Production carried 30 Mbit with `minrtt_ms=-`, which pinned every deadline
-    /// to its floor. The kernel already measures this RTT, so it is the baseline of record.
-    let mutable carrierMinRttNs = Int64.MaxValue
-    /// Single source of truth for "the smallest RTT this direction has evidence for".
-    let baselineMinRttNs () = min (min minCurNs minPrevNs) carrierMinRttNs
-    let mutable minSinceNs = 0L
-    /// Minima of the five 10 s buckets before the current one: minPrevNs is their min,
-    /// so the window is 60 s. It used to be one previous bucket (10-20 s), and that
-    /// window ratcheted on a bulk downlink: samples are seal-to-cumulative-ack, so
-    /// head-of-line waits behind a slow path inflate them; any bucket whose samples
-    /// all sat under 3 x min became the new minimum one rotation later, and an idle gap
-    /// of two buckets reset the minimum to unknown, after which the first (inflated)
-    /// burst sample re-seeded it. Live link: minrtt 310 -> 1499/1646 ms within a few
-    /// minutes while TCP RTT stayed ~330 ms; the 1.05 x minRTT repair wait grew with
-    /// it, holes took seconds to repair, and the credit window stalled behind them.
-    let minOlder: int64[] = Array.create 5 Int64.MaxValue
-    let mutable minOlderAt = 0
-    /// Start a new 10 s bucket. Only buckets that saw samples enter the window, so an
-    /// idle link (whose RTT has not changed) neither forgets the minimum nor lets a few
-    /// burst-start samples replace it: it rises only after five sampled buckets
-    /// (50+ s with samples) all sat above it, e.g. a real route change.
-    let mutable minLastSampleNs = 0L
-    let rotateMin (now: int64) =
-        // Buckets measure time with samples: an idle gap (> 2 s without one) does not
-        // age the window, else each short burst after a pause filled a whole bucket.
-        let gap = now - minLastSampleNs
-        if minLastSampleNs > 0L && gap > 2_000_000_000L then minSinceNs <- minSinceNs + gap
-        minLastSampleNs <- now
-        if now - minSinceNs >= 10_000_000_000L then
-            if minCurNs <> Int64.MaxValue then
-                minOlder.[minOlderAt] <- minCurNs
-                minOlderAt <- (minOlderAt + 1) % minOlder.Length
-                let mutable p = Int64.MaxValue
-                for v in minOlder do p <- min p v
-                minPrevNs <- p
-            minCurNs <- Int64.MaxValue
-            minSinceNs <- now
-    let mutable rttSkipped = 0L
-    /// SRTT estimates the path RTT, so it cannot sit below the smallest RTT
-    /// actually observed. The 100 ms initial value otherwise stayed under a
-    /// first 300 ms sample for many acks (rtt_skipped stays high), and every
-    /// deadline derived from SRTT was short.
-    let clampSrttToObservedMin () =
-        let observed = baselineMinRttNs ()
-        // `SrttNs >= MinRttNs` is a product invariant, not a preference. The first
-        // window used to be exempt so one large sample would not erase the EWMA
-        // smoothing; that exemption let a live 310 ms link report srtt=189 for as
-        // long as the 10 s bucket had not rolled, because the clamp only ran from
-        // the two sampling branches. Clamp whenever an observed minimum exists.
-        if observed <> Int64.MaxValue && srttNs < float observed then
-            srttNs <- float observed
     let mutable repairRepeats = 0L
     /// BOOSTERs sent for a step whose first copy later arrived (ack sooner than minRTT after the repair).
     let mutable spuriousRepairs = 0L
@@ -528,14 +313,14 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // none is ever invalidated by the window continuing to fill. A small step adds
                 // its legacy minimum, which scales naturally with the window position of the
                 // step: a mid-window flush protects only the tail that exists.
-                acc <- acc + float k * rho
+                acc <- acc + float k * rhoCtrl.Rho
                 let share = min 48 (int (floor acc))
                 acc <- acc - float share
                 if small then max share smallParities.[k]
                 else share
-            elif small then max (int (ceil (float k * rho))) smallParities.[k]
+            elif small then max (int (ceil (float k * rhoCtrl.Rho))) smallParities.[k]
             else
-                acc <- acc + float k * rho
+                acc <- acc + float k * rhoCtrl.Rho
                 let m = min 48 (int (floor acc))
                 acc <- acc - float m
                 m
@@ -552,17 +337,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
 
     member _.Direction = dir
     /// Current parity ratio; changes only when `FecAdaptive` is on.
-    member _.Rho = rho
+    member _.Rho = rhoCtrl.Rho
     /// The peer's reported erasure rate of this direction (0..1).
-    member _.CellLoss = peerErasure
-    member _.RhoControl =
-        let branchCounts = Array.copy redundancyState.BranchCounts
-        { Rounds = rhoRounds; Mean = rhoMean; P95 = rhoP95; PeerErasure = peerErasure
-          LossBase = lossBase; Holes = rhoHoles; Reports = rhoReports
-          Floor = rhoFloorSnapshot; Limit = rhoLimitSnapshot; LastBranch = rhoLastBranch
-          BranchCounts = branchCounts
-          PreciseLanes = nackPrecise; OtherLanes = nackOther; UnknownLanes = nackUnknown
-          Eff = eff }
+    member _.CellLoss = rhoCtrl.PeerErasure
+    member _.RhoControl = rhoCtrl.Snapshot()
     member _.SymbolSize = symbolSize
     /// Bytes still sitting in the send queues. Credit grants are not included.
     member _.QueuedBytes =
@@ -639,7 +417,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// Client uplink RateGroup samples use this so pace_bw can track the
     /// bottleneck before cumulative peer_ack catches up.
     member _.UniqueArrived = uniqueArrived
-    member _.Erasure = erasure
+    member _.Erasure = rhoCtrl.Erasure
 
     /// True while a step is half filled. A source then joins that step whatever the three
     /// resources below say, so a refusal mask printed in that state would name a refusal
@@ -763,7 +541,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             if lastRepairNs.[si] = 0L then
                 foundClean <- true
                 sealAt <- sealNs.[int (tSamp % uint64 sealNs.Length)]
-        if not foundClean then rttSkipped <- rttSkipped + 1L
+        if not foundClean then rtt.NoteSkipped()
         else
             let sentAt = firstSendNs.[int (tSamp % uint64 firstSendNs.Length)]
             let sample = now - (if sentAt > 0L then sentAt else sealAt)
@@ -772,34 +550,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // cached-clock artefact, never a path RTT.
                 ()
             else
-                let m = min minCurNs minPrevNs
-                // A step sealed before the handshake finished can be acked tens of seconds
-                // later. That seal-to-ack gap is not a path RTT; taking it as the RFC 6298
-                // seed pinned SRTT and MinRtt at 30 s on the live link and made every
-                // deadline absurd.
-                if m = Int64.MaxValue && sample > 2_000_000_000L then
-                    rttSkipped <- rttSkipped + 1L
-                else
-                    let used = if m = Int64.MaxValue then sample else min sample (3L * m)
-                    // RFC 6298 §2.2: the first clean sample becomes SRTT itself, and half of
-                    // it becomes RTTVAR.
-                    if rttvarNs = 0.0 then
-                        srttNs <- float used
-                        rttvarNs <- float used / 2.0
-                    else
-                        let err = float used - srttNs
-                        rttvarNs <- rttvarNs + (abs err - rttvarNs) / 4.0
-                        srttNs <- srttNs + (float used - srttNs) / 8.0
-                    rotateMin now
-                    if m <> Int64.MaxValue && sample > 3L * m then
-                        // Far above the established minimum: the sender's own queue or a
-                        // stall, not path RTT. Do not raise the windowed minimum, so a
-                        // stretch of queueing samples cannot ratchet it (and the group's
-                        // timers with it).
-                        ()
-                    elif sample < minCurNs then
-                        minCurNs <- sample
-                    clampSrttToObservedMin ()
+                rtt.ObserveCleanSample(now, sample)
 
     /// Authenticated meta from the peer: its custody frontier and grant (spec 6.9.2, 6.9.3).
     /// ack beyond our head is invalid and changes nothing.
@@ -827,7 +578,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 if newRepair then
                     // A BOOSTER cannot complete a minRTT after it was sent: an earlier
                     // ack is the original first copy arriving — the repair was spurious.
-                    let minRtt = baselineMinRttNs ()
+                    let minRtt = rtt.BaselineMinRttNs()
                     let mutable tSp = peerAck
                     while tSp < ack do
                         let bi = int (tSp % uint64 boostSentNs.Length)
@@ -841,7 +592,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 this.SampleKarnRtt(now, ack)
                 peerAck <- ack
                 if ack > 0UL then peerSeenHi <- max peerSeenHi (ack - 1UL)
-                clampSrttToObservedMin ()
+                rtt.ClampSrttToObservedMin()
                 refreshUniqueArrived ()
                 if windowMode then
                     windowRepairs.AdvanceAck ack |> ignore
@@ -862,10 +613,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         let burst = float (defaultArg q95 q16) / 65536.0
         // Refresh the queueing ratio the rho controller reads: a real minRtt sample and a
         // srtt above it mean this direction is queueing behind its own sends.
-        let minRtt = baselineMinRttNs ()
+        let minRtt = rtt.BaselineMinRttNs()
         if minRtt <> Int64.MaxValue && minRtt > 0L then
-            rttRatio <- srttNs / float minRtt
-        adaptRho mean burst
+            rttRatio <- rtt.SrttRaw / float minRtt
+        rhoCtrl.Adapt(mean, burst, rttRatio, uniqueAcked, sealedCells)
+        let erasure = rhoCtrl.Erasure
         // Rebuild against the last value the table was built from, not against this report's
         // previous sample. Also rebuild across the 0.001 zero-loss boundary where k=1 drops
         // from 1 parity to 0.
@@ -877,14 +629,13 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member _.SrttNs =
         // Last line of defence: the invariant must hold for every reader, even
         // on an ack path that produced no new sample (idle downlink).
-        let observed = baselineMinRttNs ()
-        if observed <> Int64.MaxValue && srttNs < float observed then float observed else srttNs
+        rtt.SrttNsClamped
     /// Smallest RTT this direction has evidence for (Int64.MaxValue before any sample).
-    member _.MinRttNs = baselineMinRttNs ()
+    member _.MinRttNs = rtt.BaselineMinRttNs()
     /// True when a baseline RTT sample exists; `MinRttNs` is Int64.MaxValue until then.
-    member _.HasMinRttNs = baselineMinRttNs () <> Int64.MaxValue
+    member _.HasMinRttNs = rtt.BaselineMinRttNs() <> Int64.MaxValue
     /// RTT samples skipped by the Karn rule.
-    member _.RttSkipped = rttSkipped
+    member _.RttSkipped = rtt.RttSkipped
     /// Times a step was repaired again after its last-repair wait ran out.
     member _.RepairRepeats = repairRepeats
     /// Wait between repair rounds. Flag off: main's 1.05 × path minRTT (else 1.05 × SRTT).
@@ -894,18 +645,18 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     /// of the two deadline sites — tail deadline and window-repair cooldown — from SRTT to
     /// 1.25 × minRTT, so an inflated SRTT cannot stretch the repair clock.
     member _.RepairWaitNs =
-        let m = baselineMinRttNs ()
-        if m = Int64.MaxValue then 1.05 * srttNs
+        let m = rtt.BaselineMinRttNs()
+        if m = Int64.MaxValue then 1.05 * rtt.SrttRaw
         elif not newRepair then 1.05 * float m
         else
-            let wait = max srttNs (float m) + 4.0 * rttvarNs
+            let wait = max rtt.SrttRaw (float m) + 4.0 * rtt.RttVarNs
             min (max wait (1.25 * float m)) (4.0 * float m)
     member _.NewRepair
         with get () = newRepair
         and set v = newRepair <- v
     /// RACK reorder window: minRTT/4, growing toward minRTT as repairs prove spurious.
     member _.ReoWndNs =
-        let m = min minCurNs minPrevNs
+        let m = rtt.AckMinNs
         if m = Int64.MaxValue then 0L
         else min m (m / 4L + reoExtraNs)
     member _.PeerSeenHi = peerSeenHi
@@ -914,7 +665,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         and set v = evidenceRepair <- v
     member _.BoostersSent = boostersSent
     member _.SpuriousRepairs = spuriousRepairs
-    member _.RttVarNs = rttvarNs
+    member _.RttVarNs = rtt.RttVarNs
 
     /// WIN_ACK t_hi: the peer has seen a cell of this step (or below). Cumulative
     /// peer_ack alone cannot show that a later step arrived while a hole sits
@@ -973,7 +724,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // The step's carrying path sets its arrival budget when known; the session
                 // minimum is only a fallback for a copy that left before any sample.
                 let r = firstSendRttNs.[si]
-                if r > 0L then r else baselineMinRttNs ()
+                if r > 0L then r else rtt.BaselineMinRttNs()
             let sentAt = firstSendNs.[si]
             let reference = if sentAt > 0L then sentAt else sealNs.[si]
             let waited =
@@ -1026,7 +777,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // The step's carrying path sets its arrival budget when known; the session
                 // minimum is only a fallback for a copy that left before any sample.
                 let r = firstSendRttNs.[si]
-                if r > 0L then r else baselineMinRttNs ()
+                if r > 0L then r else rtt.BaselineMinRttNs()
             let sentAt = firstSendNs.[si]
             let reference = if sentAt > 0L then sentAt else sealNs.[si]
             // The wait must cover the SLOWEST healthy copy, not the fastest. A step's copy
@@ -1038,8 +789,8 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             // slack to at least two RTTVAR so the tail of the arrival distribution is inside
             // the wait. `ReoWndNs` itself is untouched: `DueAt`, `StepDue` and the session
             // timers read it, and it is their contract, not this shortcut's.
-            let baseRtt = if minRtt = Int64.MaxValue then Int64.MaxValue else max minRtt (int64 srttNs)
-            let reoSlack = max this.ReoWndNs (int64 (2.0 * rttvarNs))
+            let baseRtt = if minRtt = Int64.MaxValue then Int64.MaxValue else max minRtt (int64 rtt.SrttRaw)
+            let reoSlack = max this.ReoWndNs (int64 (2.0 * rtt.RttVarNs))
             let waited =
                 baseRtt <> Int64.MaxValue
                 && reference > 0L
@@ -1105,7 +856,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             // not late because a 400 ms peer step was acknowledged. The tail branch keeps
             // sealNs + RepairWait, which is path-independent by construction.
             let r = firstSendRttNs.[si]
-            if r > 0L then r else baselineMinRttNs ()
+            if r > 0L then r else rtt.BaselineMinRttNs()
         let tail = int64 this.RepairWaitNs
         let later = peerSeenHi
         let first =
@@ -1123,7 +874,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member private this.StepDue(t: uint64, now: int64) =
         let si = int (t % uint64 sealNs.Length)
         let sealAt = sealNs.[si]
-        let minRtt = baselineMinRttNs ()
+        let minRtt = rtt.BaselineMinRttNs()
         minRtt <> Int64.MaxValue && t >= peerAck && t < encoder.Head && encoder.StepUsed t > 0
         && sealAt > 0L && now >= this.DueAt t
 
@@ -1155,7 +906,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
             // 40 s, ~700/s, which queued the link behind itself and pushed the estimate even
             // higher). Cap the divisor at 0.45, cap the burst at 12, and fill the 256 seeds
             // exactly instead of skipping the remainder.
-            let divisor = 1.0 - min 0.45 erasure
+            let divisor = 1.0 - min 0.45 rhoCtrl.Erasure
             let want = min 12 (max (deficit + 1) (int (ceil (float (deficit + 2) / divisor))))
             let seedsLeft = max 0 (256 - repairCount.[si])
             let n = min room (min want seedsLeft)
@@ -1180,7 +931,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
 
     /// Pop every step whose deadline has passed; O(due this call).
     member private this.DrainDueRepairs() =
-        let minRtt = baselineMinRttNs ()
+        let minRtt = rtt.BaselineMinRttNs()
         if minRtt = Int64.MaxValue then ()
         else
             let now = clock.FreshNs()
@@ -1255,13 +1006,9 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // the conservative unknown-length accounting.
                         if precise && lane <> 0xFFFF then
                             if mask <> 0us then
-                                nackPrecise <- nackPrecise + 1L
-                                wndHoles <- wndHoles + float (System.Numerics.BitOperations.PopCount(uint32 mask))
-                                wndNackReports <- wndNackReports + 1.0
+                                rhoCtrl.NotePreciseHoles(float (System.Numerics.BitOperations.PopCount(uint32 mask)))
                         elif lane <> 0 then
-                            nackOther <- nackOther + 1L
-                            wndHoles <- wndHoles + float (System.Numerics.BitOperations.PopCount(uint32 lane))
-                            wndNackReports <- wndNackReports + 1.0
+                            rhoCtrl.NoteOtherHoles(float (System.Numerics.BitOperations.PopCount(uint32 lane)))
                         else
                             // A step is named only because the peer lacks ranks for it, so a
                             // bitmap-less report still proves a hole. Counting it keeps the
@@ -1269,14 +1016,12 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                             // ignoring those reports left `wndNackReports` at zero, so the only
                             // branch that ever ran was the drift-down and rho parked at its
                             // floor (0.02) on a 5.7 %-loss link.
-                            nackUnknown <- nackUnknown + 1L
-                            wndHoles <- wndHoles + 1.0
-                            wndNackReports <- wndNackReports + 1.0
+                            rhoCtrl.NoteUnknownHole()
                         if mask <> 0us && not (windowRepairs.TryRequest(t, mask)) then
                             invalidOp "window repair capacity invariant violated"
         elif newRepair then
             let span = int (min (uint64 (min span CodeGraph.MaxBoosterSpan)) (encoder.Head - min tLo encoder.Head))
-            let minRtt = baselineMinRttNs ()
+            let minRtt = rtt.BaselineMinRttNs()
             if minRtt = Int64.MaxValue || tLo < peerAck || span < 1 || deficit < 1 then ()
             else
                 let share = max 1 (int (ceil (float deficit / float span)))
@@ -1305,7 +1050,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                     // back to DATA after its seeds are exhausted (spec 5.8 contract).
                     let room = max 0 (repairCapacity - repairs.Count)
                     let per = max 1 (int (ceil (float deficit / float span)))
-                    let want = min 64 (int (ceil (float (per + 2) / (1.0 - min 0.9 erasure))))
+                    let want = min 64 (int (ceil (float (per + 2) / (1.0 - min 0.9 rhoCtrl.Erasure))))
                     let n = min room want
                     if room = 0 || n < 1 then ()
                     else
@@ -1364,11 +1109,11 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                 // 1.25 × minRTT + 2·RTTVAR: on a lossy uplink the measured SRTT inflates with
                 // the queue, and a tail clock that follows it starves the very repair that
                 // would drain the tail.
-                let minRtt = baselineMinRttNs ()
+                let minRtt = rtt.BaselineMinRttNs()
                 let basis =
                     if repairClockMode = RepairClockMode.MinRtt && minRtt <> Int64.MaxValue then
-                        int64 (1.25 * float minRtt) + max 25_000_000L (int64 (2.0 * rttvarNs))
-                    else int64 (1.05 * srttNs)
+                        int64 (1.25 * float minRtt) + max 25_000_000L (int64 (2.0 * rtt.RttVarNs))
+                    else int64 (1.05 * rtt.SrttRaw)
                 let wait = max 200_000_000L (min 8_000_000_000L (max (int64 this.RepairWaitNs) basis))
                 if reference > Int64.MaxValue - wait then Int64.MaxValue else reference + wait
 
@@ -1689,14 +1434,14 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
                         // acknowledgement could return. The cooldown basis follows
                         // `RepairClockMode`: SRTT by default, 1.25 × minRTT under `MinRtt`, with
                         // the 2·RTTVAR allowance shared by both so a retry never precedes a reply.
-                        let rttKnown = baselineMinRttNs () <> Int64.MaxValue
+                        let rttKnown = rtt.BaselineMinRttNs() <> Int64.MaxValue
                         let cooldown =
                             if rttKnown then
-                                let minRtt = baselineMinRttNs ()
+                                let minRtt = rtt.BaselineMinRttNs()
                                 let basis =
                                     if repairClockMode = RepairClockMode.MinRtt then int64 (1.25 * float minRtt)
-                                    else int64 srttNs
-                                max 50_000_000L (min 8_000_000_000L (max wait (basis + max 25_000_000L (int64 (2.0 * rttvarNs)))))
+                                    else int64 rtt.SrttRaw
+                                max 50_000_000L (min 8_000_000_000L (max wait (basis + max 25_000_000L (int64 (2.0 * rtt.RttVarNs)))))
                             else max 200_000_000L wait
                         windowRepairs.Complete(true, now, cooldown) |> ignore
                     elif fromRepairs then repairs.Dequeue() |> ignore
@@ -1827,7 +1572,7 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
         // UInt32.MaxValue for "no minimum RTT sample", and a value taken at face value would
         // pin every repair deadline at its ceiling. Illegal input must not be representable
         // as a baseline.
-        if rttNs > 0L && rttNs <= 60_000_000_000L then carrierMinRttNs <- rttNs
+        rtt.SetCarrierMinRtt(rttNs)
 
     interface ITxHalf with
         member this.Rho = this.Rho

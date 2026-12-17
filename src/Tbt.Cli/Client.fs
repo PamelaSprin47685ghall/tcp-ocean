@@ -93,7 +93,10 @@ let private udpBootstrapAsync (server: IPEndPoint) (boot: byte[]) (ct: Cancellat
 let private runCore (o: Options) =
     // Resolve every option before entering the permanent recovery loop. Usage
     // errors must not be hidden behind a missing peer or retried as network errors.
+    validateClientOptions o
     markFromOptions o
+    let profileName = o.ProfileName
+    let drainMs = shutdownDrainMs o 2000
     let windowMode = windowCodec o
     let asyncMode = AsyncMode.isEnabled ()
     let server = endpoint (o.Text "server")
@@ -129,7 +132,6 @@ let private runCore (o: Options) =
     let backoff = JoinBootstrap.backoffMs rttMs
     let concurrency = JoinBootstrap.clampConcurrency (o.Int("join-concurrency", JoinBootstrap.DefaultConcurrency))
     let pace = o.Int("uplink-pace", 0) <> 0
-    let bdpExp = o.Int("rate-group-bdp-exp", 0) <> 0
     let policedPass = o.Int("policed-passthrough", 0) <> 0
     let tupleMbit = max 0.0 (o.Float("tuple-mbit", 0.0))
     let gatePass2 = max 4096 (o.Int("gate-pass2", SocketTuning.GatePass2Limit))
@@ -152,6 +154,22 @@ let private runCore (o: Options) =
     let noPathExitMs = max 0 (o.Int("no-path-exit-ms", 3000))
     let statsMs = int64 (o.Int("stats-s", 0)) * 1000L
     use statsFile = statsFileFromOptions o
+    let carrierName = if carrierUdp then "udp" else o.TextOr("carrier", "kernel").Trim().ToLowerInvariant()
+    let codecName = if windowMode then "window" else "legacy"
+    let startupSummary =
+        "startup check=" + (if o.Has "check" then "ok" else "run")
+        + " version=" + versionLine ()
+        + " role=client"
+        + " profile=" + profileName
+        + " carrier=" + carrierName
+        + " codec=" + codecName
+        + " async=" + (if asyncMode then "on" else "off")
+        + " window_clamp=" + string windowClamp
+        + " drain_ms=" + string drainMs
+        + " paths=" + string pathCount
+        + " psks=" + string psks.Length
+    if o.Has "check" then raise (CheckPassed startupSummary)
+    log startupSummary
 
     // No accept while bootstrapping or pathless. The bounded kernel backlog
     // provides backpressure without creating flows in a dying session.
@@ -229,7 +247,7 @@ let private runCore (o: Options) =
         let carrier = SessionCarrier(session, bridge, uplinkPace=pace, tupleMbit=(if pace then tupleMbit else 0.0),
                                      ?rxChannel=rxChannel, ?asyncIo=group, gatePass2=gatePass2,
                                      txSlots=txSlots, minActivePaths=requestedMin,
-                                     rateGroupBdpExp=bdpExp, policedPassthrough=policedPass)
+                                     policedPassthrough=policedPass)
         let coordinator =
             match group, rxChannel with
             | Some io, Some rx -> Some (AsyncSessionCoordinator.createWith carrier clock io rx)
@@ -327,7 +345,7 @@ let private runCore (o: Options) =
                     | SessionClosing -> retire "peer-closed"
         let closeJoins () =
             joinStop.Cancel()
-            Task.WaitAll publishers
+            Task.WaitAll(publishers, drainMs) |> ignore
             drainEvents ()
 
         let mutable lastReadBytes = bridge.ReadBytes
@@ -462,7 +480,7 @@ let private runCore (o: Options) =
             try
                 c.Start()
                 if WaitHandle.WaitAny([| c.Stopped.WaitHandle; stopToken.WaitHandle |]) = 1 then
-                    c.Stopped.Wait(2000) |> ignore
+                    c.Stopped.Wait(drainMs) |> ignore
             finally
                 c.Stop()
                 if c.Stopped.IsSet then c.Stopped.Dispose()
@@ -475,7 +493,7 @@ let private runCore (o: Options) =
                     carrier.Watch pl
                     beforeWait pl
                     let now = Environment.TickCount64
-                    if stopToken.IsCancellationRequested && stopBy = Int64.MaxValue then stopBy <- now + 2000L
+                    if stopToken.IsCancellationRequested && stopBy = Int64.MaxValue then stopBy <- now + int64 drainMs
                     let mutable waitMs = if carrier.PathCount = 0 then 200 else carrier.WaitMs()
                     if intervalMs > 0 then waitMs <- min waitMs intervalMs
                     if statsMs > 0L then waitMs <- int (min (int64 waitMs) (max 0L (lastStats + statsMs - now)))
@@ -521,6 +539,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun client --server HOST:PORT --listen ADDR:PORT --psk-file FILE [--carrier kernel|udp] [--paths 4] [--server-ports PORTS] [--min-active-paths min(paths,16)] [--window 1024] [--join-concurrency 32] [--no-path-cap-s 90 (0 unlimited)] [--no-path-exit-ms 3000 (no live flows)] [--path-refresh-s 60] [--path-rotate-s SECONDS (explicit age rotation; <=0 disables)] [--path-refresh-mode degraded|blind] [--stats-s 0] [--stats-file PATH]"
+        Console.Error.WriteLine usageText
         0
     else runCore o

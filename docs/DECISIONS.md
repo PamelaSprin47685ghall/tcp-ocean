@@ -311,6 +311,8 @@ spread 可能包含 drain 和调度延迟，不能视为纯路径传播时延差
 
 组 cwnd 取 `max(baseBdp, g×ΣpathBdp)` 只能放大、不能收紧，同构路径下为恒等式（实测 −0.3%）。Σ 的准入要求 `RateValid`（非 app-limited），恰好排除最快的路径，与设计意图相反。组 cwnd 与 `pathBdpSum` 无可观测 stat，任何差异不可归因。故保持默认关闭，不在任何床上重跑，除非先补可观测性并修准入语义。
 
+**实施注记（0.3.0）**：`--rate-group-bdp-exp` 开关已在 0.3.0 彻底移除，CLI/Carrier/RateGroup/Accounting 全链路代码一并删除（K3 裁决理由保留于本条存档）；未知该开关名现在按未知参数拒绝（退出码 2）。
+
 ## K4 16 MiB 单会话内存目标在当前几何下不可达
 
 会话峰值约 24.6 MiB = 上行驻留 `(maxWindows+poolWindows)×64×symbolSize` + 下行解码器 `maxWindows×64×symbolSize` + 空闲解码器 reserve。满足 16 MiB 需要 `capacitySteps×symbolSize ≤ 512 KiB`，而生产几何为 512×1448 ≈ 724 KiB，超出约 45%。这是容量换内存的产品取舍（降低 capacitySteps 直接缩小源窗口与可承载 BDP，与速度目标冲突），不是簿记问题；只能作为显式配置层级并附速度/内存曲线证据，不得作为隐式上限。空闲解码器 reserve 已由“按类型回收”改为 8 个矩阵种子（约 757 KiB），热路径不产生新分配；`ReservedBytes` 仍是配置预分配额度，`IdleReservedCount` 是实时持有量。
@@ -463,3 +465,13 @@ goodput 反降 16%。`fa59e62` 的加速衰减恰好做到了这个效果，只�
 `NewRepair` 默认关闭（`--new-repair 0`）的冻结依据是仓库准则：替代状态机须有机制说明、单测及有效矩阵支持才切换。它冻结的对象是修复调度器选择——main 的 span `OnNack` + 1.05 × minRTT 等待 + Karn（flag 关）对 opt-in 的 per-step / evidence / tail-timer 调度器（flag 开）。
 
 正交性：window 模式由 `useWindowCodec`（`--codec window`）决定，与 `newRepair` 是不同开关。window 修复走 `windowRepairs` / `WindowRepairDispatch`，不读 `newRepair`；legacy `repairs` / BOOSTER 形状走 `newRepair` 的调度器。W1 在 windowMode 分支内新增 bitmap 触发路径，不复制、不修改 `newRepair` 的调度语义，故不违反该冻结。反之，把 W1 实现成“打开 newRepair”是错误读法：`evidenceRepair` 仅在 `newRepair` 开启且 server 侧生效，且其 BOOSTER 形状在 window codec 下不可渲染。
+
+## O1 成熟化运维与发布契约（0.3.0）
+
+状态：0.3.0 成熟化基线确立。本条只记录运维与发布契约，不改变线格式、协商语义与既有退出码契约。
+
+- **版本溯源（零反射）**：根目录 `VERSION` 为唯一版本源；构建期由 MSBuild 生成 `BuildVersion.Full` 字面量（`tbtun <SemVer>+<git-sha>[.dirty]`），`--version` 直接输出该字面量，禁止用程序集属性反射定位版本（NativeAOT trim 敏感）。无 git 或浅克隆场景回退 `unknown`，CI 须 `fetch-depth: 0`。
+- **配置优先级与严格校验**：生效配置优先级为 `CLI 显式参数 > --config 文件 > --profile 预设 > 代码默认值`。`--config` 支持 `key = value` / `key value`、`#` 注释与布尔值 `true/false/1/0`，不支持嵌套 `config`；`--profile` 仅 `default|production|low-mem`（`production` 固化 kernel + window + 16 MiB clamp 的生产形状，`low-mem` 为 K4 的显式低内存档位）。角色级未知参数（含拼错与已移除开关）一律按用法错误拒绝（退出码 2、单行无堆栈）。`--check` 完成全部校验后打印一行摘要并退出 0，不绑端口、不启动运行态。
+- **优雅退出**：`--shutdown-drain-ms`（100..60000；服务端默认 5000、客户端默认 2000）统一有界排空时长，替代硬编码；客户端退出发布者等待有界化，禁止无界挂死。
+- **可观测契约**：`--stats-file` JSONL 自 0.3.0（schema=1）每行含 `schema`、`build`、`ts`、`role`、`tag`、`line`；只能增量追加字段，不得改动既有外壳键名与 8 MiB 单代轮转语义。启动保留 `server on` / `client listening` 就绪锚点，并新增一行 `startup` 摘要（版本/role/profile/carrier/codec/window-clamp）。
+- **发布基线**：单一配方 `scripts/publish.sh` 为 README 与 CI 的共同事实源；双架构（linux-x64 / linux-arm64）NativeAOT 产物附 sha256 校验和，tag 发布须校验 tag 与 `VERSION` 一致。生产默认仍为内核 TCP 监听 + window codec + async（K1/M1），改动默认值须同时给出机制说明、单测与官方矩阵有效样本（见 `AGENTS.md`）。

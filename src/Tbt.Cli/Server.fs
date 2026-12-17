@@ -269,7 +269,10 @@ type private Entry(carrier: SessionCarrier, maxPaths: int, admission: JoinAdmiss
     member e.Target = { Carrier = carrier; Admission = admission }
 
 let private runCore (o: Options) =
+    validateServerOptions o
     markFromOptions o
+    let profileName = o.ProfileName
+    let drainMs = shutdownDrainMs o 5000
     let windowMode = windowCodec o
     let asyncMode = AsyncMode.isEnabled ()
     if asyncMode then log "async mode: one poller and one thread per session (TBTUN_ASYNC_MODE)"
@@ -312,9 +315,6 @@ let private runCore (o: Options) =
     // the bottleneck. Direction-neutral: the client has the same switch as
     // --uplink-pace.
     let pace = o.Int("pace", 0) <> 0
-    // Experimental: bound the group's in-flight window by the summed per-path capacity
-    // BDP. Off by default; the client counterpart is --rate-group-bdp-exp.
-    let bdpExp = o.Int("rate-group-bdp-exp", 0) <> 0
     // Experimental: once a per-path policer is inferred, allow past the aggregate window.
     // Off by default; the aggregate window is the only burst-queue limiter across tuples.
     let policedPass = o.Int("policed-passthrough", 0) <> 0
@@ -382,9 +382,30 @@ let private runCore (o: Options) =
     // socket or TUN exists: a rejected flag must not leave a device, a listener, or a
     // second TCP socket behind.
     let isUdp = isUdpCarrier o
-    if isUdp && o.Has "tun" then failwith "--carrier udp and --tun are mutually exclusive"
+    if isUdp && o.Has "tun" then failUsage "--carrier udp and --tun are mutually exclusive"
     if isUdp && o.Has "listen-ports" then
-        failwith "--carrier udp holds one datagram socket; --listen-ports needs the kernel TCP carrier"
+        failUsage "--carrier udp holds one datagram socket; --listen-ports needs the kernel TCP carrier"
+    if isUdp && listenAt.IsNone then failUsage "--carrier udp needs --listen"
+    if not isUdp && listenAt.IsNone && not (o.Has "tun") then
+        failUsage "need --listen or --tun with --tun-listen"
+    if o.Has "tun" && not (o.Has "tun-listen") then failUsage "option --tun-listen is required with --tun"
+    if o.Has "listen-ports" then portList (o.Text "listen-ports") |> ignore
+    let carrierName = o.TextOr("carrier", "kernel").Trim().ToLowerInvariant()
+    let codecName = if windowMode then "window" else "legacy"
+    let startupSummary =
+        "startup check=" + (if o.Has "check" then "ok" else "run")
+        + " version=" + versionLine ()
+        + " role=server"
+        + " profile=" + profileName
+        + " carrier=" + carrierName
+        + " codec=" + codecName
+        + " async=" + (if asyncMode then "on" else "off")
+        + " window_clamp=" + string windowClamp
+        + " drain_ms=" + string drainMs
+        + " max_paths=" + string maxPaths
+        + " psks=" + string psks.Length
+    if o.Has "check" then raise (CheckPassed startupSummary)
+    log startupSummary
     // Kernel TCP listener for paths (the baseline carrier); optional when a TUN is used.
     let listener: Socket | null =
         match listenAt with
@@ -408,7 +429,7 @@ let private runCore (o: Options) =
             let openSnd =
                 if sndBufMode <= 0 then 0 else sndBufMode
             match TunStack.Open(o.Text "tun", at, clock, entropy, maxPaths * 64, windowClamp, qlen, openSnd) with
-            | null -> failwith ("cannot open TUN device " + o.Text "tun")
+            | null -> failUsage ("cannot open TUN device " + o.Text "tun")
             | t ->
                 let qmsg =
                     if qlen <= 0 then "txqueuelen=left-default"
@@ -439,9 +460,9 @@ let private runCore (o: Options) =
                 s.Blocking <- false
                 log ("server on " + at.ToString() + " (UDP carrier) -> " + target.ToString())
                 UdpDemux(s)
-            | ValueNone -> failwith "--carrier udp needs --listen"
+            | ValueNone -> failUsage "--carrier udp needs --listen"
         else null
-    if isNull listener && isNull tun && isNull demux then failwith "need --listen or --tun with --tun-listen"
+    if isNull listener && isNull tun && isNull demux then failUsage "need --listen or --tun with --tun-listen"
     let listenSocks =
         let extras =
             match listenAt with
@@ -544,7 +565,7 @@ let private runCore (o: Options) =
                     maxPaths
             let carrier = SessionCarrier(session, bridge, uplinkPace = pace, ?rxChannel = channel, ?asyncIo = ioGroup,
                                          gatePass2 = gatePass2, txSlots = txSlots,
-                                         minActivePaths = max 1 requestedMin, rateGroupBdpExp = bdpExp,
+                                         minActivePaths = max 1 requestedMin,
                                          policedPassthrough = policedPass)
             carrier.NoPathGraceNs <- noPathGraceNs
             link.PathId <- 0us
@@ -985,7 +1006,7 @@ let private runCore (o: Options) =
         match e.Coordinator with
         | Some co -> co.RequestClose()
         | None -> e.Carrier.Close()
-    let deadline = Environment.TickCount64 + 5_000L
+    let deadline = Environment.TickCount64 + int64 drainMs
     let mutable left = sessions |> Seq.exists (fun e -> e.Coordinator.IsSome && not e.Coordinator.Value.Stopped.IsSet)
     while left && Environment.TickCount64 < deadline do
         Thread.Sleep 20
@@ -1009,6 +1030,6 @@ let private runCore (o: Options) =
 
 let run (o: Options) =
     if o.Has "help" then
-        Console.Error.WriteLine "usage: tbtun server --target HOST:PORT --psk-file FILE [--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT] [--carrier kernel|udp] [--listen-ports PORTS] [--max-paths 64] [--no-path-grace-s 105] [--min-active-paths min(max-paths,16)] [--window 1024] [--cc-nudge-s 0] [--cc-nudge-pick degraded|worst|oldest] [--stats-s 0] [--stats-file PATH]"
+        Console.Error.WriteLine usageText
         0
     else runCore o

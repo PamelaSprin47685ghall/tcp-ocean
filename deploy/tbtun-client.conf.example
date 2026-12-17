@@ -1,0 +1,34 @@
+# TBTun client configuration example (kernel TCP carrier).
+#
+# Copy to /etc/tbtun/client-<name>.conf, replace every placeholder, chmod 600,
+# then validate with:
+#   tbtun client --config /etc/tbtun/client-<name>.conf --check
+#
+# Format: one `key = value` (or `key value`) per line; `#` starts a comment.
+# Precedence: explicit CLI flags > this file > --profile presets > defaults.
+# profile = production enables the production-shaped preset (kernel carrier,
+# window codec, 16 MiB window-clamp, max-paths 64); paths stays explicit
+# below because production units commonly run small bundles (4 or 8).
+
+profile = production
+
+# Required: server endpoint(s), local listen address (the standard local TCP
+# proxy entry the applications connect to), and the shared secret file.
+server = SERVER_HOST:PORT
+listen = 127.0.0.1:PORT
+psk-file = /etc/tbtun/psk.txt
+
+carrier = kernel
+codec = window
+paths = 4
+
+# On hosts where a local TUN-type proxy would capture the carrier sockets,
+# set TBTUN_SO_MARK=0x1 in /etc/tbtun/client-<name>.env (see
+# scripts/fleet/tbt-carrier-bypass.sh) or pass --mark 0x1 here:
+# mark = 0x1
+
+# Optional tuning (defaults shown by --help; only set what a unit needs):
+# window-clamp = 16777216
+# server-ports = PORT,PORT
+# stats-file = /var/log/tbtun/client.jsonl
+# shutdown-drain-ms = 2000

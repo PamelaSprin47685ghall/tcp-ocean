@@ -13,10 +13,10 @@
 #     portable escape for v6)
 #   * this rule table entry, installed at boot by a oneshot unit
 #
-# <pref>: choose one unused by local policy routing, and record it. The
-# default PREF below is only an example.
+# PREF: choose one unused by local policy routing, and record it. It is a
+# required operator input (no committed default): export PREF=<value> first.
 set -euo pipefail
-PREF="${PREF:-8896}"
+[ -n "${PREF:-}" ] || { echo "set PREF to an unused ip-rule preference first" >&2; exit 1; }
 # Optional TUN interface addresses (for documentation only; the rule itself
 # is address-free). Do not commit a site's real addresses.
 TUN_CIDR="${TUN_CIDR:-}"

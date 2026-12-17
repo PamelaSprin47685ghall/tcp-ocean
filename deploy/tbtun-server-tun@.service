@@ -1,0 +1,40 @@
+# TBTun server (TUN carrier) - EXPERIMENTAL testbed only.
+#
+# The production baseline is the kernel TCP listener
+# (deploy/tbtun-server@.service). TUN mode runs a user-side TCP stack on a
+# pre-created tun device and needs CAP_NET_ADMIN; enable it only on an
+# isolated host where the device, routing and coexistence with the host's
+# own services have been verified. Never use it as the production default.
+#
+# Install:
+#   # create the device first, owned by the service user, e.g.:
+#   #   ip tuntap add <tun-device> mode tun user <service-user>
+#   sudo install -m644 deploy/tbtun-server-tun@.service /etc/systemd/system/
+#   sudo install -m600 deploy/tbtun-server.conf.example /etc/tbtun/server-<name>.conf
+#   # set tun / tun-listen / target / psk-file in the .conf, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tbtun-server-tun@<name>.service
+
+[Unit]
+Description=TBTun server (TUN, experimental) - %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tbtun server --config /etc/tbtun/server-%i.conf
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DynamicUser=no
+
+[Install]
+WantedBy=multi-user.target

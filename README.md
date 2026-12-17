@@ -1,7 +1,13 @@
 # TBTun
 
-TBTun v2.2 协议的 F# 实现。规范见 `docs/spec/TBTun-主文档-v2.2.md`（唯一权威来源）。
+TBTun v2.2 协议的 F# 实现。规范见 `docs/spec/TBTun-主文档-v2.2.md`（历史权威来源，原文不改）；
+现行架构裁决见 `docs/DECISIONS.md`。生产现役形态为 **内核 TCP 监听 + `window` codec + 默认 async 模式**：
+客户端以普通 TCP 监听承接本地标准 TCP 字节流，按独立公网五元组拆分到多条内核 TCP 路径，
+服务端转发到本机回环的外部代理后端。TUN 用户态载体与 UDP 载体为实验/阶段门轨道（见 `DECISIONS.md` U1），
+不是生产验收前提。
 公开仓库：[tcp-ocean](https://github.com/PamelaSprin47685ghall/tcp-ocean)。
+当前发布版本见根目录 `VERSION` 与 `CHANGELOG.md`（0.3.0 成熟化基线）；`tbtun --version` 输出
+编译期烘焙的 `tbtun <SemVer>+<git-sha>[.dirty]`，零反射、NativeAOT 兼容。
 
 ## 环境
 
@@ -12,8 +18,12 @@ TBTun v2.2 协议的 F# 实现。规范见 `docs/spec/TBTun-主文档-v2.2.md`�
 
 ```sh
 dotnet build Tbt.slnx -c Release
-dotnet test Tbt.slnx -c Release
+./verify.sh --all
 ```
+
+`./verify.sh --all` 是完整验证入口：按 MSBuild 引用图驱动选择并并行运行全部测试工程
+（含不在解决方案内的 Probe 工程）与离线 Python 守卫，清单单一事实源、不会与 CI 漂移。
+`dotnet test Tbt.slnx -c Release` 仍可用于快速构建检查，但不覆盖 Probe 工程。
 
 测试工程是 xunit.v3 可执行文件，也可直接运行：
 
@@ -44,27 +54,56 @@ python3 tests/e2e/test_measure_segments.py
 | 模块 | 内容 | 规范章节 |
 |---|---|---|
 | `Tbt.Contracts` | 帧布局常量、方向、cell 类型、时钟与熵接口 | 4, 6.2 |
-| `Tbt.Codec` | TBT-SC2：GF(16)/GF(2) 运算、SplitMix64 图、编码器、增量 ML 消元解码器 | 5 |
+| `Tbt.Kernels` | 向量化密码内核：ChaCha、AES 硬件加速、Poly1305、AEGIS-128L（C# 实现，标量回退由运行时能力检测决定） | 6.3–6.5 |
+| `Tbt.Codec` | TBT-SC2：GF(16)/GF(2) 运算、SplitMix64 图、编码器、增量 ML 消元解码器；window 模式滑动窗口编解码 | 5 |
 | `Tbt.Wire` | 帧长与 MSS、序号扩展、源信封、meta、WIN_ACK、CTRL、FLOW_STATE 格式 2 | 4, 6.6–6.12 |
 | `Tbt.Crypto` | ChaCha20 头部保护、重放窗口、cell AEAD、CLIENT_INIT/SERVER_INIT、密钥派生、JOIN/JOIN_ACK2 | 6.3–6.5 |
 | `Tbt.Session` | 会话：流槽与代、发送/接收半边、许可与确认、校验暂存、NACK/BOOSTER/HEARTBEAT、握手、CTRL 可靠日志与 SESSION_CLOSE、入队、就绪集 | 5.7–5.9, 6.5, 6.9–6.11 |
-| `Tbt.Carrier` | 载体：内核 TCP 路径（成帧、NOTSENT 门控）；服务器 TUN + 用户态 TCP（吞洞、借壳下行修复、RACK、RTO 兜底、D-SACK、简化 BBR、速率组）；本地流桥；Linux 默认 epoll（亦可 poll） | 4, 6.8, 7 |
-| `Tbt.Cli` | `tbtun client` / `tbtun server` 命令 | — |
+| `Tbt.Carrier.Core` | 载体共享核心（经链接编译进 `Tbt.Carrier`）：路径、套接字调优、速率组与健康模型的纯核心部分 | 4, 6.8, 7 |
+| `Tbt.Carrier` | 载体：内核 TCP 路径（成帧、NOTSENT 门控，生产主力）；服务器 TUN + 用户态 TCP（吞洞、借壳下行修复、RACK、RTO 兜底、D-SACK、简化 BBR、速率组，实验轨道）；UDP 载体（U1 阶段门实验）；本地流桥；Linux 默认 epoll（亦可 poll）；async 路径与会话协调 | 4, 6.8, 7 |
+| `Tbt.Async` | 全异步运行时：SPSC/MPMC 队列、计算池、异步套接字、per-session coordinator 与 IO 线程池 | — |
+| `Tbt.NativeLib` | 进程内原生库宿主（`tbt.h` C ABI）：供需要 TUN fd 注入等场景的宿主进程嵌入 | 6.5.8, D13 |
+| `Tbt.Cli` | `tbtun client` / `tbtun server` 命令（`--config` / `--profile` / `--check` / `--shutdown-drain-ms`） | — |
 
 热路径（编码、渲染校验、封装、解封）不分配托管内存，由测试检查。
 
 ## 运行
 
+单一发布配方在 `scripts/publish.sh`（README 与 CI 共用，自动生成 sha256 校验和）：
+
 ```sh
-# 服务器（NativeAOT）
-dotnet publish src/Tbt.Cli -c Release -r linux-x64 -o out
-out/tbtun server --listen 0.0.0.0:8443 --target 127.0.0.1:7890 --psk-file psk
-# 或者：服务器在 TUN 上运行用户态 TCP（设备需事先创建并归该用户，例如
-#   ip tuntap add tbt0 mode tun user $USER && ip addr add 10.0.0.1/24 dev tbt0 && ip link set tbt0 up）
-out/tbtun server --tun tbt0 --tun-listen 10.0.0.2:8443 --target 127.0.0.1:7890 --psk-file psk
-# 客户端（JIT）
-dotnet run --project src/Tbt.Cli -c Release -- client --server HOST:8443 --listen 127.0.0.1:1080 --psk-file psk --paths 4
+./scripts/publish.sh cli linux-x64 out        # NativeAOT 服务端/客户端（x64）
+./scripts/publish.sh cli linux-arm64 out      # NativeAOT（arm64，Windows/macOS 用 JIT 形态）
+./scripts/publish.sh cli jit out              # JIT 发布
+./scripts/publish.sh nativelib linux-x64 out  # NativeLib 共享库
+
+out/tbtun --version   # 编译期溯源：tbtun <SemVer>+<git-sha>[.dirty]
 ```
+
+部署推荐走配置文件 + Profile，二者可叠加（优先级：CLI 显式参数 > `--config` 文件 > `--profile` 预设 > 代码默认值）：
+
+```sh
+# 服务端（生产形态：kernel TCP 监听 + window codec）
+out/tbtun server --profile production --config /etc/tbtun/server.conf --check
+out/tbtun server --config /etc/tbtun/server.conf
+# 临时覆盖单个参数（CLI 优先于配置文件与 Profile）
+out/tbtun server --config /etc/tbtun/server.conf --listen 0.0.0.0:PORT --window-clamp 16777216
+
+# 客户端（JIT 或同一二进制均可）
+out/tbtun client --config /etc/tbtun/client.conf --check
+out/tbtun client --config /etc/tbtun/client.conf
+
+# 旧式长参数 ExecStart 仍完全可用（向后兼容），未知或拼错的参数直接报错退出 2
+out/tbtun server --listen 0.0.0.0:PORT --target 127.0.0.1:PORT --psk-file psk --profile production
+```
+
+配置文件格式：`key = value` 或 `key value`，`#` 注释、空行忽略，布尔值支持 `true/false/1/0`。
+示例见 `deploy/tbtun-server.conf.example` 与 `deploy/tbtun-client.conf.example`；
+生产部署模板见 `deploy/tbtun-server@.service`、`deploy/tbtun-client@.service`。
+`--check` 只校验参数与 PSK 文件、不绑定端口、不启动运行态，适合部署前自检。
+`--shutdown-drain-ms`（100..60000）控制 SIGTERM/SIGINT 优雅排空时长（服务端默认 5000，客户端默认 2000）。
+
+实验轨道（非生产验收前提）：服务器 TUN 用户态载体（须预先创建设备并授权）、UDP 载体（见 `DECISIONS.md` U1）。
 
 PSK 文件每行一个 64 位十六进制密钥。客户端入站是普通 TCP 监听（不是 TUN），每个本地连接是一条流；
 服务器把它连到 `--target`。这是规范第 4 章的拓扑：TBTun 承载上层代理的不透明 TCP 流。
@@ -77,7 +116,9 @@ PSK 文件每行一个 64 位十六进制密钥。客户端入站是普通 TCP �
 服务端 `--max-paths` 默认是 64。客户端 `--paths` 若大于该值，实际建立的路径数以协商值为准；
 `tests/e2e/run.sh` 会核对二者一致，多于 64 条路径时需同时设 `MAX_PATHS`。
 
-`--window-clamp`（默认 600000）同时设置客户端路径套接字的 TCP_WINDOW_CLAMP 和 TUN 服务端通告的每路径接收窗口。对照见 `docs/cases/uplink-window.md`。
+`--window-clamp` 同时设置客户端路径套接字的 TCP_WINDOW_CLAMP 和 TUN 服务端通告的每路径接收窗口。
+代码默认 600000；生产形状用 `--profile production`（16777216，即 16 MiB），长 RTT 下的 BDP 依赖此值。
+历史 clamp=600k 语料已被 M1 作废（见 `docs/DECISIONS.md` M1 与 `docs/cases/README.md`），不得再作生产数据引用。对照见 `docs/cases/uplink-window.md`。
 
 ## 端到端测试
 
@@ -111,9 +152,8 @@ p99 只统计收发都落在满载区间内的探测，并给出超时/失败的
 并不是“还差 57 Mbit/s 没找到去处”。自适应 `ρ` 在分支上 0% 丢包大约到 169 Mbit/s，尚未合入。
 完整算术和窗口预算见 `docs/cases/matrix.md`。
 
-下表是 2026-11-12 的早期对照（单向 20 ms，200 Mbit/s，4 条路径，每例 10 s），用来说明 TUN 载体相对内核载体在丢包下的差异。
-最近的吞吐基线是 `2bc2968`（2026-11-15）：20/200 0% 有效 bulk/iperf 仍在约 143 Mbit/s（预算约 98%）；5% 下行约 134–137、上行约 150；
-`PROFILE=rtt400` 的 64 路 down1 有效样本约 137（已消除一度出现的 96–133 爬行）；64 路上行从洞修复前的约 2 Mbit 回到约 93–121。更细的有效样本见 `docs/cases/`。
+下表是 2026-11-12 的早期对照（单向 20 ms，200 Mbit/s，4 条路径，每例 10 s），用来说明 TUN 载体相对内核载体在丢包下的差异，属于历史实验数据（TUN 时代基线），不作当前生产性能证明。
+当前生产形状（kernel 载体 + window codec + 16 MiB window-clamp）的吞吐锚点与终裁见 `docs/DECISIONS.md` M1（matrix-v1，11 格）：如 20 ms/0%/4 路上行约 170、下行约 158 Mbit/s；400 ms/0%/4 路约 155/154 Mbit/s。早期 TUN 时代数字与 clamp=600k 语料已被 M1 作废（见 `docs/cases/README.md`）。更细的有效样本见 `docs/cases/`。
 
 iperf3 经隧道（Mbit/s），普通 TCP 不走隧道作参考：
 
@@ -130,22 +170,25 @@ iperf3 经隧道（Mbit/s），普通 TCP 不走隧道作参考：
 
 ## 当前状态
 
-代码以主线 `571666a` 为基线，含 CTRL 换钥、关路径与 MemoryGovernor / mem_tier；吞吐数据仍来自 `2bc2968`，未当作新代码的测量结果。
-`2bc2968` 的祖先含洞修复 `351943c`：close-reserve、自适应 TUN drain、2 MB sndbuf。当前分支的候选修复仍待官方 A/B。
-与规范的长期偏差见 `docs/DECISIONS.md`。分项进度见 `docs/t9u-status.md` 和 `docs/cases/`。
+代码基线为 0.3.0 成熟化版本（根目录 `VERSION`；`tbtun --version` 输出 SemVer + Git SHA），
+生产现役形态为内核 TCP 监听 + `window` codec + 默认 async 模式（见 `docs/DECISIONS.md` K1、M1 与文末 O1）。
+与规范的长期偏差见 `docs/DECISIONS.md`。分项进度见 `docs/t9u-status.md`，历史实验状态索引见 `docs/cases/README.md`。
+早期基线与 TUN 时代吞吐数字仅作历史记录，不作当前性能证明。
 部署按专用线考虑：上下行可以不对称，也会有多种带宽；速率估计必须按方向（及路径组）分开，不能把上行学到的带宽拷到下行，或反过来。不要为跨流公平或让路做设计。合入默认参数时，bulk/iperf 不得差于当时主线，交互只需可用。
 
 **已实现**
 
 - 上表全部模块；只实现套件 0x02（ChaCha20-Poly1305），握手中只通告这一种。
 - FLOW_STATE 格式 2，每流信用与交付预留；许可按单条报告自己的确认计算（迟到报告不再放大）；会话级信用总承诺不超过 32 MiB 池（全部槽位的 C0，已占用和已承诺都计入，不收回）。
-- 服务器 TUN + 用户态 TCP 载体：吞洞、借壳修复、RACK、与 SACK 无关的 RTO 兜底、合规 D-SACK、每路径接收窗口 600 000 B。
+- 生产主力载体（内核 TCP 监听）：多条独立五元组内核 TCP 承载同一会话，NOTSENT 门控、路径健康与加权调度；窗口 FEC 叠加其上（kernel 载体语义见 `DECISIONS.md` K1/K7）。`--profile production` 固化此形状（16 MiB window-clamp）。
+- 服务器 TUN + 用户态 TCP 载体（实验轨道，非生产主力）：吞洞、借壳修复、RACK、与 SACK 无关的 RTO 兜底、合规 D-SACK；仅在隔离、可控的网元或测试床启用。
 - 速率组：稳态在途上限约 1.25 倍带宽时延积，巡航增益 1.05，修补计入节拍；闲置或方向切换后 app-limited 轮次会清掉过期的满管计数并保持 startup，满管按在途 ≥ 1 BDP 计（不要求 pacer 拒绝）。
 - 会话 SRTT 的 Karn 规则；断网时路径保活（全组停住不当成死路径）。
 - CTRL 可靠日志、SESSION_CLOSE、换钥与关路径；Linux 默认使用 epoll，亦可退回 poll。
 - 就绪集调度（RS-1…3）与有界批次（Q-3）。
 - 会话级最后手段：对端矛盾的 k、或路径入口异常，只关闭该会话并计数。
 - netns 端到端（echo、批量、丢包，两种载体，以及非对称 profile）；测试床有全局锁和所有权记录。
+- 配置与运维契约（0.3.0，见 `DECISIONS.md` O1）：`--config` 配置文件、`--profile default|production|low-mem`（优先级 CLI > 配置文件 > 预设 > 默认值）、`--check` 自检（不绑端口）、`--shutdown-drain-ms` 有界排空、角色级未知参数拒绝（退出 2）；版本化 `--stats-file` JSONL（schema=1，新增 `build` 字段，保留 `ts/role/tag/line` 外壳与 8 MiB 轮转）；统一启动摘要日志（保留 `server on` / `client listening` 就绪锚点）；K3 实验开关 `--rate-group-bdp-exp` 已彻底移除。
 
 **只有阶段数据，未合入主线**
 

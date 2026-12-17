@@ -1,0 +1,37 @@
+# TBTun server configuration example (kernel TCP carrier).
+#
+# Copy to /etc/tbtun/server-<name>.conf, replace every placeholder, chmod 600,
+# then validate with:
+#   tbtun server --config /etc/tbtun/server-<name>.conf --check
+#
+# Format: one `key = value` (or `key value`) per line; `#` starts a comment.
+# Precedence: explicit CLI flags > this file > --profile presets > defaults.
+# profile = production enables the production-shaped preset (kernel carrier,
+# window codec, 16 MiB window-clamp, max-paths 64); the explicit keys below
+# override it, so keep them as the single source of truth for a unit.
+
+profile = production
+
+# Required: shared secret file (one 64-hex-char PSK per line) and the local
+# backend this server forwards decrypted flows to (the external proxy
+# backend listening on this host, e.g. on a loopback port).
+psk-file = /etc/tbtun/psk.txt
+target = 127.0.0.1:PORT
+
+# Kernel TCP carrier (production default). Use listen-ports with several
+# ports when distinct source ports are needed for independent five-tuples.
+carrier = kernel
+listen = 0.0.0.0:PORT
+
+# Optional TUN testbed alternative (isolated hosts only; see
+# deploy/tbtun-server-tun@.service). Uncomment and drop `listen` above:
+# tun = tun-device-name
+# tun-listen = TUN_ADDR:PORT
+
+# Optional tuning (defaults shown by --help; only set what a unit needs):
+# max-paths = 64
+# max-sessions = 32
+# max-pending = 64
+# window-clamp = 16777216
+# stats-file = /var/log/tbtun/server.jsonl
+# shutdown-drain-ms = 5000

@@ -20,12 +20,20 @@ WANT=${3:-}
 TUN_CIDR="${TUN_CIDR:-}"
 TUN_CIDR6="${TUN_CIDR6:-}"
 # fwmark rule preference: choose one unused by local policy routing and
-# record it (the default is only an example).
-PREF="${PREF:-8896}"
+# record it. Required for client/native mode (no committed default):
+# export PREF=<value> before running.
+[ -n "${PREF:-}" ] || { echo "set PREF to an unused ip-rule preference first" >&2; exit 1; }
+# Optional egrep pattern matching the carrier listen-port range, used only
+# for the TUNSRC diagnostic count below. Leave unset to skip that count.
+CARRIER_PORT_PATTERN="${CARRIER_PORT_PATTERN:-}"
 STAMP=$(date +%Y%m%d-%H%M%S)
 UNITS=$(systemctl list-unit-files --no-pager --plain 2>/dev/null | grep -oE '^tbtun-[a-z0-9-]+\.service' | sort -u)
 
 mkdir -p /usr/local/bin
+# Build provenance for the journal: older binaries may not know --version,
+# so a failure here is informational only and never aborts the upgrade.
+OLD_VER=$(/usr/local/bin/tbtun --version 2>/dev/null || echo "unknown (pre-versioning binary)")
+echo "OLD_VERSION=$OLD_VER"
 cp -a /usr/local/bin/tbtun "/usr/local/bin/tbtun.bak-$STAMP" 2>/dev/null || true
 
 # Unpack beside the target and verify before the swap: a full disk truncated a
@@ -41,6 +49,8 @@ if [ -n "$WANT" ] && [ "$GOT" != "$WANT" ]; then
 fi
 mv /usr/local/bin/tbtun.new /usr/local/bin/tbtun
 echo "SHA=${GOT:0:16} SIZE=$(stat -c%s /usr/local/bin/tbtun)"
+NEW_VER=$(/usr/local/bin/tbtun --version 2>/dev/null || echo "unknown (no --version support)")
+echo "NEW_VERSION=$NEW_VER"
 
 if [ "$MODE" = client ] || [ "$MODE" = native ]; then
     ip rule show | grep -q "^${PREF}:" || ip rule add fwmark 0x1 lookup main pref "$PREF" || true
@@ -92,14 +102,14 @@ for u in $UNITS; do
     fi
 done
 # Optional diagnostic: count established carrier sockets bound to the TUN
-# address. Skipped when TUN_CIDR/TUN_CIDR6 are unset.
-if [ -n "$TUN_CIDR" ] || [ -n "$TUN_CIDR6" ]; then
+# address. Skipped unless TUN_CIDR/TUN_CIDR6 and CARRIER_PORT_PATTERN are set.
+if { [ -n "$TUN_CIDR" ] || [ -n "$TUN_CIDR6" ]; } && [ -n "$CARRIER_PORT_PATTERN" ]; then
     tun_pat=""
     [ -n "$TUN_CIDR" ] && tun_pat="${tun_pat}$(echo "$TUN_CIDR" | sed 's/\./\\./g')"
     [ -n "$TUN_CIDR6" ] && tun_pat="${tun_pat}${tun_pat:+|}$(echo "$TUN_CIDR6" | sed 's/\./\\./g')"
-    echo "TUNSRC=$(ss -tn state established 2>/dev/null | grep -E ':4000[0-9]' | grep -cE "$tun_pat" || echo skipped)"
+    echo "TUNSRC=$(ss -tn state established 2>/dev/null | grep -E "$CARRIER_PORT_PATTERN" | grep -cE "$tun_pat" || echo skipped)"
 else
-    echo "TUNSRC=skipped (set TUN_CIDR/TUN_CIDR6 to count)"
+    echo "TUNSRC=skipped (set TUN_CIDR/TUN_CIDR6 and CARRIER_PORT_PATTERN to count)"
 fi
 echo "FAILED=$fails"
 exit 0

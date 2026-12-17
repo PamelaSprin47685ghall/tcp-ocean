@@ -18,8 +18,13 @@
          collections. The previous `false` blocked every thread for 50-120 ms
          and those pauses landed on the packet path (iter_max_us 71-114 ms). -->
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <Version>0.3.0</Version>
+    <InformationalVersion>0.3.0</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
+    <!-- BuildVersion.fs is generated into this directory by GenerateBuildVersion
+         (see .gitignore beside it); it must precede Common.fs, which reads it. -->
+    <Compile Include="BuildVersion.fs" />
     <Compile Include="Common.fs" />
     <Compile Include="AsyncMode.fs" />
     <Compile Include="Client.fs" />
@@ -33,4 +38,56 @@
     <ProjectReference Include="../Tbt.Carrier/Tbt.Carrier.fsproj" />
     <ProjectReference Include="../Tbt.Async/Tbt.Async.fsproj" />
   </ItemGroup>
+  <!-- Zero-reflection build version: bake SemVer + short Git SHA + dirty flag into a
+       generated F# literal file. Runtime code never reads assembly attributes, so the
+       NativeAOT image carries no trimming hazard. Env overrides TBT_VERSION /
+       TBT_GIT_SHA / TBT_GIT_DIRTY exist for shallow clones and source tarballs. -->
+  <Target Name="GenerateBuildVersion" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <_TbtRoot>$(MSBuildProjectDirectory)/../..</_TbtRoot>
+      <_TbtVersionFile>$(_TbtRoot)/VERSION</_TbtVersionFile>
+      <_TbtVersionFromEnv>$(TBT_VERSION)</_TbtVersionFromEnv>
+      <_TbtShaFromEnv>$(TBT_GIT_SHA)</_TbtShaFromEnv>
+      <_TbtDirtyFromEnv>$(TBT_GIT_DIRTY)</_TbtDirtyFromEnv>
+      <_BuildVersionFs>$(MSBuildProjectDirectory)/BuildVersion.fs</_BuildVersionFs>
+    </PropertyGroup>
+    <ReadLinesFromFile File="$(_TbtVersionFile)" Condition="Exists('$(_TbtVersionFile)')">
+      <Output TaskParameter="Lines" ItemName="_TbtVersionLines" />
+    </ReadLinesFromFile>
+    <PropertyGroup>
+      <_TbtVersion Condition="'$(_TbtVersionFromEnv)' != ''">$(_TbtVersionFromEnv)</_TbtVersion>
+      <_TbtVersion Condition="'$(_TbtVersion)' == '' and '@(_TbtVersionLines)' != ''">@(_TbtVersionLines->Metadata('Identity'))</_TbtVersion>
+      <_TbtVersion Condition="'$(_TbtVersion)' == ''">0.3.0</_TbtVersion>
+      <_TbtVersion>$(_TbtVersion.Trim())</_TbtVersion>
+    </PropertyGroup>
+    <Exec Command="git rev-parse --short HEAD" WorkingDirectory="$(_TbtRoot)" IgnoreExitCode="true" ConsoleToMSBuild="true" IgnoreStandardErrorWarningFormat="true" ContinueOnError="WarnAndContinue">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_TbtGitSha" />
+    </Exec>
+    <Exec Command="git status --porcelain" WorkingDirectory="$(_TbtRoot)" IgnoreExitCode="true" ConsoleToMSBuild="true" IgnoreStandardErrorWarningFormat="true" ContinueOnError="WarnAndContinue">
+      <Output TaskParameter="ConsoleOutput" ItemName="_TbtDirtyLines" />
+    </Exec>
+    <PropertyGroup>
+      <_TbtSha>$(_TbtGitSha.Trim())</_TbtSha>
+      <_TbtSha Condition="'$(_TbtShaFromEnv)' != ''">$(_TbtShaFromEnv.Trim())</_TbtSha>
+      <_TbtSha Condition="'$(_TbtSha)' == ''">unknown</_TbtSha>
+      <_TbtDirty Condition="'@(_TbtDirtyLines)' != ''">.dirty</_TbtDirty>
+      <_TbtDirty Condition="'$(_TbtDirtyFromEnv)' != ''">$(_TbtDirtyFromEnv.Trim())</_TbtDirty>
+      <_TbtFull>tbtun $(_TbtVersion)+$(_TbtSha)$(_TbtDirty)</_TbtFull>
+    </PropertyGroup>
+    <ItemGroup>
+      <_BuildVersionLines Include="module Tbt.Cli.BuildVersion" />
+      <_BuildVersionLines Include="let [&lt;Literal&gt;] Version = &quot;$(_TbtVersion)&quot;" />
+      <_BuildVersionLines Include="let [&lt;Literal&gt;] Sha = &quot;$(_TbtSha)&quot;" />
+      <_BuildVersionLines Include="let [&lt;Literal&gt;] Dirty = &quot;$(_TbtDirty)&quot;" />
+      <_BuildVersionLines Include="let [&lt;Literal&gt;] Full = &quot;$(_TbtFull)&quot;" />
+    </ItemGroup>
+    <ReadLinesFromFile File="$(_BuildVersionFs)" Condition="Exists('$(_BuildVersionFs)')">
+      <Output TaskParameter="Lines" ItemName="_ExistingLines" />
+    </ReadLinesFromFile>
+    <WriteLinesToFile File="$(_BuildVersionFs)" Lines="@(_BuildVersionLines)" Overwrite="true" Condition="'@(_ExistingLines)' != '@(_BuildVersionLines)'" />
+    <PropertyGroup>
+      <Version>$(_TbtVersion)</Version>
+      <InformationalVersion>$(_TbtFull)</InformationalVersion>
+    </PropertyGroup>
+  </Target>
 </Project>

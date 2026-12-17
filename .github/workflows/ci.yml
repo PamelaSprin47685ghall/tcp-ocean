@@ -1,5 +1,6 @@
 # Build, unit tests, and the NativeAOT server publish. The netns end-to-end runs
-# (tests/e2e) need root, network namespaces and a quiet 8-core box; they stay local.
+# (tests/e2e) need root, network namespaces and a quiet box; they stay local,
+# see ./verify.sh --all for the shared local gate.
 name: ci
 
 on:
@@ -9,52 +10,91 @@ on:
 
 jobs:
   build-test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
           dotnet-version: '10.0.x'
-      - name: Build (Release)
-        run: dotnet build Tbt.slnx -c Release
-      - name: Unit tests
+      - name: Verify (all unit tests + Probe + python guards)
         run: |
-          dotnet test tests/Tbt.Tests -c Release --no-build
-          dotnet test tests/Tbt.Carrier.Tests -c Release --no-build
-          dotnet test tests/Tbt.Session.Tests -c Release --no-build
-          dotnet test tests/Tbt.Async.Tests -c Release --no-build
-          # The probe projects are not members of Tbt.slnx; let dotnet test build them.
-          dotnet test tests/Tbt.Probe.Tests -c Release
-          dotnet test tests/Tbt.ProbeCrypto.Tests -c Release
-      - name: Offline e2e script tests
+          chmod +x verify.sh scripts/publish.sh
+          ./verify.sh --all
+      - name: Shell syntax of e2e and publish recipes
         run: |
-          python3 tests/e2e/test_tb_guard.py
-          python3 tests/e2e/test_echo.py
-          python3 tests/e2e/test_measure_segments.py
           bash -n tests/e2e/run.sh
+          bash -n scripts/publish.sh
 
-  aot-server:
-    runs-on: ubuntu-latest
+  aot-linux-x64:
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
           dotnet-version: '10.0.x'
-      - name: NativeAOT publish
+      - name: NativeAOT publish (linux-x64)
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q clang zlib1g-dev
-          dotnet publish src/Tbt.Cli -c Release -r linux-x64 -o out/aot
-      - name: Smoke (binary starts)
-        run: |
-          test -x out/aot/tbtun
-          # No arguments: prints usage and exits 2.
-          set +e; out/aot/tbtun > usage.txt 2>&1; rc=$?; set -e
-          test "$rc" = 2 && grep -q '^usage:' usage.txt
+          chmod +x scripts/publish.sh
+          ./scripts/publish.sh cli linux-x64 out/aot-x64
       - uses: actions/upload-artifact@v4
         with:
           name: tbtun-linux-x64-aot
-          path: out/aot/tbtun
+          path: out/aot-x64/tbtun
+
+  aot-linux-arm64:
+    # Native ARM64 runner: the artifact is built and smoke-tested on the
+    # target architecture, not merely cross-compiled.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+          dotnet-version: '10.0.x'
+      - name: NativeAOT publish (linux-arm64)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang zlib1g-dev
+          chmod +x scripts/publish.sh
+          ./scripts/publish.sh cli linux-arm64 out/aot-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tbtun-linux-arm64-aot
+          path: out/aot-arm64/tbtun
+
+  nativelib-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+          dotnet-version: '10.0.x'
+      - name: NativeLib publish (linux-x64)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang zlib1g-dev
+          chmod +x scripts/publish.sh
+          ./scripts/publish.sh nativelib linux-x64 out/nativelib-x64
+      - name: C ABI smoke (tbt_abi_smoke)
+        run: |
+          test -f out/nativelib-x64/libtbt.so
+          cc -std=c11 -Wall -Wextra -O2 \
+              -Isrc/Tbt.NativeLib -Itests/native \
+              -o out/nativelib-x64/tbt_abi_smoke \
+              tests/native/tbt_abi_smoke.c \
+              -Lout/nativelib-x64 -ltbt -Wl,-rpath,"$PWD/out/nativelib-x64"
+          ./out/nativelib-x64/tbt_abi_smoke

@@ -82,8 +82,7 @@ internal static class ClientHost
                                         Microsoft.FSharp.Core.FSharpOption<int>.None,
                                         Microsoft.FSharp.Core.FSharpOption<int>.None,
                                         Microsoft.FSharp.Core.FSharpOption<int>.None,
-                                        // --rate-group-bdp-exp and --policed-passthrough stay off on the native host.
-                                        Microsoft.FSharp.Core.FSharpOption<bool>.None,
+                                        // --policed-passthrough stays off on the native host.
                                         Microsoft.FSharp.Core.FSharpOption<bool>.None);
         carrier.AddPath(link0);
         var pending = new ConcurrentQueue<PathLink>();

@@ -1,0 +1,43 @@
+# TBTun client (kernel TCP carrier, production default).
+#
+# Install:
+#   sudo install -m644 deploy/tbtun-client@.service /etc/systemd/system/
+#   sudo install -m600 deploy/tbtun-client.conf.example /etc/tbtun/client-<name>.conf
+#   # optional environment overrides (e.g. TBTUN_SO_MARK for the carrier
+#   # bypass on hosts whose local TUN-type proxy would otherwise capture the
+#   # carrier sockets):
+#   sudo install -m600 /dev/null /etc/tbtun/client-<name>.env
+#   # edit the .conf (and .env if needed), then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tbtun-client@<name>.service
+#
+# Validate the configuration without binding any port:
+#   /usr/local/bin/tbtun client --config /etc/tbtun/client-<name>.conf --check
+#
+# All options come from the config file so ExecStart stays stable across
+# upgrades. The client keeps its local listener up across path outages and
+# reattaches to the same session when paths return; SIGTERM drain is bounded
+# by --shutdown-drain-ms in the config (client default 2000 ms).
+
+[Unit]
+Description=TBTun client (kernel TCP) - %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/tbtun/client-%i.env
+ExecStart=/usr/local/bin/tbtun client --config /etc/tbtun/client-%i.conf
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DynamicUser=no
+
+[Install]
+WantedBy=multi-user.target
