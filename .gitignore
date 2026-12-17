@@ -15,6 +15,7 @@ __pycache__/
 
 # Agent-local scratch state and design records (may reference site-specific deployments).
 .agent/
+.kanban/
 
 # Destructive host-tuning helper with site-specific fleet layout; keep local, never publish.
 scripts/fleet/tbt-systemd-tune.sh
