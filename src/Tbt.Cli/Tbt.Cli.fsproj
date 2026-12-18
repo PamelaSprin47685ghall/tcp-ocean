@@ -63,7 +63,7 @@
     <Exec Command="git rev-parse --short HEAD" WorkingDirectory="$(_TbtRoot)" IgnoreExitCode="true" ConsoleToMSBuild="true" IgnoreStandardErrorWarningFormat="true" ContinueOnError="WarnAndContinue">
       <Output TaskParameter="ConsoleOutput" PropertyName="_TbtGitSha" />
     </Exec>
-    <Exec Command="git status --porcelain -- . ':!.kanban'" WorkingDirectory="$(_TbtRoot)" IgnoreExitCode="true" ConsoleToMSBuild="true" IgnoreStandardErrorWarningFormat="true" ContinueOnError="WarnAndContinue">
+    <Exec Command="git status --porcelain -- . ':!.kanban' 2>/dev/null" WorkingDirectory="$(_TbtRoot)" IgnoreExitCode="true" ConsoleToMSBuild="true" IgnoreStandardErrorWarningFormat="true" ContinueOnError="WarnAndContinue">
       <Output TaskParameter="ConsoleOutput" ItemName="_TbtDirtyLines" />
     </Exec>
     <PropertyGroup>
