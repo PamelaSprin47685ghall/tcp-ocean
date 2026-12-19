@@ -25,7 +25,6 @@ public sealed class Aegis128L
 
     private Vector128<byte> _key;
     private Vector128<byte> _s0, _s1, _s2, _s3, _s4, _s5, _s6, _s7;
-    private readonly byte[] _expected = new byte[16];
     private bool _hasKey;
 
     public static bool IsSupported => AesHw.IsSupported;
@@ -57,7 +56,6 @@ public sealed class Aegis128L
     {
         _key = default;
         _s0 = _s1 = _s2 = _s3 = _s4 = _s5 = _s6 = _s7 = default;
-        Array.Clear(_expected);
         _hasKey = false;
     }
 
@@ -109,11 +107,13 @@ public sealed class Aegis128L
         Absorb(aad);
         Dec(cipher, plain);
         Vector128<byte> expected = FinalizeTag((ulong)aad.Length * 8UL, (ulong)plain.Length * 8UL);
-        expected.CopyTo(_expected);
-        if (CryptographicOperations.FixedTimeEquals(_expected, tag))
+        Span<byte> expectedBytes = stackalloc byte[TagLength];
+        expected.CopyTo(expectedBytes);
+        bool ok = CryptographicOperations.FixedTimeEquals(expectedBytes, tag);
+        CryptographicOperations.ZeroMemory(expectedBytes);
+        if (ok)
             return true;
         plain.Clear();
-        Array.Clear(_expected);
         return false;
     }
 

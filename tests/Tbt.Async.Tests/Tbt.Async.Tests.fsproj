@@ -10,6 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Tbt.Tests/AsyncTests.fs" Link="AsyncTests.fs" />
+    <Compile Include="SpscAdversarialTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="xunit.v3" Version="3.2.2" />

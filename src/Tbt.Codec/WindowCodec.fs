@@ -25,15 +25,17 @@ let coefficientsFromMask (activeMask: uint64) (degree: int) (seed: uint64) =
     let mutable result = 0UL
     let mutable remaining = degree
     let mutable available = activeMask
+    let mutable availCount = count
     while remaining > 0 do
-        let mutable n = int (rng.Next() % uint64 (BitOperations.PopCount available))
+        let mutable n = int (rng.Next() % uint64 availCount)
         let mutable bits = available
         while n > 0 do
             bits <- bits &&& (bits - 1UL)
             n <- n - 1
-        let bit = bits &&& (~~~bits + 1UL)
+        let bit = 1UL <<< BitOperations.TrailingZeroCount bits
         result <- result ||| bit
         available <- available ^^^ bit
+        availCount <- availCount - 1
         remaining <- remaining - 1
     result
 
@@ -65,10 +67,12 @@ let xorInto (src: ReadOnlySpan<byte>) (dst: Span<byte>) =
         let dv = MemoryMarshal.Cast<byte, Vector128<byte>>(dst.Slice(0, n * 16))
         for j = 0 to n - 1 do dv.[j] <- Sse2.Xor(dv.[j], sv.[j])
         i <- n * 16
-    let sv = MemoryMarshal.Cast<byte, Vector<byte>>(src.Slice i)
-    let dv = MemoryMarshal.Cast<byte, Vector<byte>>(dst.Slice i)
-    for j = 0 to sv.Length - 1 do dv.[j] <- dv.[j] ^^^ sv.[j]
-    for k = i + sv.Length * Vector<byte>.Count to src.Length - 1 do
+    else
+        let sv = MemoryMarshal.Cast<byte, Vector<byte>>(src.Slice i)
+        let dv = MemoryMarshal.Cast<byte, Vector<byte>>(dst.Slice i)
+        for j = 0 to sv.Length - 1 do dv.[j] <- dv.[j] ^^^ sv.[j]
+        i <- i + sv.Length * Vector<byte>.Count
+    for k = i to src.Length - 1 do
         dst.[k] <- dst.[k] ^^^ src.[k]
 
 /// Same bytes as xorInto, forced scalar. Tests use this as the equivalence oracle.
@@ -272,8 +276,9 @@ type Decoder(count: int, symbolSize: int, maxBytes: int64) =
     /// Reset the complete window. The caller must have delivered all needed data.
     member _.Release() =
         Array.Clear(masks)
-        Array.Clear(payload)
-        Array.Clear(scratch)
+        // masks, nonSingletonRows, solvedMask and rank guard every read of payload and scratch:
+        // Source/TryCopyKnown/TryGet check masks.[index] = (1UL <<< index), and TryAdd fully
+        // overwrites scratch and the committed pivot slot before publishing its mask.
         nonSingletonRows <- 0UL
         solvedMask <- 0UL
         rank <- 0

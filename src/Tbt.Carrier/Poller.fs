@@ -32,8 +32,13 @@ type Poller(backend: PollerBackend) =
     let registered = Dictionary<int, uint32>()
     /// The object behind each watched descriptor, this round and when registered: a closed
     /// socket leaves the epoll set by itself, and a new socket can get the same number.
-    let ownerNow = Dictionary<int, obj>()
     let ownerRegistered = Dictionary<int, obj>()
+    let mutable curOwners = Array.zeroCreate<obj> 256
+    let mutable prevFd = Array.zeroCreate<int> 256
+    let mutable prevEvents = Array.zeroCreate<uint32> 256
+    let mutable prevOwner = Array.zeroCreate<obj> 256
+    let mutable prevCount = -1
+    let mutable forceReconcile = true
     let gone = List<int>()
     /// Owner of raw descriptors (the TUN device), which stay open for the poller's life.
     let rawOwner = obj ()
@@ -70,17 +75,22 @@ type Poller(backend: PollerBackend) =
     let watchFd (fd: int) (events: int16) (owner: obj) =
         if stale then
             stale <- false
+            if count > 0 then Array.Clear(curOwners, 0, count)
             count <- 0
             entryOf.Clear()
-            ownerNow.Clear()
-        ownerNow.[fd] <- owner
         match entryOf.TryGetValue fd with
-        | true, i -> fds.[i].Events <- fds.[i].Events ||| events
+        | true, i ->
+            fds.[i].Events <- fds.[i].Events ||| events
+            curOwners.[i] <- owner
         | _ ->
-            if count = fds.Length then Array.Resize(&fds, count * 2)
+            if count = fds.Length then
+                let nextLen = count * 2
+                Array.Resize(&fds, nextLen)
+                Array.Resize(&curOwners, nextLen)
             fds.[count].Fd <- fd
             fds.[count].Events <- events
             fds.[count].Revents <- 0s
+            curOwners.[count] <- owner
             entryOf.[fd] <- count
             count <- count + 1
 
@@ -120,38 +130,63 @@ type Poller(backend: PollerBackend) =
         if backend = PollerBackend.Epoll then
             if stale then
                 // Nothing watched this round.
+                if count > 0 then Array.Clear(curOwners, 0, count)
                 count <- 0
                 entryOf.Clear()
-                ownerNow.Clear()
-            // Bring the kernel's interest set to this round's watch list.
-            for i in 0 .. count - 1 do
-                let fd = fds.[i].Fd
-                let want = uint32 (uint16 fds.[i].Events)
-                fds.[i].Revents <- 0s
-                let same =
-                    match ownerRegistered.TryGetValue fd with
-                    | true, o -> obj.ReferenceEquals(o, ownerNow.[fd])
-                    | _ -> false
-                if not same then
+            // Fast path: steady-state interest set unchanged (same fds, events, and owner refs).
+            let mutable unchanged = not forceReconcile && count = prevCount && count = registered.Count
+            if unchanged then
+                let mutable i = 0
+                while i < count do
+                    fds.[i].Revents <- 0s
+                    if fds.[i].Fd <> prevFd.[i]
+                       || uint32 (uint16 fds.[i].Events) <> prevEvents.[i]
+                       || not (obj.ReferenceEquals(curOwners.[i], prevOwner.[i])) then
+                        unchanged <- false
+                        i <- count
+                    else
+                        i <- i + 1
+            if not unchanged then
+                for i in 0 .. count - 1 do
+                    let fd = fds.[i].Fd
+                    let want = uint32 (uint16 fds.[i].Events)
+                    let owner = curOwners.[i]
+                    fds.[i].Revents <- 0s
+                    let same =
+                        match ownerRegistered.TryGetValue fd with
+                        | true, o -> obj.ReferenceEquals(o, owner)
+                        | _ -> false
+                    if not same then
+                        registered.Remove fd |> ignore
+                        ownerRegistered.[fd] <- owner
+                    match registered.TryGetValue fd with
+                    | true, have when have = want -> ()
+                    | true, _ ->
+                        if Native.epollCtl epfd Native.EpollCtlMod fd want scratch < 0 then
+                            Native.epollCtl epfd Native.EpollCtlAdd fd want scratch |> ignore
+                        registered.[fd] <- want
+                    | _ ->
+                        if Native.epollCtl epfd Native.EpollCtlAdd fd want scratch < 0 then
+                            Native.epollCtl epfd Native.EpollCtlMod fd want scratch |> ignore
+                        registered.[fd] <- want
+                gone.Clear()
+                for kv in registered do if not (entryOf.ContainsKey kv.Key) then gone.Add kv.Key
+                for fd in gone do
+                    Native.epollCtl epfd Native.EpollCtlDel fd 0u scratch |> ignore
                     registered.Remove fd |> ignore
-                    ownerRegistered.[fd] <- ownerNow.[fd]
-                match registered.TryGetValue fd with
-                | true, have when have = want -> ()
-                | true, _ ->
-                    if Native.epollCtl epfd Native.EpollCtlMod fd want scratch < 0 then
-                        Native.epollCtl epfd Native.EpollCtlAdd fd want scratch |> ignore
-                    registered.[fd] <- want
-                | _ ->
-                    if Native.epollCtl epfd Native.EpollCtlAdd fd want scratch < 0 then
-                        Native.epollCtl epfd Native.EpollCtlMod fd want scratch |> ignore
-                    registered.[fd] <- want
-            gone.Clear()
-            for kv in registered do if not (entryOf.ContainsKey kv.Key) then gone.Add kv.Key
-            for fd in gone do
-                // A closed descriptor already left the set; the error is expected then.
-                Native.epollCtl epfd Native.EpollCtlDel fd 0u scratch |> ignore
-                registered.Remove fd |> ignore
-                ownerRegistered.Remove fd |> ignore
+                    ownerRegistered.Remove fd |> ignore
+                if prevFd.Length < count then
+                    let cap = max count (prevFd.Length * 2)
+                    prevFd <- Array.zeroCreate<int> cap
+                    prevEvents <- Array.zeroCreate<uint32> cap
+                    prevOwner <- Array.zeroCreate<obj> cap
+                for i in 0 .. count - 1 do
+                    prevFd.[i] <- fds.[i].Fd
+                    prevEvents.[i] <- uint32 (uint16 fds.[i].Events)
+                    prevOwner.[i] <- curOwners.[i]
+                if prevCount > count then Array.Clear(prevOwner, count, prevCount - count)
+                prevCount <- count
+                forceReconcile <- false
             // A registered wake fd lives in the kernel set even with no watched
             // descriptors; enter epoll_wait so it can still be interrupted.
             if count = 0 && not wakeRegistered then Thread.Sleep(max 1 (timeoutUs / 1000))
@@ -222,6 +257,7 @@ type Poller(backend: PollerBackend) =
     /// Forget a descriptor that is about to close (epoll: it leaves the kernel set too).
     member _.Forget(fd: int) =
         if backend = PollerBackend.Epoll && registered.Remove fd then
+            forceReconcile <- true
             ownerRegistered.Remove fd |> ignore
             Native.epollCtl epfd Native.EpollCtlDel fd 0u scratch |> ignore
 

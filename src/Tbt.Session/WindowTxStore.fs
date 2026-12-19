@@ -24,7 +24,7 @@ type private TxWindow(symbolSize: int) =
     /// the visible slots would expose that residue to the next owner. This is the single
     /// place a window is reset, and it preserves Array.zeroCreate semantics verbatim.
     member _.ResetForPool() =
-        Span<byte>(bytes).Clear()
+        // Present and SealedCount guard every read; TryGetOpenSlot clears each slot on first borrow.
         lengths.[0] <- 0
         lengths.[1] <- 0
         lengths.[2] <- 0
@@ -116,8 +116,12 @@ type WindowTxStore(symbolSize: int, maxWindows: int, ?poolWindows: int) =
                     stepOpen <- true
                     openStep <- step
                     openWindow <- w
-                    openSlots <- openSlots ||| (1us <<< slot)
-                    target <- Span(w.Bytes, index * symbolSize, symbolSize)
+                    let slotBit = 1us <<< slot
+                    let slotSpan = Span(w.Bytes, index * symbolSize, symbolSize)
+                    if openSlots &&& slotBit = 0us then
+                        slotSpan.Clear()
+                        openSlots <- openSlots ||| slotBit
+                    target <- slotSpan
                     true
 
     /// Publish the complete prefix in one owner-thread operation.
@@ -158,7 +162,9 @@ type WindowTxStore(symbolSize: int, maxWindows: int, ?poolWindows: int) =
                 else
                     reservedStep <- step
                     reservedSlot <- slot
-                    target <- Span(w.Bytes, index * symbolSize, symbolSize)
+                    let slotSpan = Span(w.Bytes, index * symbolSize, symbolSize)
+                    slotSpan.Clear()
+                    target <- slotSpan
                     true
 
     member _.CommitWrite(step: uint64, slot: int) =

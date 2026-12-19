@@ -21,6 +21,9 @@ type WindowRepairDispatch(maxSteps: int) =
     let mutable activeSlot = 0
     let mutable repeated = false
     let mutable ack = 0UL
+    let mutable pendingCount = 0
+    let mutable minTrackedStep = UInt64.MaxValue
+    let mutable minDirty = false
 
     let key (struct (_, step, slot)) = struct (step, slot)
     let swap a b =
@@ -79,30 +82,46 @@ type WindowRepairDispatch(maxSteps: int) =
         | _ -> 0us
     let setMask (table: Dictionary<uint64, uint16>) step mask =
         if mask = 0us then table.Remove step |> ignore else table.[step] <- mask
+    let ensureMinTracked () =
+        if minDirty then
+            let mutable m = UInt64.MaxValue
+            for s in tracked.Keys do
+                if s < m then m <- s
+            minTrackedStep <- m
+            minDirty <- false
+        minTrackedStep
     let removeBits step bits =
         ready.RemoveKnown(step, bits)
         let old = maskOf cooling step
         let removed = old &&& bits
-        for slot in 0 .. 15 do
-            if removed &&& (1us <<< slot) <> 0us then
-                let k = struct (step, slot)
-                match indices.TryGetValue k with
-                | true, i -> removeHeap i
-                | _ -> invalidOp "cooling heap invariant violated"
+        let mutable rem = uint32 removed
+        while rem <> 0u do
+            let slot = BitOperations.TrailingZeroCount rem
+            rem <- rem &&& (rem - 1u)
+            let k = struct (step, slot)
+            match indices.TryGetValue k with
+            | true, i -> removeHeap i
+            | _ -> invalidOp "cooling heap invariant violated"
         setMask cooling step (old &&& ~~~bits)
-        let remaining = maskOf tracked step &&& ~~~bits
+        let oldTracked = maskOf tracked step
+        let remaining = oldTracked &&& ~~~bits
+        let cleared = oldTracked ^^^ remaining
+        if cleared <> 0us then pendingCount <- pendingCount - BitOperations.PopCount(uint32 cleared)
         setMask tracked step remaining
-        if remaining = 0us then cursors.Remove step |> ignore
+        if remaining = 0us then
+            cursors.Remove step |> ignore
+            if tracked.Count = 0 then
+                minTrackedStep <- UInt64.MaxValue
+                minDirty <- false
+            elif step = minTrackedStep then
+                minDirty <- true
         if active && activeStep = step && bits &&& (1us <<< activeSlot) <> 0us then
             active <- false
             repeated <- false
 
     member _.Count = tracked.Count
     member _.TrackedCount = tracked.Count
-    member _.PendingCount =
-        let mutable n = 0
-        for mask in tracked.Values do n <- n + BitOperations.PopCount(uint32 mask)
-        n
+    member _.PendingCount = pendingCount
     member _.AckFloor = ack
     member _.HasReady = ready.Count > 0
     member _.HasHeld = active
@@ -120,7 +139,12 @@ type WindowRepairDispatch(maxSteps: int) =
             let fresh = missing &&& ~~~(maskOf cooling step)
             if fresh <> 0us && not (ready.TryRequest(step, fresh)) then
                 invalidOp "ready capacity invariant violated"
-            tracked.[step] <- maskOf tracked step ||| missing
+            let oldTracked = maskOf tracked step
+            let nextTracked = oldTracked ||| missing
+            let added = nextTracked ^^^ oldTracked
+            if added <> 0us then pendingCount <- pendingCount + BitOperations.PopCount(uint32 added)
+            tracked.[step] <- nextTracked
+            if not minDirty && step < minTrackedStep then minTrackedStep <- step
             if active && activeStep = step && missing &&& (1us <<< activeSlot) <> 0us then
                 repeated <- true
             true
@@ -163,9 +187,17 @@ type WindowRepairDispatch(maxSteps: int) =
             elif retry then
                 if not (ready.TryRequest(step, bit)) then invalidOp "ready capacity invariant violated"
             else
-                let remaining = maskOf tracked step &&& ~~~bit
+                let oldTracked = maskOf tracked step
+                let remaining = oldTracked &&& ~~~bit
+                if remaining <> oldTracked then pendingCount <- pendingCount - 1
                 setMask tracked step remaining
-                if remaining = 0us then cursors.Remove step |> ignore
+                if remaining = 0us then
+                    cursors.Remove step |> ignore
+                    if tracked.Count = 0 then
+                        minTrackedStep <- UInt64.MaxValue
+                        minDirty <- false
+                    elif step = minTrackedStep then
+                        minDirty <- true
             true
 
     member this.Complete(accepted: bool) = this.Complete(accepted, 0L, 0L)
@@ -186,10 +218,11 @@ type WindowRepairDispatch(maxSteps: int) =
     member _.AdvanceAck(exclusiveStep: uint64) =
         if exclusiveStep < ack then false
         else
-            scratchSteps.Clear()
-            for step in tracked.Keys do
-                if step < exclusiveStep then scratchSteps.Add step
-            for step in scratchSteps do removeBits step UInt16.MaxValue
+            if tracked.Count > 0 && exclusiveStep > ensureMinTracked () then
+                scratchSteps.Clear()
+                for step in tracked.Keys do
+                    if step < exclusiveStep then scratchSteps.Add step
+                for step in scratchSteps do removeBits step UInt16.MaxValue
             ack <- exclusiveStep
             ready.AdvanceAck exclusiveStep
 
@@ -202,7 +235,4 @@ type WindowRepairDispatch(maxSteps: int) =
         if exclusiveStep > ack then false
         else
             let boundary = exclusiveStep / 4UL * 4UL
-            let mutable safe = true
-            for step in tracked.Keys do
-                if step < boundary then safe <- false
-            safe
+            tracked.Count = 0 || ensureMinTracked () >= boundary

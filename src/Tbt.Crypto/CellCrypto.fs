@@ -119,8 +119,8 @@ type CellSealer(dir: Direction, symbolSize: int, keys: KeyTable, mask: IHeaderMa
                          frame.Slice(Layout.tagOffset symbolSize, Layout.TagLength), ReadOnlySpan aad)
             mask.Compute(Frame.readOnly (frame.Slice(Layout.MetaOffset, 16)), Span hp)
             let seq = frame.Slice(Layout.CellSeqOffset, Layout.CellSeqLength)
-            BinaryPrimitives.WriteUInt64BigEndian(seq, counter)
-            for i in 0 .. 7 do seq.[i] <- seq.[i] ^^^ hp.[i]
+            let mask64 = BinaryPrimitives.ReadUInt64BigEndian(ReadOnlySpan hp)
+            BinaryPrimitives.WriteUInt64BigEndian(seq, counter ^^^ mask64)
 
 /// Opens data frames of one direction; owns the replay window of that direction.
 [<Sealed>]
@@ -142,10 +142,8 @@ type CellOpener(dir: Direction, symbolSize: int, keys: KeyTable, mask: IHeaderMa
     /// Recover cell_seq without changing any state (receive pipeline step 3).
     member _.PeekCounter(frame: ReadOnlySpan<byte>) =
         mask.Compute(frame.Slice(Layout.MetaOffset, 16), Span hp)
-        let mutable c = 0UL
-        for i in 0 .. 7 do
-            c <- (c <<< 8) ||| uint64 (frame.[Layout.CellSeqOffset + i] ^^^ hp.[i])
-        c
+        BinaryPrimitives.ReadUInt64BigEndian(frame.Slice(Layout.CellSeqOffset, Layout.CellSeqLength))
+        ^^^ BinaryPrimitives.ReadUInt64BigEndian(ReadOnlySpan hp)
 
     /// Decrypt frame in place (pipeline steps 3..5). On success the counter is returned and
     /// the replay window moves; on failure nothing changes and the frame is not plaintext.
@@ -205,9 +203,9 @@ type CellPreOpener(dir: Direction, symbolSize: int, keys: KeyTable, mask: IHeade
         if frame.Length <> frameLength || keys.Count = 0 then false
         else
             mask.Compute(Frame.readOnly (frame.Slice(Layout.MetaOffset, 16)), Span hp)
-            let mutable c = 0UL
-            for i in 0 .. 7 do
-                c <- (c <<< 8) ||| uint64 (frame.[Layout.CellSeqOffset + i] ^^^ hp.[i])
+            let c =
+                BinaryPrimitives.ReadUInt64BigEndian(Frame.readOnly (frame.Slice(Layout.CellSeqOffset, Layout.CellSeqLength)))
+                ^^^ BinaryPrimitives.ReadUInt64BigEndian(ReadOnlySpan hp)
             match keys.Select c with
             | null -> false
             | aead ->

@@ -131,6 +131,7 @@ type AsyncSessionCoordinator(carrier: SessionCarrier, clock: CachedClock, ?polle
     /// termination. `loop` below is the only entry point and wraps this in `try/finally`, so every
     /// way out runs the release.
     let loopBody () =
+        let mutable rxPending = false
         while Volatile.Read(&stopRequested) = 0 && carrier.Alive do
             try
                 let waitStart = Stopwatch.GetTimestamp()
@@ -144,15 +145,19 @@ type AsyncSessionCoordinator(carrier: SessionCarrier, clock: CachedClock, ?polle
                 // IO pool, or the next protocol timer. -1 blocks until one arrives.
                 // A fixed cap here was a poll: 22 rounds per second at idle, and a
                 // 50 ms ceiling on every wait even when data was ready.
-                let waitUs = carrier.WaitUs()
-                // The stats line is the one deadline this thread owns, so an
-                // otherwise unlimited wait must still end there; that is a timer,
-                // not a poll interval.
                 let waitUs =
-                    if statsEveryMs <= 0L then waitUs
+                    if rxPending then
+                        rxPending <- false
+                        0
                     else
-                        let statsUs = max 1L ((lastStatsTick + statsEveryMs - Environment.TickCount64) * 1000L)
-                        if waitUs < 0 then int statsUs else int (min (int64 waitUs) statsUs)
+                        let waitUs = carrier.WaitUs()
+                        // The stats line is the one deadline this thread owns, so an
+                        // otherwise unlimited wait must still end there; that is a timer,
+                        // not a poll interval.
+                        if statsEveryMs <= 0L then waitUs
+                        else
+                            let statsUs = max 1L ((lastStatsTick + statsEveryMs - Environment.TickCount64) * 1000L)
+                            if waitUs < 0 then int statsUs else int (min (int64 waitUs) statsUs)
                 pl.Wait(waitUs)
                 stats.WaitUs <- stats.WaitUs + toUs (Stopwatch.GetTimestamp() - waitStart)
                 match channel with
@@ -168,7 +173,7 @@ type AsyncSessionCoordinator(carrier: SessionCarrier, clock: CachedClock, ?polle
                     // budget of 256 frames keeps control frames flowing every few
                     // milliseconds; re-arming the wake immediately resumes the rest.
                     rx.Drain(carrier, 256) |> ignore
-                    if rx.HasItems then rx.Wake ()
+                    rxPending <- rx.HasItems
                 | None -> ()
                 clock.Tick() |> ignore
                 beforeService pl

@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace Tbt.Crypto.Kernels;
@@ -39,7 +40,7 @@ public static class ChaCha
         }
         if (Vector128.IsHardwareAccelerated && BitConverter.IsLittleEndian)
         {
-            if (Sse2.IsSupported)
+            if (Sse2.IsSupported || AdvSimd.Arm64.IsSupported)
             {
                 while (src.Length - at >= 256)
                 {
@@ -185,15 +186,28 @@ public static class ChaCha
         Vector128<uint> r2 = Vector128.Create(key[4], key[5], key[6], key[7]);
         Vector128<uint> r3 = Vector128.Create(counter, n0, n1, n2);
         Vector128<uint> a = r0, b = r1, c = r2, d = r3;
-        Vector128<uint> s16 = Vector128.Create(1u, 2u, 3u, 0u);
-        Vector128<uint> s8 = Vector128.Create(2u, 3u, 0u, 1u);
-        Vector128<uint> s4 = Vector128.Create(3u, 0u, 1u, 2u);
-        for (int i = 0; i < doubleRounds; i++)
+        if (Sse2.IsSupported)
         {
-            Qr128(ref a, ref b, ref c, ref d);
-            b = Vector128.Shuffle(b, s16); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s4);
-            Qr128(ref a, ref b, ref c, ref d);
-            b = Vector128.Shuffle(b, s4); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s16);
+            for (int i = 0; i < doubleRounds; i++)
+            {
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Sse2.Shuffle(b, 0x39); c = Sse2.Shuffle(c, 0x4E); d = Sse2.Shuffle(d, 0x93);
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Sse2.Shuffle(b, 0x93); c = Sse2.Shuffle(c, 0x4E); d = Sse2.Shuffle(d, 0x39);
+            }
+        }
+        else
+        {
+            Vector128<uint> s16 = Vector128.Create(1u, 2u, 3u, 0u);
+            Vector128<uint> s8 = Vector128.Create(2u, 3u, 0u, 1u);
+            Vector128<uint> s4 = Vector128.Create(3u, 0u, 1u, 2u);
+            for (int i = 0; i < doubleRounds; i++)
+            {
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Vector128.Shuffle(b, s16); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s4);
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Vector128.Shuffle(b, s4); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s16);
+            }
         }
         a += r0; b += r1; c += r2; d += r3;
         if (mix)
@@ -220,15 +234,28 @@ public static class ChaCha
         Vector128<uint> r2 = Vector128.Create(key[4], key[5], key[6], key[7]);
         Vector128<uint> r3 = Vector128.Create(ctr, n0, n1, n2);
         Vector128<uint> a = r0, b = r1, c = r2, d = r3;
-        Vector128<uint> s16 = Vector128.Create(1u, 2u, 3u, 0u);
-        Vector128<uint> s8 = Vector128.Create(2u, 3u, 0u, 1u);
-        Vector128<uint> s4 = Vector128.Create(3u, 0u, 1u, 2u);
-        for (int i = 0; i < doubleRounds; i++)
+        if (Sse2.IsSupported)
         {
-            Qr128(ref a, ref b, ref c, ref d);
-            b = Vector128.Shuffle(b, s16); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s4);
-            Qr128(ref a, ref b, ref c, ref d);
-            b = Vector128.Shuffle(b, s4); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s16);
+            for (int i = 0; i < doubleRounds; i++)
+            {
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Sse2.Shuffle(b, 0x39); c = Sse2.Shuffle(c, 0x4E); d = Sse2.Shuffle(d, 0x93);
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Sse2.Shuffle(b, 0x93); c = Sse2.Shuffle(c, 0x4E); d = Sse2.Shuffle(d, 0x39);
+            }
+        }
+        else
+        {
+            Vector128<uint> s16 = Vector128.Create(1u, 2u, 3u, 0u);
+            Vector128<uint> s8 = Vector128.Create(2u, 3u, 0u, 1u);
+            Vector128<uint> s4 = Vector128.Create(3u, 0u, 1u, 2u);
+            for (int i = 0; i < doubleRounds; i++)
+            {
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Vector128.Shuffle(b, s16); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s4);
+                Qr128(ref a, ref b, ref c, ref d);
+                b = Vector128.Shuffle(b, s4); c = Vector128.Shuffle(c, s8); d = Vector128.Shuffle(d, s16);
+            }
         }
         ReadOnlySpan<byte> s = src.Slice(at);
         Span<byte> o = dst.Slice(at);
@@ -240,14 +267,28 @@ public static class ChaCha
 
     private static void Transpose4(ref Vector128<uint> a, ref Vector128<uint> b, ref Vector128<uint> c, ref Vector128<uint> d)
     {
-        Vector128<uint> t0 = Sse2.UnpackLow(a, b);
-        Vector128<uint> t1 = Sse2.UnpackHigh(a, b);
-        Vector128<uint> t2 = Sse2.UnpackLow(c, d);
-        Vector128<uint> t3 = Sse2.UnpackHigh(c, d);
-        a = Sse2.UnpackLow(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
-        b = Sse2.UnpackHigh(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
-        c = Sse2.UnpackLow(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
-        d = Sse2.UnpackHigh(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+        if (Sse2.IsSupported)
+        {
+            Vector128<uint> t0 = Sse2.UnpackLow(a, b);
+            Vector128<uint> t1 = Sse2.UnpackHigh(a, b);
+            Vector128<uint> t2 = Sse2.UnpackLow(c, d);
+            Vector128<uint> t3 = Sse2.UnpackHigh(c, d);
+            a = Sse2.UnpackLow(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+            b = Sse2.UnpackHigh(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+            c = Sse2.UnpackLow(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+            d = Sse2.UnpackHigh(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+        }
+        else
+        {
+            Vector128<uint> t0 = AdvSimd.Arm64.ZipLow(a, b);
+            Vector128<uint> t1 = AdvSimd.Arm64.ZipHigh(a, b);
+            Vector128<uint> t2 = AdvSimd.Arm64.ZipLow(c, d);
+            Vector128<uint> t3 = AdvSimd.Arm64.ZipHigh(c, d);
+            a = AdvSimd.Arm64.ZipLow(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+            b = AdvSimd.Arm64.ZipHigh(t0.AsUInt64(), t2.AsUInt64()).AsUInt32();
+            c = AdvSimd.Arm64.ZipLow(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+            d = AdvSimd.Arm64.ZipHigh(t1.AsUInt64(), t3.AsUInt64()).AsUInt32();
+        }
     }
 
     private static void QuadXor(int doubleRounds, uint[] key, uint ctr, uint n0, uint n1, uint n2,

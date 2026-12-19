@@ -2,6 +2,8 @@ namespace Tbt.Session
 
 open System
 open System.Collections.Generic
+open System.Runtime.CompilerServices
+open System.Runtime.InteropServices
 
 /// Owner-thread-only bookkeeping for decoded steps and outstanding flow references.
 /// This component does not authenticate frames or reserve decoder storage.
@@ -28,14 +30,17 @@ type WindowRxProgress(maxSteps: int) =
     /// Mark a newly retained source. False for invalid or already known slots;
     /// callers can use the result to avoid delivering the same source twice.
     member _.MarkKnown(step: uint64, slot: int) =
-        match steps.TryGetValue step with
-        | true, struct (used, known, refs) when slot >= 0 && slot < used ->
-            let bit = 1us <<< slot
-            if known &&& bit <> 0us then false
+        let entry = &CollectionsMarshal.GetValueRefOrNullRef(steps, step)
+        if Unsafe.IsNullRef &entry then false
+        else
+            let struct (used, known, refs) = entry
+            if slot < 0 || slot >= used then false
             else
-                steps.[step] <- struct (used, known ||| bit, refs)
-                true
-        | _ -> false
+                let bit = 1us <<< slot
+                if known &&& bit <> 0us then false
+                else
+                    entry <- struct (used, known ||| bit, refs)
+                    true
 
     /// Return the missing source slots for an observed step.
     /// Unknown steps return ValueNone rather than an invented length.
@@ -48,12 +53,13 @@ type WindowRxProgress(maxSteps: int) =
 
     /// FlowTable calls this for references into the source store.
     member _.StepUndelivered(step: uint64, delta: int) =
-        match steps.TryGetValue step with
-        | true, struct (used, known, refs) ->
+        let entry = &CollectionsMarshal.GetValueRefOrNullRef(steps, step)
+        if not (Unsafe.IsNullRef &entry) then
+            let struct (used, known, refs) = entry
             let next = int64 refs + int64 delta
             if next < 0L || next > int64 Int32.MaxValue then invalidArg (nameof delta) "invalid reference count"
-            steps.[step] <- struct (used, known, int next)
-        | _ -> invalidArg (nameof step) "unknown or released step"
+            entry <- struct (used, known, int next)
+        else invalidArg (nameof step) "unknown or released step"
 
     /// Invoke after the owner has delivered all newly decoded sources to FlowTable.
     /// Only contiguous complete steps advance; custody waits for references to clear.

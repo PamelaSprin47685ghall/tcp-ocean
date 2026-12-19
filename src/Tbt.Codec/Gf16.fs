@@ -104,37 +104,73 @@ let sse2MulByteSplit (c: int) (x: Vector128<byte>) =
 /// shift left inside each nibble, then fold each nibble's carried-out top bit back
 /// in as 0b0011. Same field and same output as the split form, about half the ops:
 /// the split form ran this whole chain twice plus the split and merge.
-let inline private sse2MulX2 (x: Vector128<byte>) =
-    let t = x &&& Vector128.Create(0x88uy)
-    let s = Sse2.ShiftLeftLogical(x.AsInt16(), 1uy).AsByte() &&& Vector128.Create(0xEEuy)
+let inline private sse2MulX2With (m88: Vector128<byte>) (mEE: Vector128<byte>) (x: Vector128<byte>) =
+    let t = x &&& m88
+    let s = Sse2.ShiftLeftLogical(x.AsInt16(), 1uy).AsByte() &&& mEE
     s ^^^ Sse2.ShiftRightLogical(t.AsInt16(), 3uy).AsByte() ^^^ Sse2.ShiftRightLogical(t.AsInt16(), 2uy).AsByte()
 
 let inline sse2MulByte (c: int) (x: Vector128<byte>) =
+    let m88 = Vector128.Create(0x88uy)
+    let mEE = Vector128.Create(0xEEuy)
     let mutable p = x
     let mutable acc = Vector128<byte>.Zero
     if c &&& 1 <> 0 then acc <- p
     if c > 1 then
-        p <- sse2MulX2 p
+        p <- sse2MulX2With m88 mEE p
         if c &&& 2 <> 0 then acc <- acc ^^^ p
     if c > 3 then
-        p <- sse2MulX2 p
+        p <- sse2MulX2With m88 mEE p
         if c &&& 4 <> 0 then acc <- acc ^^^ p
     if c > 7 then
-        p <- sse2MulX2 p
+        p <- sse2MulX2With m88 mEE p
         if c &&& 8 <> 0 then acc <- acc ^^^ p
     acc
 
 let private sse2MulAdd (c: int) (src: ReadOnlySpan<byte>) (dst: Span<byte>) =
     let sv = MemoryMarshal.Cast<byte, Vector128<byte>>(src)
     let dv = MemoryMarshal.Cast<byte, Vector128<byte>>(dst)
+    let m88 = Vector128.Create(0x88uy)
+    let mEE = Vector128.Create(0xEEuy)
+    let b0 = (c &&& 1) <> 0
+    let b1 = (c &&& 2) <> 0
+    let b2 = (c &&& 4) <> 0
+    let b3 = (c &&& 8) <> 0
     for j in 0 .. sv.Length - 1 do
-        dv.[j] <- dv.[j] ^^^ sse2MulByte c sv.[j]
+        let mutable p = sv.[j]
+        let mutable acc = if b0 then p else Vector128<byte>.Zero
+        if c > 1 then
+            p <- sse2MulX2With m88 mEE p
+            if b1 then acc <- acc ^^^ p
+        if c > 3 then
+            p <- sse2MulX2With m88 mEE p
+            if b2 then acc <- acc ^^^ p
+        if c > 7 then
+            p <- sse2MulX2With m88 mEE p
+            if b3 then acc <- acc ^^^ p
+        dv.[j] <- dv.[j] ^^^ acc
     mulAddScalar c src dst (sv.Length * 16)
 
 let private sse2Scale (c: int) (dst: Span<byte>) =
     let dv = MemoryMarshal.Cast<byte, Vector128<byte>>(dst)
+    let m88 = Vector128.Create(0x88uy)
+    let mEE = Vector128.Create(0xEEuy)
+    let b0 = (c &&& 1) <> 0
+    let b1 = (c &&& 2) <> 0
+    let b2 = (c &&& 4) <> 0
+    let b3 = (c &&& 8) <> 0
     for j in 0 .. dv.Length - 1 do
-        dv.[j] <- sse2MulByte c dv.[j]
+        let mutable p = dv.[j]
+        let mutable acc = if b0 then p else Vector128<byte>.Zero
+        if c > 1 then
+            p <- sse2MulX2With m88 mEE p
+            if b1 then acc <- acc ^^^ p
+        if c > 3 then
+            p <- sse2MulX2With m88 mEE p
+            if b2 then acc <- acc ^^^ p
+        if c > 7 then
+            p <- sse2MulX2With m88 mEE p
+            if b3 then acc <- acc ^^^ p
+        dv.[j] <- acc
     let start = dv.Length * 16
     let row = c * 256
     for i in start .. dst.Length - 1 do
@@ -214,9 +250,30 @@ let scaleInPlace (c: byte) (dst: Span<byte>) =
     if c = 0uy then dst.Clear()
     elif c = 1uy then ()
     elif Avx2.IsSupported then avx2Scale (int c) dst
-    elif Sse2.IsSupported && not Ssse3.IsSupported && not AdvSimd.Arm64.IsSupported then
+    elif Ssse3.IsSupported || AdvSimd.Arm64.IsSupported then
+        let lo = lowTables.[int c]
+        let hi = highTables.[int c]
+        let nib = Vector128.Create(0x0Fuy)
+        let dv = MemoryMarshal.Cast<byte, Vector128<byte>>(dst)
+        if Ssse3.IsSupported then
+            for j in 0 .. dv.Length - 1 do
+                let x = dv.[j]
+                let l = Ssse3.Shuffle(lo, x &&& nib)
+                let h = Ssse3.Shuffle(hi, Vector128.ShiftRightLogical(x, 4) &&& nib)
+                dv.[j] <- l ^^^ h
+        else
+            for j in 0 .. dv.Length - 1 do
+                let x = dv.[j]
+                let l = AdvSimd.Arm64.VectorTableLookup(lo, x &&& nib)
+                let h = AdvSimd.Arm64.VectorTableLookup(hi, Vector128.ShiftRightLogical(x, 4) &&& nib)
+                dv.[j] <- l ^^^ h
+        let start = dv.Length * 16
+        let row = int c * 256
+        for i in start .. dst.Length - 1 do
+            dst.[i] <- MulByte.[row + int dst.[i]]
+    elif Sse2.IsSupported then
         sse2Scale (int c) dst
-    elif c <> 1uy then
+    else
         let row = int c * 256
         for i in 0 .. dst.Length - 1 do
             dst.[i] <- MulByte.[row + int dst.[i]]

@@ -19,39 +19,39 @@ type WorkStealingQueue<'T>(capacity: int) =
 
     let buffer: 'T[] = Array.zeroCreate capacity
     let mask = capacity - 1
-    let mutable top = 0L
-    let mutable bottom = 0L
+    let mutable top = PaddedInt64()
+    let mutable bottom = PaddedInt64()
 
     /// Push at the bottom. Owner thread only.
     member _.Push(item: 'T) =
-        let b = Volatile.Read(&bottom)
-        let t = Volatile.Read(&top)
+        let b = Volatile.Read(&bottom.Value)
+        let t = Volatile.Read(&top.Value)
         if b - t >= int64 capacity then false
         else
             buffer.[int (b &&& int64 mask)] <- item
             Interlocked.MemoryBarrier()
-            Volatile.Write(&bottom, b + 1L)
+            Volatile.Write(&bottom.Value, b + 1L)
             true
 
     /// Pop from the bottom. Owner thread only.
     member _.TryPop() =
-        let b = Volatile.Read(&bottom) - 1L
-        Volatile.Write(&bottom, b)
+        let b = Volatile.Read(&bottom.Value) - 1L
+        Volatile.Write(&bottom.Value, b)
         Interlocked.MemoryBarrier()
-        let t = Volatile.Read(&top)
+        let t = Volatile.Read(&top.Value)
         if b < t then
-            Volatile.Write(&bottom, t)
+            Volatile.Write(&bottom.Value, t)
             None
         elif b = t then
             // The last item: the owner and a thief may both want it.
-            if Interlocked.CompareExchange(&top, t + 1L, t) = t then
-                Volatile.Write(&bottom, t + 1L)
+            if Interlocked.CompareExchange(&top.Value, t + 1L, t) = t then
+                Volatile.Write(&bottom.Value, t + 1L)
                 let i = int (b &&& int64 mask)
                 let item = buffer.[i]
                 buffer.[i] <- Unchecked.defaultof<'T>
                 Some item
             else
-                Volatile.Write(&bottom, t)
+                Volatile.Write(&bottom.Value, t)
                 None
         else
             let i = int (b &&& int64 mask)
@@ -61,19 +61,19 @@ type WorkStealingQueue<'T>(capacity: int) =
 
     /// Steal from the top. Any thread but the owner.
     member _.TrySteal() =
-        let t = Volatile.Read(&top)
+        let t = Volatile.Read(&top.Value)
         Interlocked.MemoryBarrier()
-        let b = Volatile.Read(&bottom)
+        let b = Volatile.Read(&bottom.Value)
         if t >= b then None
         else
             let item = buffer.[int (t &&& int64 mask)]
-            if Interlocked.CompareExchange(&top, t + 1L, t) = t then Some item
+            if Interlocked.CompareExchange(&top.Value, t + 1L, t) = t then Some item
             else None
 
     /// Approximate number of items (may be stale).
     member _.Count =
-        let b = Volatile.Read(&bottom)
-        let t = Volatile.Read(&top)
+        let b = Volatile.Read(&bottom.Value)
+        let t = Volatile.Read(&top.Value)
         int (max 0L (b - t))
 
 /// Priority levels for compute tasks.

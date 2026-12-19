@@ -21,7 +21,7 @@ type WorkerStats() =
 /// The worker blocks on a semaphore instead of spinning: an idle pool must not
 /// burn a core, and a queued task must wake a worker at once.
 [<Sealed>]
-type ComputeWorker(workerId: int, taskQueue: MPMCTaskQueue, wake: SemaphoreSlim) =
+type ComputeWorker(workerId: int, taskQueue: MPMCTaskQueue, wake: SemaphoreSlim, waiters: int ref, priority: ThreadPriority) =
     let stats = WorkerStats()
     let mutable running = false
     let mutable thread: Thread option = None
@@ -30,10 +30,8 @@ type ComputeWorker(workerId: int, taskQueue: MPMCTaskQueue, wake: SemaphoreSlim)
 
     let loop () =
         while Volatile.Read(&running) do
-            wake.Wait()
-            // A wake can land before the matching Enqueue is visible, or a stolen
-            // task can leave a sibling's wake with an empty queue. Drain until
-            // empty so a task that won the race is not stranded behind one wake.
+            // Drain until empty before sleeping so a task that won the race
+            // is not stranded behind one wake.
             let mutable go = true
             while go && Volatile.Read(&running) do
                 match taskQueue.TryDequeue workerId with
@@ -50,6 +48,14 @@ type ComputeWorker(workerId: int, taskQueue: MPMCTaskQueue, wake: SemaphoreSlim)
                 | None ->
                     stats.IdleSpins <- stats.IdleSpins + 1L
                     go <- false
+            if Volatile.Read(&running) then
+                Interlocked.Increment(&waiters.contents) |> ignore
+                try
+                    // Double-check after publishing waiter count (prevents lost wakeups).
+                    if Volatile.Read(&running) && taskQueue.ApproximateCount = 0 then
+                        wake.Wait()
+                finally
+                    Interlocked.Decrement(&waiters.contents) |> ignore
 
     /// Stop the loop without waiting for the thread to join.
     member _.RequestStop() =
@@ -63,7 +69,7 @@ type ComputeWorker(workerId: int, taskQueue: MPMCTaskQueue, wake: SemaphoreSlim)
             let t = Thread(ThreadStart(loop))
             t.IsBackground <- true
             t.Name <- sprintf "ComputeWorker-%d" workerId
-            t.Priority <- ThreadPriority.AboveNormal
+            t.Priority <- priority
             t.Start()
             thread <- Some t
 
@@ -82,7 +88,7 @@ type ComputeWorker(workerId: int, taskQueue: MPMCTaskQueue, wake: SemaphoreSlim)
 
 /// A pool of compute workers over one priority queue.
 [<Sealed>]
-type ComputePool(workerCount: int, queueCapacity: int) =
+type ComputePool(workerCount: int, queueCapacity: int, ?workerPriority: ThreadPriority) =
     do
         if workerCount < 1 then invalidArg "workerCount" "need at least one worker"
         if queueCapacity < 2 || (queueCapacity &&& (queueCapacity - 1)) <> 0 then
@@ -90,7 +96,9 @@ type ComputePool(workerCount: int, queueCapacity: int) =
 
     let taskQueue = MPMCTaskQueue(queueCapacity, workerCount)
     let wake = new SemaphoreSlim(0)
-    let workers = Array.init workerCount (fun i -> ComputeWorker(i, taskQueue, wake))
+    let waiters = ref 0
+    let priority = defaultArg workerPriority ThreadPriority.AboveNormal
+    let workers = Array.init workerCount (fun i -> ComputeWorker(i, taskQueue, wake, waiters, priority))
     let mutable started = false
 
     let submit (priority: TaskPriority) (work: unit -> unit) (cancellationToken: CancellationToken option) =
@@ -99,7 +107,10 @@ type ComputePool(workerCount: int, queueCapacity: int) =
                 { Priority = priority
                   Work = work
                   CancellationToken = defaultArg cancellationToken CancellationToken.None }
-        if ok then wake.Release() |> ignore
+        if ok then
+            Interlocked.MemoryBarrier()
+            let w = Volatile.Read(&waiters.contents)
+            if w > 0 && wake.CurrentCount < w then wake.Release() |> ignore
         ok
 
     member _.Start() =
@@ -130,10 +141,15 @@ type ComputePool(workerCount: int, queueCapacity: int) =
         member this.Dispose() = this.Stop()
 
 module ComputePool =
-    /// Workers = cores minus the IO/session threads, never fewer than two.
+    /// Workers = cores minus the IO/session threads. On 1-vCPU hosts use one
+    /// Normal-priority worker so compute does not starve IO/session threads.
     let createAuto (queueCapacity: int) =
-        let workers = max 2 (Environment.ProcessorCount - 4)
-        new ComputePool(workers, queueCapacity)
+        let cpus = Environment.ProcessorCount
+        if cpus <= 1 then
+            new ComputePool(1, queueCapacity, ThreadPriority.Normal)
+        else
+            let workers = max 2 (cpus - 4)
+            new ComputePool(workers, queueCapacity)
 
     let create (workerCount: int) (queueCapacity: int) =
         new ComputePool(workerCount, queueCapacity)
