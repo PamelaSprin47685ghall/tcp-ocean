@@ -477,6 +477,10 @@ type TxHalf(dir: Direction, symbolSize: int, field: CodeField, encoder: ICodecEn
     member this.TryBeginSource(symbol: byref<Span<byte>>, interactive: bool, ?forClose: bool) =
         let close = defaultArg forClose false
         if close && filled > 0 && not fillingUrgent then seal filled true |> ignore
+        elif interactive && not close && filled > 0 && not fillingUrgent
+             && encoder.Head + 1UL < grantLimit && encoder.HeldSteps + 1 < encoder.Capacity
+             && urgent.Count < urgentLimit then
+            seal filled true |> ignore
         elif not interactive && not close && fillingUrgent && filled > 0 then seal filled true |> ignore
         let can =
             if close then this.CanFillClose

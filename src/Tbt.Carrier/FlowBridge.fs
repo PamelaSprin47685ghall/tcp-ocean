@@ -451,9 +451,11 @@ type FlowBridge(target: EndPoint voption) =
             | socket ->
                 let len = stageLen.[slot]
                 if len + data.Length <= stageCap then
-                    // Stage it; flush once half full, the rest at the end of the round.
+                    // Stage it; flush immediately for sub-symbol interactive/tail chunks or once
+                    // half full, keeping bulk full-symbol writes batched to save syscalls.
                     appendStage slot data
-                    if stageLen.[slot] >= stageCap / 2 then flushSlot slot |> ignore
+                    if data.Length < 1024 || stageLen.[slot] >= stageCap / 2 then
+                        flushSlot slot |> ignore
                     data.Length
                 elif not (flushSlot slot) then
                     // The socket is full: take what still fits in the stage.

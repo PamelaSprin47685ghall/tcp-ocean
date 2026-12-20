@@ -621,6 +621,9 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     let mutable batchHealthFilled = 0
     /// Last baseline RTT (ns) handed to the session, so an unchanged batch costs no call.
     let mutable lastCarrierMinRttNs = Int64.MaxValue
+    /// Interactive activity window for Express Low-Queue Path protection (2 s hold after last interactive source).
+    let mutable lastInteractiveSources = 0L
+    let mutable interactiveActiveUntilNs = 0L
     /// writeBatch gate diagnostics. Cumulative; the difference between two
     /// Describe windows is the per-window rate.
     let mutable gate1Pass = 0L
@@ -795,16 +798,19 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
     /// take both a cell and its parity. With a single healthy path the preference chain degrades to
     /// that path, and cell and parity share it — accepted, because refusing to send at all would
     /// cost far more than a correlated loss.
-    let pickLeastQueued (live: IPath[]) (scanLimit: int) (maxUnsent: int) (usePathCeiling: bool) (fl: int) (excludePath: uint16) : int =
+    let pickLeastQueued (live: IPath[]) (scanLimit: int) (maxUnsent: int) (usePathCeiling: bool) (fl: int) (excludePath: uint16) (requireCredit: bool) (expressIdx: int) : int =
         // Returns a RANK position (an index into `rankedOrder`), or -1. The caller resolves the
         // path with `live.[rankedOrder.[pos]]`; returning the rank rather than the path position
         // is what lets the interactive lane debit the same weighted credit the bulk passes use.
         let mutable bestPos = -1
-        let mutable bestUnsent = Int32.MaxValue
+        let mutable bestScore = Int64.MaxValue
         let mutable tierPos = -1
-        let mutable tierUnsent = Int32.MaxValue
+        let mutable tierScore = Int64.MaxValue
         let mutable anyPos = -1
-        let mutable anyUnsent = Int32.MaxValue
+        let mutable anyScore = Int64.MaxValue
+        let fallbackRttHalfUs =
+            if lastCarrierMinRttNs < Int64.MaxValue && lastCarrierMinRttNs > 0L then lastCarrierMinRttNs / 2000L
+            else 0L
         let mutable k = 0
         while k < scanLimit do
             let idx = rankedOrder.[k]
@@ -816,10 +822,16 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             // cap at each path's own `pathPass2 + 4 * fl` (matching RateGroup's 4*fl urgent
             // headroom, clamped by `maxUnsent`), so a 2-3 frame ping clears a 32 KiB bulk queue
             // while a 20-frame fresh-flow burst cannot bypass the path's write gate up to 256 KiB.
-            if link.Alive && link.CanBeginFrame then
+            let canBegin =
+                match link with
+                | :? IUrgentPath as up when up.CanBeginUrgentFrame -> true
+                | _ -> link.CanBeginFrame
+            let creditOk =
+                not requireCredit || idx = expressIdx || ensureCredit link k >= int64 fl
+            if link.Alive && canBegin && creditOk then
+                let h = if k < batchHealthFilled then batchHealth.[k] else healthOf link
                 let limit =
                     if usePathCeiling then
-                        let h = if k < batchHealthFilled then batchHealth.[k] else healthOf link
                         let struct (_, pathPass2) =
                             WriteGate.rateAwareLimits maxUnsent h.Valid h.RateValid h.DeliveryRate (int h.CaState) h.CwndBytes
                         let headroom = 4 * fl
@@ -830,15 +842,28 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                     else maxUnsent
                 let u = notSentBounded idx link limit
                 if u <= limit then
-                    if u < anyUnsent then
-                        anyUnsent <- u
+                    // ETA-aware latency score (microseconds): one-way propagation (RTT/2) plus
+                    // estimated kernel queue drain time `(u + fl) / deliveryRate`. Degrades cleanly
+                    // to raw unsent bytes when no RTT sample exists (cold start / mock tests).
+                    let score =
+                        if h.Valid && h.RttUs > 0u then
+                            let drainUs =
+                                if h.RateValid && h.DeliveryRate > 0L then
+                                    (int64 (max 0 u + fl) * 1_000_000L) / h.DeliveryRate
+                                else int64 (max 0 u + fl)
+                            int64 h.RttUs / 2L + drainUs
+                        elif fallbackRttHalfUs > 0L then
+                            fallbackRttHalfUs + int64 (max 0 u + fl)
+                        else int64 u
+                    if score < anyScore then
+                        anyScore <- score
                         anyPos <- k
                     if pathTiers.[idx] < 2 then
-                        if u < tierUnsent then
-                            tierUnsent <- u
+                        if score < tierScore then
+                            tierScore <- score
                             tierPos <- k
-                        if link.PathId <> excludePath && u < bestUnsent then
-                            bestUnsent <- u
+                        if link.PathId <> excludePath && score < bestScore then
+                            bestScore <- score
                             bestPos <- k
             k <- k + 1
         if bestPos >= 0 then bestPos
@@ -948,14 +973,23 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 // every socket can sit in SACK Recovery with a deep backlog, and an ACK or
                 // credit frame that waits there freezes the peer's loop for seconds. They go
                 // on the shallowest path but with no ceiling (Int32.MaxValue).
-                let pos = pickLeastQueued live n Int32.MaxValue false fl UInt16.MaxValue
+                let pos = pickLeastQueued live n Int32.MaxValue false fl UInt16.MaxValue false -1
                 if pos < 0 then
                     idle <- true
                 else
                     let link = live.[rankedOrder.[pos]]
                     let mutable frame = Span<byte>.Empty
-                    if link.TryBeginFrame(&frame) && session.TryProduce(link.PathId, frame, true) then
-                        link.CommitFrame()
+                    let mutable usedUrgent = false
+                    let begun =
+                        match link with
+                        | :? IUrgentPath as up when up.TryBeginUrgentFrame(&frame) ->
+                            usedUrgent <- true
+                            true
+                        | _ -> link.TryBeginFrame(&frame)
+                    if begun && session.TryProduce(link.PathId, frame, true) then
+                        if usedUrgent then
+                            (link :?> IUrgentPath).CommitUrgentFrame()
+                        else link.CommitFrame()
                         noteQueued rankedOrder.[pos] fl
                         framesOut <- framesOut + 1L
                         budget <- budget - 1
@@ -1032,6 +1066,27 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
             if weighted then
                 for k in 0 .. scanLimit - 1 do
                     refillWeightedCredit live.[rankedOrder.[k]] k fl maxRate batchRates.[k]
+            // Express Low-Queue Path protection: when >= 4 live paths exist and interactive
+            // traffic was seen within the last 2 s, keep the lowest-RTT healthy path shallow
+            // (<= 4 KiB bulk backlog) so pings never queue behind 32-131 KiB of bulk across all
+            // paths. Pure bulk sessions never activate this, preserving 100 % full-width throughput.
+            let curInterSources = session.InteractiveSources
+            if curInterSources > lastInteractiveSources || session.Tx.InteractiveWaiting then
+                lastInteractiveSources <- curInterSources
+                interactiveActiveUntilNs <- now + 2_000_000_000L
+            let mutable expressIdx = -1
+            if n >= 4 && now < interactiveActiveUntilNs then
+                let mutable bestExpressRtt = UInt32.MaxValue
+                let mutable fallbackExpressIdx = -1
+                for k in 0 .. scanLimit - 1 do
+                    let idx = rankedOrder.[k]
+                    if pathTiers.[idx] < 2 && live.[idx].Alive then
+                        if fallbackExpressIdx < 0 then fallbackExpressIdx <- idx
+                        let h = batchHealth.[k]
+                        if h.Valid && h.RttUs > 0u && h.RttUs < bestExpressRtt then
+                            bestExpressRtt <- h.RttUs
+                            expressIdx <- idx
+                if expressIdx < 0 then expressIdx <- fallbackExpressIdx
             // Phase 0.5: interactive cells take the shallowest path BEFORE the bulk passes run.
             //
             // An interactive cell admitted by the bulk passes lands at the tail of a 32-131 KiB
@@ -1064,26 +1119,37 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                 let interCap = min budget 8
                 let mutable sent = 0
                 while sent < interCap && budget > 0 && not idle && session.Tx.InteractiveWaiting do
-                    let pos = pickLeastQueued live n gatePass2 true fl lastInterPath
+                    let pos = pickLeastQueued live n gatePass2 true fl lastInterPath weighted expressIdx
                     // `pos < 0` short-circuits before the credit read, so no negative index is
                     // ever evaluated. No path inside the ceiling, or none with weighted credit
                     // this round, means stop: the lane must not steal bulk's share.
                     // `pos` may lie beyond the bulk scan: `ensureCredit` loads that rank from the
                     // path's own instance balance on first touch, so the lane never reads a value
                     // left by an earlier batch or by a different path in this one.
-                    if pos < 0 || (weighted && ensureCredit live.[rankedOrder.[pos]] pos < int64 fl) then
+                    if pos < 0 then
                         sent <- interCap
                     else
-                        let link = live.[rankedOrder.[pos]]
+                        let idx = rankedOrder.[pos]
+                        let link = live.[idx]
                         let mutable frame = Span<byte>.Empty
                         let allowed = not pace || (group.TryTakeUrgent(fl, fl) && pathAllows link.PathId fl now)
                         let uniqueBefore = session.Tx.UniqueRendered
-                        if allowed && link.TryBeginFrame(&frame)
+                        let mutable usedUrgent = false
+                        let begun =
+                            if not allowed then false
+                            else
+                                match link with
+                                | :? IUrgentPath as up when up.TryBeginUrgentFrame(&frame) ->
+                                    usedUrgent <- true
+                                    true
+                                | _ -> link.TryBeginFrame(&frame)
+                        if begun
                            && session.TryProduce(link.PathId, frame, false) then
                             let uniqueDelta = session.Tx.UniqueRendered - uniqueBefore
-                            link.CommitFrame()
-                            noteQueued rankedOrder.[pos] fl
-                            if weighted then deductCredit link pos fl 0L
+                            if usedUrgent then (link :?> IUrgentPath).CommitUrgentFrame()
+                            else link.CommitFrame()
+                            noteQueued idx fl
+                            if weighted && idx <> expressIdx then deductCredit link pos fl 0L
                             framesOut <- framesOut + 1L
                             budget <- budget - 1
                             progress <- true
@@ -1169,7 +1235,10 @@ type SessionCarrier(session: Session, bridge: FlowBridge, ?uplinkPace: bool, ?tu
                         // Cached sample only. A positive DeliveryRate scales the queue; no sample
                         // uses the 16 KiB probe inside rateAwareLimits, not the 64 KiB cwnd floor.
                         let struct (pathPass1, pathPass2) =
-                            WriteGate.rateAwareLimits gatePass2 h.Valid h.RateValid h.DeliveryRate (int h.CaState) h.CwndBytes
+                            let struct (p1, p2) =
+                                WriteGate.rateAwareLimits gatePass2 h.Valid h.RateValid h.DeliveryRate (int h.CaState) h.CwndBytes
+                            if idx = expressIdx then struct (0, min p2 4096)
+                            else struct (p1, p2)
                         let mutable frame = Span<byte>.Empty
                         // One probe per path per batch, plus a refresh only when the estimate has
                         // already crossed the limit this pass enforces. `gated` is a batch-level

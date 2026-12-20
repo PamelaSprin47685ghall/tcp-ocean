@@ -3,6 +3,18 @@
 本文件记录 TBTun 的重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。完整历史见 `git log` 与 `docs/DECISIONS.md`，本文件不追溯全部早期实验提交。
 
+## [0.3.1] - 2026-12-20
+
+端到端低时延优化版本：在不退化窗口编码、多路径调度与吞吐公平性的前提下，消除发送、传输与接收全链路上的结构性排队延迟。
+
+### 变更与优化
+
+- 发送步交互隔离（`Tbt.Session/TxHalf`）：交互流到达时若当前存在未封口的 bulk 半步，先封口送入普通队列再开启独立 urgent 步，消除交互包被最多 15 个 bulk cell 拖尾的问题。
+- 链路帧边界抢占（`Tbt.Carrier/AsyncPaths`）：新增 `IUrgentPath` 接口与 8 槽 `urgentSlab` 高优环形队列，在精确 TCP 帧边界上抢占已排队的 bulk 帧而不撕裂半发帧；同时将 `rxRoundsPerWake` 从 16 收敛至 4，并在 `RxChannel` 增加 `hiQueue` 使 `WinAck` 与 `EndOfBurst` 交互帧优先送达解码器。
+- ETA 感知选路与交互快车道（`Tbt.Carrier/SessionCarrier`）：升级 `pickLeastQueued` 引入 `requireCredit` 过滤与 ETA 评分；在 `paths >= 4` 且存在交互流量时，以 2 s 保持窗口为最低 RTT 健康路径启用交互快车道（收紧 bulk Pass 1/2 门限并豁免 Phase 0.5 weighted credit 门控），纯 bulk 场景零影响。
+- 本地流小包直刷与内核低延迟调优（`FlowBridge` / `SocketTuning` / `RxHalf`）：对小于单 symbol（`< 1024B`）的本地交互写入立即 `flushSlot`（大块写入保持 32 KiB 聚合），Linux 侧启用 `TCP_QUICKACK`，消除 `RxHalf` 冗余二次 `drainKnown`。
+- 新增 `tests/Tbt.Tests/LatencyWave1Tests.fs` 四项低时延对抗性单元测试。
+
 ## [0.3.0] - 2026-12-17
 
 成熟化里程碑：项目已在实际生产形态（内核 TCP 监听 + window codec + 默认 async）下运行，
@@ -53,4 +65,5 @@
   流回收僵尸/死锁与小步 parity、kernel 载体 NACK 时标与擦除记账时标一致（K7）、
   window 模式前沿洞快速修复（W1）与 rho 进展/字节抽水项（W4）。
 
+[0.3.1]: https://github.com/PamelaSprin47685ghall/tcp-ocean/releases/tag/v0.3.1
 [0.3.0]: https://github.com/PamelaSprin47685ghall/tcp-ocean/releases/tag/v0.3.0

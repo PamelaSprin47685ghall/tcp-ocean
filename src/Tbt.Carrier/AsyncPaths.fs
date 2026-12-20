@@ -51,6 +51,7 @@ type internal RxSpaceNotifiers(owner: obj, callbacks: Action[]) =
 [<Sealed>]
 type RxChannel() =
     let queue = ConcurrentQueue<RxFrame>()
+    let hiQueue = ConcurrentQueue<RxFrame>()
     // Low bits count both reservations and queued frames; the sign bit seals admission.
     let mutable occupancy = 0
     let wakeToken = [| 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]
@@ -77,7 +78,7 @@ type RxChannel() =
     /// Frames the session received already opened (session thread only).
     member _.PreOpenedCount = preOpened
     // Reservations are not yet consumable; only the queue represents ready work.
-    member _.HasItems = not queue.IsEmpty
+    member _.HasItems = not hiQueue.IsEmpty || not queue.IsEmpty
     member _.Count = Volatile.Read(&occupancy) &&& Int32.MaxValue
     member _.IsClosed = Volatile.Read(&occupancy) < 0
     member this.HasSpace = not this.IsClosed && this.Count < RxChannel.MaxQueued
@@ -100,6 +101,9 @@ type RxChannel() =
 
     member private _.DropQueued() =
         let mutable frame = Unchecked.defaultof<RxFrame>
+        while hiQueue.TryDequeue(&frame) do
+            Interlocked.Decrement(&occupancy) |> ignore
+            ArrayPool<byte>.Shared.Return frame.Data
         while queue.TryDequeue(&frame) do
             Interlocked.Decrement(&occupancy) |> ignore
             ArrayPool<byte>.Shared.Return frame.Data
@@ -156,7 +160,18 @@ type RxChannel() =
     member internal this.PublishReserved(frame: RxFrame) =
         // Dispose and every late producer drain after observing the sealed state.
         // Thus publication on either side of disposal has a cleanup owner.
-        queue.Enqueue frame
+        let isPriority =
+            frame.Opened
+            && frame.Length >= Layout.MetaOffset + 2
+            && (let t = frame.Data.[Layout.MetaOffset]
+                let f = frame.Data.[Layout.MetaOffset + 1]
+                t = byte CellType.WinAck
+                || t = byte CellType.Ctrl
+                || t = byte CellType.FlowState
+                || t = byte CellType.Heartbeat
+                || (t = byte CellType.Data && (f &&& 1uy) <> 0uy))
+        if isPriority then hiQueue.Enqueue frame
+        else queue.Enqueue frame
         if this.IsClosed then this.DropQueued()
 
     member internal this.EnqueueReserved(frame: RxFrame) =
@@ -207,7 +222,7 @@ type RxChannel() =
         let mutable pendingRelease = 0
         let mutable removed = false
         try
-            while delivered < budget && queue.TryDequeue(&frame) do
+            while delivered < budget && (hiQueue.TryDequeue(&frame) || queue.TryDequeue(&frame)) do
                 removed <- true
                 pendingRelease <- pendingRelease + 1
                 try
@@ -458,6 +473,13 @@ type AsyncPollerGroup(threadCount: int) as this =
             if fd >= 0 then Native.sysClose fd |> ignore
         if wakeFd >= 0 then Native.sysClose wakeFd |> ignore
 
+/// Optional fast-path TX bypass for control and interactive frames so they jump ahead of
+/// queued bulk frames in user-space without tearing TCP frame boundaries.
+type IUrgentPath =
+    abstract CanBeginUrgentFrame: bool
+    abstract TryBeginUrgentFrame: frame: byref<Span<byte>> -> bool
+    abstract CommitUrgentFrame: unit -> unit
+
 /// One TCP path whose socket is driven by an IO thread.
 ///
 /// The session thread calls TryBeginFrame/CommitFrame exactly as it does on
@@ -474,7 +496,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     static let maxFrame = max 2048 Layout.BootFrameLength
     /// ReceiveInto rounds one wake may run. Bounded so one busy path cannot hold the
     /// IO thread past the moment another path's readiness must be served.
-    static let rxRoundsPerWake = 16
+    static let rxRoundsPerWake = 4
     let mutable pathId = 0us
     // The negotiated length is fixed before the path is transferred to its IO owner.
     let frameLength = initialFrameLength
@@ -492,6 +514,23 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     // One packed slab, returned after both the session and IO owners release it.
     let mutable rxBuf: byte[] | null = rx
     let mutable txSlab: byte[] | null = ArrayPool<byte>.Shared.Rent(slotCount * stride)
+    static let urgentSlotCount = 8
+    static let urgentCursorLimit = urgentSlotCount * 2
+    let mutable urgentSlab: byte[] | null = ArrayPool<byte>.Shared.Rent(urgentSlotCount * stride)
+    let urgentSent: int[] = Array.zeroCreate urgentSlotCount
+    let mutable urgentHead = 0
+    let mutable urgentTail = 0
+    let urgentSlotOf cursor = if cursor >= urgentSlotCount then cursor - urgentSlotCount else cursor
+    let urgentAdvance cursor count =
+        let next = cursor + count
+        if next >= urgentCursorLimit then next - urgentCursorLimit else next
+    let urgentPending head tail =
+        let distance = head - tail
+        if distance < 0 then distance + urgentCursorLimit else distance
+    let urgentPendingSnapshot () =
+        let tail = Volatile.Read(&urgentTail)
+        let head = Volatile.Read(&urgentHead)
+        min urgentSlotCount (urgentPending head tail)
     /// Set when a producer found the tx ring full and stopped submitting. The IO thread clears
     /// it and wakes the session channel as soon as the ring drains, so a full ring costs one
     /// eventfd round trip instead of a polling interval (or a busy spin).
@@ -550,6 +589,9 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             match Interlocked.Exchange(&txSlab, null) with
             | null -> ()
             | t -> ArrayPool<byte>.Shared.Return t
+            match Interlocked.Exchange(&urgentSlab, null) with
+            | null -> ()
+            | u -> ArrayPool<byte>.Shared.Return u
 
     member _.Id with get () = pathId and set value = pathId <- value
     member _.Length
@@ -710,6 +752,89 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                 if isAlive && len > 0 && len <= maxFrame then Volatile.Write(&txFullWait, 1)
                 false
 
+    member private this.BeginUrgentFrame(frame: byref<Span<byte>>) =
+        let len = frameLength
+        match urgentSlab with
+        | null -> false
+        | slab ->
+            let isAlive = Volatile.Read(&alive) = 1
+            let hasRoom = urgentPending (Volatile.Read(&urgentHead)) (Volatile.Read(&urgentTail)) < urgentSlotCount
+            if WriteGate.canBegin isAlive len maxFrame hasRoom then
+                let slot = urgentSlotOf (Volatile.Read(&urgentHead))
+                urgentSent.[slot] <- 0
+                frame <- Span(slab, slot * stride, len)
+                true
+            else false
+
+    /// Finish a single partially-sent bulk frame at txTail so urgent frames never tear TCP frame boundaries.
+    member private this.FinishPartialBulk(progress: byref<bool>) =
+        match txSlab with
+        | null -> false
+        | slab ->
+            let tail = txTail
+            let slot = slotOf tail
+            let offset = txSent.[slot]
+            if offset <= 0 then true
+            else
+                let rem = frameLength - offset
+                let mutable err = SocketError.Success
+                Interlocked.Increment(&sendAttempts) |> ignore
+                let n = socket.Send(ReadOnlySpan<byte>(slab, slot * stride + offset, rem), SocketFlags.None, &err)
+                if err = SocketError.WouldBlock then
+                    Interlocked.Increment(&wouldBlockCount) |> ignore
+                    Volatile.Write(&txBlocked, 1)
+                    false
+                elif err <> SocketError.Success then
+                    this.FailSocket()
+                    false
+                elif n <= 0 then
+                    Volatile.Write(&txBlocked, 1)
+                    false
+                else
+                    bytesWritten <- bytesWritten + int64 n
+                    progress <- true
+                    if n = rem then
+                        txSent.[slot] <- 0
+                        Volatile.Write(&txTail, advance tail 1)
+                        true
+                    else
+                        txSent.[slot] <- offset + n
+                        false
+
+    /// Send one contiguous run of committed urgent frames.
+    member private this.SendUrgent(head: int, progress: byref<bool>) =
+        match urgentSlab with
+        | null -> false
+        | slab ->
+            let tail = urgentTail
+            let slot = urgentSlotOf tail
+            let count = min (urgentPending head tail) (urgentSlotCount - slot)
+            let offset = urgentSent.[slot]
+            let used = count * frameLength - offset
+            let mutable err = SocketError.Success
+            Interlocked.Increment(&sendAttempts) |> ignore
+            let n = socket.Send(ReadOnlySpan<byte>(slab, slot * stride + offset, used), SocketFlags.None, &err)
+            if err = SocketError.WouldBlock then
+                Interlocked.Increment(&wouldBlockCount) |> ignore
+                Volatile.Write(&txBlocked, 1)
+                false
+            elif err <> SocketError.Success then
+                this.FailSocket()
+                false
+            elif n <= 0 then
+                Volatile.Write(&txBlocked, 1)
+                false
+            else
+                bytesWritten <- bytesWritten + int64 n
+                progress <- true
+                let consumed = offset + n
+                let completed = consumed / frameLength
+                let partial = consumed % frameLength
+                if completed > 0 then urgentSent.[slot] <- 0
+                if partial > 0 then urgentSent.[slot + completed] <- partial
+                Volatile.Write(&urgentTail, urgentAdvance tail completed)
+                n = used
+
     /// Send one contiguous run of committed frames without copying to a gather buffer.
     /// The producer cannot reuse a slot until the release-store of txTail below.
     member private this.SendGathered(head: int, progress: byref<bool>) =
@@ -781,8 +906,14 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         if Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0 && this.PumpBootstrap() then
             let mutable go = true
             let mutable progress = false
-            while go && txTail <> Volatile.Read(&txHead) do
-                go <- this.SendGathered(Volatile.Read(&txHead), &progress)
+            while go && (urgentTail <> Volatile.Read(&urgentHead) || txTail <> Volatile.Read(&txHead)) do
+                // Never split an in-progress bulk frame across an urgent frame on the TCP stream.
+                if txTail <> Volatile.Read(&txHead) && txSent.[slotOf txTail] > 0 then
+                    go <- this.FinishPartialBulk(&progress)
+                elif urgentTail <> Volatile.Read(&urgentHead) then
+                    go <- this.SendUrgent(Volatile.Read(&urgentHead), &progress)
+                else
+                    go <- this.SendGathered(Volatile.Read(&txHead), &progress)
             // Bytes reached the kernel: unsent is now lower, so WriteGate may admit a
             // new frame at once. Without this wake the session thread waits out a timer.
             if progress then channel.Wake()
@@ -843,7 +974,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     /// Frames committed to the ring but not yet handed to the kernel, in bytes.
     member _.PendingTxBytes =
         let bootstrap = if isNull (Volatile.Read(&bootstrapTx)) then 0 else max 0 (initialEnd - Volatile.Read(&bootstrapStart))
-        bootstrap + pendingSnapshot () * frameLength
+        bootstrap + (pendingSnapshot () + urgentPendingSnapshot ()) * frameLength
 
     member private this.FailSocket() =
         if Interlocked.Exchange(&alive, 0) = 1 then
@@ -862,6 +993,11 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         // fenced clear of threadArmed, so a deferred wake can never be lost.
         Interlocked.Exchange(&txHead, advance head 1) |> ignore
         Volatile.Write(&wakePending, 1)
+
+    member this.CommitUrgentFrame() =
+        let head = Volatile.Read(&urgentHead)
+        Interlocked.Exchange(&urgentHead, urgentAdvance head 1) |> ignore
+        group.WakeThread(group.ThreadFor pathId)
 
     /// Deliver the one wake a batch owes its IO thread. The clean path costs a single cached read.
     member this.FlushTxWake() =
@@ -889,10 +1025,10 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         member this.PumpTx() = this.PumpTx()
         member _.HasPendingTx =
             Volatile.Read(&alive) = 1
-            && ((not (isNull (Volatile.Read(&bootstrapTx)))) || Volatile.Read(&txTail) <> Volatile.Read(&txHead))
+            && ((not (isNull (Volatile.Read(&bootstrapTx)))) || Volatile.Read(&urgentTail) <> Volatile.Read(&urgentHead) || Volatile.Read(&txTail) <> Volatile.Read(&txHead))
         member _.HasRunnableTx =
             Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0
-            && ((not (isNull (Volatile.Read(&bootstrapTx)))) || Volatile.Read(&txTail) <> Volatile.Read(&txHead))
+            && ((not (isNull (Volatile.Read(&bootstrapTx)))) || Volatile.Read(&urgentTail) <> Volatile.Read(&urgentHead) || Volatile.Read(&txTail) <> Volatile.Read(&txHead))
         member _.AcquireIoRef() = Interlocked.Increment(&bufRefs) |> ignore
         member _.ReleaseIoRef() =
             if Interlocked.Exchange(&ioReleased, 1) = 0 then
@@ -921,7 +1057,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             // refusals — 95.4 % of all admitted attempts — while the session thread spun at
             // full speed. The ring is part of the path's backlog, so it is part of this number.
             let bootstrap = if isNull (Volatile.Read(&bootstrapTx)) then 0 else max 0 (initialEnd - Volatile.Read(&bootstrapStart))
-            let queued = bootstrap + pendingSnapshot () * frameLength
+            let queued = bootstrap + (pendingSnapshot () + urgentPendingSnapshot ()) * frameLength
             let kernel = try probe.NotSent socket with _ -> 0
             if kernel < 0 then kernel else kernel + queued
         /// The tx ring is the queue: ask it before admitting, not after. Complete for this
@@ -950,6 +1086,19 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         member this.CommitFrameDeferred() = this.CommitFrameDeferred()
         member this.FlushTxWake() = this.FlushTxWake()
         member this.Close() = this.Close()
+
+    interface IUrgentPath with
+        member _.CanBeginUrgentFrame =
+            match urgentSlab with
+            | null -> false
+            | _ ->
+                WriteGate.canBegin
+                    (Volatile.Read(&alive) = 1)
+                    frameLength
+                    maxFrame
+                    (urgentPending (Volatile.Read(&urgentHead)) (Volatile.Read(&urgentTail)) < urgentSlotCount)
+        member this.TryBeginUrgentFrame(frame) = this.BeginUrgentFrame(&frame)
+        member this.CommitUrgentFrame() = this.CommitUrgentFrame()
 
     /// AsyncPathLink cached a `TCP_INFO` snapshot and a refresh cadence all along; it simply
     /// never said so. Without this declaration the carrier had to type-test the concrete class

@@ -299,10 +299,18 @@ module SocketTuning =
 
     /// Settings for a path socket: no Nagle, small unsent queue (Linux TCP_NOTSENT_LOWAT).
     /// clamp is TCP_WINDOW_CLAMP in bytes (default WindowClamp, spec ch. 9).
+    let private applyQuickAck (socket: Socket) =
+        if OperatingSystem.IsLinux() then
+            try socket.SetRawSocketOption(6, 12, ReadOnlySpan(BitConverter.GetBytes 1))
+            with
+            | :? SocketException -> ()
+            | :? ObjectDisposedException -> ()
+
     let pathWith (socket: Socket, clamp: int, notsentLowat: int, userTimeoutMs: int) =
         applySoMark socket
         let notsentLowat = if notsentLowat <= 0 then NotSentLimit else notsentLowat
         socket.NoDelay <- true
+        applyQuickAck socket
         // Linux TCP_CONGESTION (level 6, option 13). Some hosts default to cubic;
         // on a path carrying a 14-19 % retransmit rate cubic collapsed cwnd to
         // 2-4 MSS, so the client's ACK stream arrived late and the peer's BBR (it
@@ -364,6 +372,7 @@ module SocketTuning =
     /// is then capped at rcvbuf / RTT regardless of how many carrier paths exist.
     let local (socket: Socket) =
         socket.NoDelay <- true
+        applyQuickAck socket
         try socket.ReceiveBufferSize <- flowRecvBufFor (rmemMax ()) with :? SocketException -> ()
 
     /// Linux TCP_FASTOPEN_CONNECT (30). No-op where the kernel rejects client TFO.

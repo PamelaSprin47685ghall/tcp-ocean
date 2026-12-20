@@ -1070,8 +1070,9 @@ type RxHalf(symbolSize: int, field: CodeField, codec: RxCodec, opener: CellOpene
         | CellType.Booster -> decoderL.Value.OfferBooster(m.StepId, int m.StepUsed, int m.Slot, symbol) |> ignore
         | _ -> counters.Unsupported <- counters.Unsupported + 1L
         drainKnown now
-        if window.IsNone then serviceHold now false
-        drainKnown now
+        if window.IsNone then
+            serviceHold now false
+            drainKnown now
         match window with Some wd -> wd.Advance(now) | None -> ()
         // Release() is the only other caller and runs on its own slow cadence; folding here
         // keeps the estimate advancing even when Release is skipped or rare.

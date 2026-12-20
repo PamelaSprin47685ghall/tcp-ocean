@@ -39,6 +39,7 @@
     <Compile Include="PlatformTests.fs" />
     <Compile Include="WidenObserverTests.fs" />
     <Compile Include="Wave3AdversarialTests.fs" />
+    <Compile Include="LatencyWave1Tests.fs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="../vectors/*.json" CopyToOutputDirectory="PreserveNewest" LinkBase="vectors" />
