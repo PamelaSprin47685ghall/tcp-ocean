@@ -821,3 +821,131 @@ let ``async video path decodes wire bytes left pending when receive resumes afte
     Assert.Equal<byte[]>(boot, got.[0])
     for i in 0 .. frames.Length - 1 do Assert.Equal<byte[]>(frames.[i], got.[i + 1])
     sender.Close()
+
+// ---------------------------------------------------------------------------
+// Wire bytes left undecoded while the decoded buffer had no room at its tail.
+
+let private fld (o: obj) (name: string) =
+    let f = o.GetType().GetField(name, Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic)
+    Assert.False(isNull f, "missing field " + name)
+    f
+
+let private getF<'T> (o: obj) (name: string) = (fld o name).GetValue o :?> 'T
+let private setF (o: obj) (name: string) (v: obj) = (fld o name).SetValue(o, v)
+
+/// Arrange an async video path (driven by hand, no IO thread) in the state
+/// `not rxPaused`, `wireWaitsForRoom = true`, with decoded bytes parked at
+/// [rxStart0, rxStart0 + parked.Length) and `frames` sitting undecoded in wireBuf,
+/// then pump it like the IO loop while the peer sends nothing more.
+let private pendingWireScenario (rxStart0: int) (parked: byte[]) (frames: byte[][]) =
+    let a, b = socketPair ()
+    let sender = PathLink(a.Client, SocketTuning.probe ())
+    sender.EnableVideo()
+    sender.Queue(ReadOnlySpan(HttpVideo.requestHead "video.example"))
+    let boot = pattern 1087 71
+    sender.Queue(ReadOnlySpan boot)
+    while not sender.TxIdle do sender.Send() |> ignore
+    let lb = serverVideoLinkSent b.Client
+    Assert.Equal<byte[]>(boot, pump lb 1087)
+    let group = new AsyncPollerGroup(1)
+    let channel = new RxChannel()
+    let path = AsyncPathLink.TakeOver(lb, group, channel, 16)
+    (path :> IPath).Attach(CollectOwner() :> IPathOwner)
+    let io = path :> IPathIo
+    let p = path :> obj
+    let dec = getF<obj> p "wrapperIn"
+    let betweenChunks = not (getF<bool> dec "inChunk") && getF<int> dec "packetLen" = 0 && getF<int> dec "afterChunk" = 0
+    // Encode the frames the way the peer would, and park them undecoded in wireBuf.
+    let wireBytes = encodeAll [| for f in frames -> f |]
+    let wire = getF<byte[]> p "wireBuf"
+    Assert.True(wireBytes.Length <= wire.Length)
+    Buffer.BlockCopy(wireBytes, 0, wire, 0, wireBytes.Length)
+    setF p "wireStart" 0
+    setF p "wireEnd" wireBytes.Length
+    let rxBuf = getF<byte[]> p "rxBuf"
+    Buffer.BlockCopy(parked, 0, rxBuf, rxStart0, parked.Length)
+    setF p "rxStart" rxStart0
+    setF p "rxEnd" (rxStart0 + parked.Length)
+    setF p "rxPaused" false
+    setF p "wireWaitsForRoom" true
+    let poller = new Poller()
+    io.WatchForIo poller
+    poller.Wait 0 |> ignore
+    let readable = poller.IsReadable path.Socket
+    let runnableBefore = io.HasRunnableRx
+    let owner = CollectOwner()
+    let got = ResizeArray<byte[]>()
+    let collect () =
+        owner.Frames.Clear()
+        channel.Drain(owner :> IPathOwner) |> ignore
+        for fr in owner.Frames do got.Add fr
+    let sw = Diagnostics.Stopwatch.StartNew()
+    let mutable pumps = 0
+    io.PumpRx poller
+    pumps <- pumps + 1
+    collect ()
+    // Mimic the IO loop: keep pumping while the path claims runnable input.
+    while io.HasRunnableRx && pumps < 100000 && sw.ElapsedMilliseconds < 3000L do
+        io.PumpRx poller
+        pumps <- pumps + 1
+        collect ()
+    let result =
+        {| BetweenChunks = betweenChunks
+           RunnableBefore = runnableBefore
+           Readable = readable
+           Pumps = pumps
+           RunnableAfter = io.HasRunnableRx
+           WireLeft = getF<int> p "wireEnd" - getF<int> p "wireStart"
+           Frames = got.ToArray()
+           Paused = getF<bool> p "rxPaused"
+           Failed = getF<bool> p "wrapFailed"
+           Alive = (path :> IPath).Alive |}
+    (path :> IPath).Close()
+    (channel :> IDisposable).Dispose()
+    (poller :> IDisposable).Dispose()
+    sender.Close()
+    a.Dispose()
+    b.Dispose()
+    result
+
+[<Fact>]
+let ``async video path decodes wire left waiting for room without a new socket event (compaction edge)`` () =
+    // Parked decoded bytes: 41 whole frames plus the first 833 bytes of the next frame.
+    let parkedFrames = [| for i in 1 .. 41 -> pattern 1087 (80 + i) |]
+    let next = pattern 1087 130
+    let parked = Array.append (Array.concat parkedFrames) next.[0..832]
+    let rxStart0 = 20000
+    let rxEnd0 = rxStart0 + parked.Length
+    Assert.True(rxStart0 > 0 && rxStart0 <= 32768)
+    Assert.True(rxEnd0 > 65354)
+    Assert.True(65536 - rxEnd0 <= HttpVideo.MaxPacketPayload)
+    Assert.True(65536 - parked.Length > HttpVideo.MaxPacketPayload)
+    // Wire carries the rest of the partial frame plus 5 more frames.
+    let more = [| for i in 1 .. 5 -> pattern 1087 (140 + i) |]
+    let wireInner = Array.append next.[833..] (Array.concat more)
+    let r = pendingWireScenario rxStart0 parked [| wireInner |]
+    Assert.True(r.BetweenChunks, "decoder was not between chunks after the handshake")
+    Assert.False(r.Readable, "socket readable: test would not isolate the no-event path")
+    Assert.True(r.RunnableBefore, "arranged state is not reported runnable")
+    Assert.False(r.Failed)
+    Assert.True(r.Alive)
+    Assert.False(r.Paused)
+    let expected = Array.concat [ Array.concat parkedFrames; next; wireInner.[1087 - 833 ..] ]
+    let gotBytes = if r.Frames.Length = 0 then [||] else Array.concat r.Frames
+    Assert.True(not r.RunnableAfter, sprintf "HasRunnableRx stayed true after %d pumps (wire left %d)" r.Pumps r.WireLeft)
+    Assert.Equal(0, r.WireLeft)
+    Assert.Equal(41 + 1 + 5, r.Frames.Length)
+    Assert.Equal<byte[]>(expected, gotBytes)
+
+[<Fact>]
+let ``async video path decodes wire left waiting for room without a new socket event (compacted buffer)`` () =
+    let frames = [| for i in 1 .. 6 -> pattern 1087 (160 + i) |]
+    let r = pendingWireScenario 0 [||] frames
+    Assert.True r.BetweenChunks
+    Assert.False r.Readable
+    Assert.True r.RunnableBefore
+    Assert.False r.Failed
+    Assert.True(not r.RunnableAfter, sprintf "HasRunnableRx stayed true after %d pumps (wire left %d)" r.Pumps r.WireLeft)
+    Assert.Equal(0, r.WireLeft)
+    Assert.Equal(frames.Length, r.Frames.Length)
+    for i in 0 .. frames.Length - 1 do Assert.Equal<byte[]>(frames.[i], r.Frames.[i])

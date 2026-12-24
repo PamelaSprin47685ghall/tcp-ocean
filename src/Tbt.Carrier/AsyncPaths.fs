@@ -712,7 +712,10 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         | decBuf, wBuf, decoder ->
             let mutable go = not wrapFailed
             while go && wireEnd > wireStart do
-                if rxStart > 0 && (rxStart = rxEnd || rxStart > bufferLength / 2) then
+                // Also compact when the tail has no room for one packet: HasRunnableRx judges
+                // room after compaction, so leaving the consumed prefix in place would report
+                // room that decoding never uses and spin the IO thread.
+                if rxStart > 0 && (rxStart = rxEnd || rxStart > bufferLength / 2 || bufferLength - rxEnd <= HttpVideo.MaxPacketPayload) then
                     Buffer.BlockCopy(decBuf, rxStart, decBuf, 0, rxEnd - rxStart)
                     rxEnd <- rxEnd - rxStart
                     rxStart <- 0
@@ -1147,6 +1150,11 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                 // Wire bytes left undecoded while paused (decoded buffer was full)
                 // must be decoded now, even if the socket has nothing new to read.
                 if video then this.DrainPendingWire true
+            // Wire bytes left undecoded because the decoded buffer had no room at its tail;
+            // QueueFrames has since freed room. Decode them now even if the socket has
+            // nothing new, otherwise wireWaitsForRoom keeps HasRunnableRx true forever.
+            if video && not rxPaused && wireWaitsForRoom && bufferLength - (rxEnd - rxStart) > HttpVideo.MaxPacketPayload then
+                this.DrainPendingWire true
             if not rxPaused && poller.IsReadable socket then
                 let mutable more = true
                 let mutable rounds = 0

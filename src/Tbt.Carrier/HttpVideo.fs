@@ -181,10 +181,8 @@ type Encoder() =
         chunkTarget <- this.PlanChunkTarget()
         chunkStart
 
-    /// Close the open chunk. Returns the new end position and, in shift, how many
-    /// bytes the chunk moved left (0 when nothing was closed).
-    member private _.CloseChunk(dst: byte[], pos: int, shift: byref<int>) =
-        shift <- 0
+    /// Close the open chunk. Returns the new end position.
+    member private _.CloseChunk(dst: byte[], pos: int) =
         if chunkOpen then
             let size = pos - chunkStart
             let digits =
@@ -197,7 +195,6 @@ type Encoder() =
             if unused > 0 then
                 Buffer.BlockCopy(dst, chunkStart, dst, chunkStart - unused, size)
                 chunkStart <- chunkStart - unused
-                shift <- unused
             let p = pos - unused
             let hdr = chunkStart - headerLen
             let digit (d: int) = if d < 10 then byte (48 + d) else byte (87 + d)
@@ -215,8 +212,7 @@ type Encoder() =
     member private this.EndPacket(dst: byte[], pos: int) =
         let p = pos + PacketSize
         if p - chunkStart >= chunkTarget then
-            let mutable shift = 0
-            this.CloseChunk(dst, p, &shift)
+            this.CloseChunk(dst, p)
         else p
 
     member private this.WriteNull(dst: byte[], pos: int) =
@@ -268,8 +264,7 @@ type Encoder() =
             started <- true
             p <- this.WritePrologue(dst, p)
         if not coalesce && chunkOpen then
-            let mutable shift = 0
-            p <- this.CloseChunk(dst, p, &shift)
+            p <- this.CloseChunk(dst, p)
         if shaping then
             for _ in 1 .. randomBetween 0 2 do
                 p <- this.WriteNull(dst, p)
@@ -287,15 +282,13 @@ type Encoder() =
         // Close the chunk unless coalescing may continue it: shaping keeps small
         // chunks, bulk closes at the call end only when the chunk is large.
         if not coalesce then
-            let mutable shift = 0
-            pos <- this.CloseChunk(dst, pos, &shift)
+            pos <- this.CloseChunk(dst, pos)
         pos - start
 
     /// Close an open chunk (call before the bytes must be parseable by the peer
     /// and nothing more will be coalesced: always safe, costs one chunk frame).
     member this.Finish(dst: byte[], start: int) =
-        let mutable shift = 0
-        let p = this.CloseChunk(dst, start, &shift)
+        let p = this.CloseChunk(dst, start)
         p - start
 
     member _.ChunkOpen = chunkOpen
