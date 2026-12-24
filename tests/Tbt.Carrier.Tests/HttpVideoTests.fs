@@ -280,3 +280,544 @@ let ``legacy peer heads keep the plain path unwrapped`` () =
     Assert.False lb.VideoEnabled
     Assert.Equal<byte[]>(boot, pump lb 1087)
     lb.Close()
+// ---------------------------------------------------------------------------
+// Review fixes for PR #8: regression tests.
+
+let private chunkLines (wire: byte[]) =
+    let result = ResizeArray<string * int>()
+    let mutable at = 0
+    while at < wire.Length do
+        let eol = Array.IndexOf(wire, 13uy, at)
+        Assert.True(eol > at)
+        Assert.Equal(10uy, wire.[eol + 1])
+        let line = Encoding.ASCII.GetString(wire, at, eol - at)
+        let size = Convert.ToInt32(line, 16)
+        result.Add(line, size)
+        at <- eol + 2 + size + 2
+    result
+
+[<Fact>]
+let ``chunk size lines use minimal lowercase hex without leading zeros`` () =
+    let writes = [| pattern 1087 1; pattern 40 2; pattern 1415 3; pattern 300 4; pattern 40000 5; pattern 1415 6 |]
+    let mutable sawTwoDigits = false
+    let mutable sawFourDigits = false
+    for _ in 1 .. 10 do
+        let wire = encodeAll writes
+        for line, size in chunkLines wire do
+            Assert.Equal(size.ToString "x", line)
+            Assert.False(line.Length > 1 && line.[0] = '0')
+            if line.Length = 2 then sawTwoDigits <- true
+            if line.Length = 4 then sawFourDigits <- true
+        Assert.Equal<byte[]>(Array.concat writes, decodeAll wire 3)
+    Assert.True(sawTwoDigits, "no two-digit chunk size line")
+    // encodeAll finishes (closes) every chunk, so bulk chunks are capped by MaxChunkPayload.
+    let e = HttpVideo.Encoder()
+    let big = pattern 200000 7
+    let buf = Array.zeroCreate<byte> (HttpVideo.encodedBound big.Length)
+    let mutable pos = 0
+    pos <- pos + e.Encode(ReadOnlySpan big, buf, 0, true)
+    for _ in 1 .. 12 do
+        pos <- pos + e.Encode(ReadOnlySpan(pattern 3000 8), buf, pos, true)
+    pos <- pos + e.Finish(buf, pos)
+    for line, size in chunkLines buf.[0 .. pos - 1] do
+        Assert.Equal(size.ToString "x", line)
+        if line.Length = 4 then sawFourDigits <- true
+    Assert.True(sawFourDigits, "no four-digit chunk size line")
+
+/// A data packet carrying declared inner bytes (adaptation field absent).
+let private dataPacket (payload: byte[]) (declared: int) =
+    let p = Array.create 188 0xFFuy
+    p.[0] <- 0x47uy
+    p.[1] <- 0x01uy
+    p.[2] <- 0x01uy
+    p.[3] <- 0x10uy
+    p.[4] <- byte (declared >>> 8)
+    p.[5] <- byte declared
+    Array.blit payload 0 p 6 payload.Length
+    p
+
+let private chunkOf (payload: byte[]) =
+    let head = Encoding.ASCII.GetBytes(payload.Length.ToString "x" + "\r\n")
+    Array.concat [ head; payload; [| 13uy; 10uy |] ]
+
+[<Fact>]
+let ``decode with a small output limit never writes past it and resumes without loss`` () =
+    let pieces = ResizeArray<byte[]>()
+    let expect = ResizeArray<byte>()
+    let rnd = Random 7
+    pieces.Add HttpVideo.patPacket
+    pieces.Add HttpVideo.pmtPacket
+    for i in 0 .. 300 do
+        let kind = rnd.Next 4
+        if kind = 3 then
+            let n = Array.create 188 0xFFuy
+            n.[0] <- 0x47uy; n.[1] <- 0x1Fuy; n.[2] <- 0xFFuy; n.[3] <- 0x10uy
+            pieces.Add n
+        else
+            let len = if kind = 0 then 0 elif kind = 1 then 1 + rnd.Next 40 else 182
+            let payload = pattern len (i + 1)
+            pieces.Add(dataPacket payload len)
+            expect.AddRange payload
+    let wire = ResizeArray<byte>()
+    let mutable k = 0
+    while k < pieces.Count do
+        let take = min (1 + rnd.Next 5) (pieces.Count - k)
+        wire.AddRange(chunkOf (Array.concat (pieces.GetRange(k, take))))
+        k <- k + take
+    let wire = wire.ToArray()
+    let expect = expect.ToArray()
+    for outCap in [ 182; 183; 200; 364; 400 ] do
+        for piece in [ 1; 2; 187; 188; 189; 1000 ] do
+            let d = HttpVideo.Decoder()
+            let guard = Array.create (outCap + 64) 0xEEuy
+            let got = ResizeArray<byte>()
+            let mutable at = 0
+            let mutable held = 0
+            let mutable calls = 0
+            while at < wire.Length && not d.Failed do
+                calls <- calls + 1
+                Assert.True(calls < 1000000, "decoder stalled")
+                let n = min piece (wire.Length - at)
+                let struct (used, produced) = d.Decode(ReadOnlySpan(wire, at, n), guard, held, outCap)
+                Assert.True(held + produced <= outCap)
+                for j in outCap .. guard.Length - 1 do Assert.Equal(0xEEuy, guard.[j])
+                got.AddRange(guard.[held .. held + produced - 1])
+                at <- at + used
+                held <- held + produced
+                if outCap - held < HttpVideo.MaxPacketPayload || rnd.Next 3 = 0 then held <- 0
+            Assert.False d.Failed
+            Assert.Equal<byte[]>(expect, got.ToArray())
+
+[<Fact>]
+let ``encodedBound covers worst-case shaping output for batched writes`` () =
+    let rnd = Random 11
+    for _ in 1 .. 40 do
+        let e = HttpVideo.Encoder()
+        for i in 1 .. 300 do
+            let n = 1 + rnd.Next 20
+            let buf = Array.zeroCreate<byte> (HttpVideo.encodedBound n)
+            let w = e.Encode(ReadOnlySpan(pattern n i), buf, 0, true)
+            let f = e.Finish(buf, w)
+            Assert.True(w + f <= HttpVideo.encodedBound n, sprintf "tiny write %d: %d > %d" n (w + f) (HttpVideo.encodedBound n))
+    for size in [ 16 * 1368; 32 * 1368; 32 * 2048; 1; 15; 16; 17 ] do
+        for _ in 1 .. 20 do
+            let e2 = HttpVideo.Encoder()
+            let buf = Array.zeroCreate<byte> (HttpVideo.encodedBound size + 4096)
+            let w = e2.Encode(ReadOnlySpan(pattern size size), buf, 0, true)
+            let f = e2.Finish(buf, w)
+            Assert.True(w + f <= HttpVideo.encodedBound size, sprintf "batch %d: %d > bound %d" size (w + f) (HttpVideo.encodedBound size))
+    Assert.True(HttpVideo.encodedBound 0 > 0)
+    Assert.True(HttpVideo.encodedBound Int32.MaxValue > 0)
+
+[<Fact>]
+let ``innerSeen saturates and never falls back into shaping after 2 GiB`` () =
+    let e = HttpVideo.Encoder()
+    let block = pattern (1 <<< 20) 5
+    let buf = Array.zeroCreate<byte> (HttpVideo.encodedBound block.Length)
+    let mutable sent = 0L
+    while sent < 2200L * 1024L * 1024L do
+        let w = e.Encode(ReadOnlySpan block, buf, 0, true)
+        e.Finish(buf, w) |> ignore
+        sent <- sent + int64 block.Length
+        Assert.True(e.InnerSeen <= HttpVideo.ShapingBytes)
+    Assert.Equal(HttpVideo.ShapingBytes, e.InnerSeen)
+    let w = e.Encode(ReadOnlySpan(pattern 30000 6), buf, 0, true)
+    let f = e.Finish(buf, w)
+    let body = Array.concat (chunks buf.[0 .. w + f - 1])
+    let mutable p = 0
+    while p < body.Length do
+        let pid = ((int body.[p + 1] &&& 0x1F) <<< 8) ||| int body.[p + 2]
+        Assert.NotEqual(HttpVideo.PidNull, pid)
+        p <- p + 188
+
+let private failsOn (wire: byte[]) =
+    let d = HttpVideo.Decoder()
+    let output = Array.zeroCreate<byte> 65536
+    let mutable at = 0
+    let mutable calls = 0
+    while at < wire.Length && not d.Failed && calls < 1000 do
+        calls <- calls + 1
+        let struct (used, _) = d.Decode(ReadOnlySpan(wire, at, wire.Length - at), output, 0, output.Length)
+        at <- at + used
+        if used = 0 then at <- wire.Length
+    d.Failed
+
+[<Fact>]
+let ``malformed chunk extensions and line endings are rejected`` () =
+    let pkt = dataPacket (pattern 20 1) 20
+    let hex = pkt.Length.ToString "x"
+    let body = Array.concat [ pkt; [| 13uy; 10uy |] ]
+    let mk (line: string) = Array.concat [ Encoding.ASCII.GetBytes line; body ]
+    Assert.False(failsOn (mk (hex + ";foo=bar\r\n")))
+    Assert.False(failsOn (mk (hex + "\r\n")))
+    Assert.True(failsOn (mk (hex + "\n")))
+    Assert.True(failsOn (mk (hex + "\rX\n")))
+    Assert.True(failsOn (mk (hex + ";a\r\r\n")))
+    Assert.True(failsOn (mk (hex + ";" + System.String('a', 200) + "\r\n")))
+    Assert.True(failsOn (mk ("1;" + System.String('b', 5000))))
+    let within = hex + ";" + System.String('a', HttpVideo.MaxChunkHeaderLength - hex.Length - 1 - 2)
+    Assert.Equal(HttpVideo.MaxChunkHeaderLength, within.Length + 2)
+    Assert.False(failsOn (mk (within + "\r\n")))
+    let d = HttpVideo.Decoder()
+    let output = Array.zeroCreate<byte> 65536
+    let evil = mk ("1;" + System.String('c', 300) + "\r\n")
+    for i in 0 .. evil.Length - 1 do
+        if not d.Failed then d.Decode(ReadOnlySpan(evil, i, 1), output, 0, output.Length) |> ignore
+    Assert.True d.Failed
+
+[<Fact>]
+let ``AllowVideoDetect = false keeps a video request on the plain path`` () =
+    let a, b = socketPair ()
+    use a = a
+    use b = b
+    let lb = PathLink(b.Client, SocketTuning.probe ())
+    lb.AllowVideoDetect <- false
+    let head = HttpVideo.requestHead "video.example"
+    let boot = pattern 1087 23
+    a.Client.Send(Array.append head boot) |> ignore
+    takeHead lb
+    Assert.False lb.VideoEnabled
+    Assert.Equal<byte[]>(boot, pump lb 1087)
+    lb.Close()
+
+let private serverVideoLink (client: Socket) (server: Socket) =
+    let lb = PathLink(server, SocketTuning.probe ())
+    client.Send(HttpVideo.requestHead "video.example") |> ignore
+    takeHead lb
+    Assert.True lb.VideoEnabled
+    lb
+
+/// Server link whose peer already sent the video request head through its own link.
+let private serverVideoLinkSent (server: Socket) =
+    let lb = PathLink(server, SocketTuning.probe ())
+    takeHead lb
+    Assert.True lb.VideoEnabled
+    lb
+
+let private waitAvailable (s: Socket) (want: int) =
+    let deadline = Environment.TickCount64 + 5000L
+    while s.Available < want && Environment.TickCount64 < deadline do Thread.Sleep 2
+
+[<Fact>]
+let ``tx buffer growth keeps queued unsent bytes intact`` () =
+    let a, b = socketPair ()
+    use a = a
+    use b = b
+    a.Client.SendBufferSize <- 4096
+    b.Client.ReceiveBufferSize <- 4096
+    let la = PathLink(a.Client, SocketTuning.probe ())
+    la.EnableVideo()
+    la.Queue(ReadOnlySpan(HttpVideo.requestHead "video.example"))
+    let first = pattern 150000 41
+    la.Queue(ReadOnlySpan first)
+    Assert.False la.TxIdle
+    la.Send() |> ignore
+    Assert.False(la.TxIdle, "expected a partial send")
+    let second = pattern 400000 42
+    la.Queue(ReadOnlySpan second)
+    let lb = serverVideoLinkSent b.Client
+    let got = ResizeArray<byte>()
+    let want = first.Length + second.Length
+    lb.FrameLength <- 1
+    let deadline = Environment.TickCount64 + 20000L
+    while got.Count < want && Environment.TickCount64 < deadline do
+        if not la.TxIdle then la.Send() |> ignore
+        lb.Receive() |> ignore
+        let mutable f = Span<byte>.Empty
+        while lb.TryTakeFrame(&f) do got.Add f.[0]
+        Thread.Sleep 1
+    Assert.False lb.WrapperFailed
+    Assert.Equal<byte[]>(Array.append first second, got.ToArray())
+    la.Close()
+    lb.Close()
+
+type private FrameCollector() =
+    let frames = ResizeArray<byte[]>()
+    member _.Frames = frames
+    interface IPathOwner with
+        member _.OnFrame(_, frame) =
+            frames.Add(frame.ToArray())
+            0UL
+        member _.Frontier = 0UL
+        member _.ProduceFill(_, _) = false
+        member _.Fail(_) = ()
+
+let private drainBudgeted (link: PathLink) (poller: Poller) (budget: int) =
+    poller.Wait 1000 |> ignore
+    let mutable b = budget
+    link.ReceiveBudgeted(poller, &b)
+
+[<Fact>]
+let ``ReceiveBudgeted in video mode keeps tail frames on peer EOF`` () =
+    let a, b = socketPair ()
+    use a = a
+    use b = b
+    let la = PathLink(a.Client, SocketTuning.probe ())
+    la.EnableVideo()
+    la.Queue(ReadOnlySpan(HttpVideo.requestHead "video.example"))
+    let frames = [| pattern 1087 51; pattern 1087 52; pattern 1087 53 |]
+    for f in frames do la.Queue(ReadOnlySpan f)
+    while not la.TxIdle do la.Send() |> ignore
+    let lb = serverVideoLink a.Client b.Client
+    let owner = FrameCollector()
+    (lb :> IPath).Attach owner
+    use poller = new Poller(PollerBackend.Poll)
+    poller.WatchRead b.Client
+    waitAvailable b.Client 1
+    a.Client.Shutdown SocketShutdown.Send
+    Thread.Sleep 50
+    let mutable guard = 0
+    let mutable more = true
+    while more && guard < 20 do
+        more <- drainBudgeted lb poller 1
+        guard <- guard + 1
+    let got = owner.Frames |> Seq.toArray
+    Assert.Equal(3, got.Length)
+    for i in 0 .. 2 do Assert.Equal<byte[]>(frames.[i], got.[i])
+    la.Close()
+    lb.Close()
+
+[<Fact>]
+let ``ReceiveBudgeted in video mode reports buffered frames when budget is 0`` () =
+    let a, b = socketPair ()
+    use a = a
+    use b = b
+    let la = PathLink(a.Client, SocketTuning.probe ())
+    la.EnableVideo()
+    la.Queue(ReadOnlySpan(HttpVideo.requestHead "video.example"))
+    while not la.TxIdle do la.Send() |> ignore
+    let lb = serverVideoLinkSent b.Client
+    let owner = FrameCollector()
+    (lb :> IPath).Attach owner
+    // Frames arrive after Attach, so they stay buffered until ReceiveBudgeted takes them.
+    let frames = [| pattern 1087 54; pattern 1087 55 |]
+    for f in frames do la.Queue(ReadOnlySpan f)
+    while not la.TxIdle do la.Send() |> ignore
+    use poller = new Poller(PollerBackend.Poll)
+    poller.WatchRead b.Client
+    waitAvailable b.Client 1
+    lb.Receive() |> ignore
+    Assert.True lb.HasBufferedFrame
+    let more = drainBudgeted lb poller 0
+    Assert.True(more, "budget 0 must report the frames buffered in the decoded buffer")
+    let mutable bdg = 10
+    poller.Wait 10 |> ignore
+    lb.ReceiveBudgeted(poller, &bdg) |> ignore
+    Assert.Equal(2, owner.Frames.Count)
+    la.Close()
+    lb.Close()
+
+// ---------------------------------------------------------------------------
+// Async path handover and wrapper receive/transmit accounting.
+
+type private CollectOwner() =
+    let frames = ResizeArray<byte[]>()
+    member _.Frames = frames
+    interface IPathOwner with
+        member _.OnFrame(_, frame) =
+            frames.Add(frame.ToArray())
+            0UL
+        member _.Frontier = 0UL
+        member _.ProduceFill(_, _) = false
+        member _.Fail(_) = ()
+
+let private drainChannel (channel: RxChannel) (owner: CollectOwner) =
+    channel.Drain(owner :> IPathOwner) |> ignore
+    owner.Frames |> Seq.toArray
+
+let private waitUntil (timeoutMs: int) (cond: unit -> bool) =
+    let deadline = Environment.TickCount64 + int64 timeoutMs
+    while not (cond ()) && Environment.TickCount64 < deadline do Thread.Sleep 2
+    cond ()
+
+/// Client video link that sent its head and the bootstrap, and the server link that parsed the head.
+let private videoPair () =
+    let a, b = socketPair ()
+    let la = PathLink(a.Client, SocketTuning.probe ())
+    la.EnableVideo()
+    la.Queue(ReadOnlySpan(HttpVideo.requestHead "video.example"))
+    a, b, la
+
+[<Fact>]
+let ``Detach hands over more than 64 KiB of decoded plus undecoded wrapper bytes without loss`` () =
+    let a, b, la = videoPair ()
+    use a = a
+    use b = b
+    b.Client.ReceiveBufferSize <- 1 <<< 20
+    a.Client.SendBufferSize <- 1 <<< 20
+    let boot = pattern 1087 61
+    la.Queue(ReadOnlySpan boot)
+    while not la.TxIdle do la.Send() |> ignore
+    // Many frames right behind the handshake: far more than one 64 KiB buffer.
+    let frames = [| for i in 1 .. 80 -> pattern 1087 (70 + i) |]
+    for f in frames do
+        la.Queue(ReadOnlySpan f)
+        while not la.TxIdle do la.Send() |> ignore
+    let lb = serverVideoLinkSent b.Client
+    Thread.Sleep 100
+    // Read without taking frames so decoded and undecoded bytes pile up.
+    for _ in 1 .. 20 do
+        lb.Receive() |> ignore
+    Assert.True(lb.Buffered > 65536 - 1087, sprintf "only %d decoded bytes buffered" lb.Buffered)
+    let group = new AsyncPollerGroup(1)
+    let channel = new RxChannel()
+    let path = AsyncPathLink.TakeOver(lb, group, channel, 16)
+    (path :> IPath).Attach(CollectOwner() :> IPathOwner)
+    group.Add(path :> IPathIo)
+    group.Start()
+    let owner = CollectOwner()
+    let want = 1 + frames.Length
+    waitUntil 10000 (fun () -> channel.Drain(owner :> IPathOwner) |> ignore; owner.Frames.Count >= want) |> ignore
+    group.Stop()
+    (path :> IPath).Close()
+    (channel :> IDisposable).Dispose()
+    let got = owner.Frames |> Seq.toArray
+    Assert.Equal(want, got.Length)
+    Assert.Equal<byte[]>(boot, got.[0])
+    for i in 0 .. frames.Length - 1 do Assert.Equal<byte[]>(frames.[i], got.[i + 1])
+    la.Close()
+
+[<Fact>]
+let ``wrapper failure detected before Detach is propagated to the async path`` () =
+    let a, b, la = videoPair ()
+    use a = a
+    use b = b
+    la.Queue(ReadOnlySpan(pattern 1087 62))
+    while not la.TxIdle do la.Send() |> ignore
+    let lb = serverVideoLinkSent b.Client
+    Thread.Sleep 50
+    lb.Receive() |> ignore
+    // Corrupt the stream: a chunk size line that is not hex.
+    a.Client.Send(Encoding.ASCII.GetBytes "zz\r\n") |> ignore
+    Thread.Sleep 50
+    lb.Receive() |> ignore
+    Assert.True lb.WrapperFailed
+    let group = new AsyncPollerGroup(1)
+    let channel = new RxChannel()
+    let path = AsyncPathLink.TakeOver(lb, group, channel, 16)
+    group.Add(path :> IPathIo)
+    group.Start()
+    let dead = waitUntil 5000 (fun () -> not (path :> IPath).Alive)
+    group.Stop()
+    (path :> IPath).Close()
+    (channel :> IDisposable).Dispose()
+    Assert.True(dead, "async path kept running with a failed wrapper")
+    la.Close()
+
+[<Fact>]
+let ``async video path encodes a large shaping batch and counts encoded bytes still unsent`` () =
+    let a, b = socketPair ()
+    use a = a
+    use b = b
+    // Small kernel buffers so the async sender blocks while the peer does not read.
+    b.Client.ReceiveBufferSize <- 4096
+    a.Client.SendBufferSize <- 4096
+    // Client link on a sends the video head and bootstrap; server link on b parses the head.
+    let la = PathLink(a.Client, SocketTuning.probe ())
+    la.EnableVideo()
+    la.Queue(ReadOnlySpan(HttpVideo.requestHead "video.example"))
+    let boot = pattern 1087 63
+    la.Queue(ReadOnlySpan boot)
+    while not la.TxIdle do la.Send() |> ignore
+    let lb = serverVideoLinkSent b.Client
+    Assert.Equal<byte[]>(boot, pump lb 1087)
+    lb.Queue(ReadOnlySpan HttpVideo.responseHead)
+    let reply = pattern 1087 65
+    lb.Queue(ReadOnlySpan reply)
+    while not lb.TxIdle do lb.Send() |> ignore
+    takeHead la
+    Assert.Equal<byte[]>(reply, pump la 1087)
+    // Hand the client link to an IO thread, then commit a large batch while still shaping.
+    let group = new AsyncPollerGroup(1)
+    let channel = new RxChannel()
+    let path = AsyncPathLink.TakeOver(la, group, channel, 64)
+    let outFrames = [| for i in 1 .. 40 -> pattern 1087 (140 + i) |]
+    for f in outFrames do
+        let mutable span = Span<byte>.Empty
+        Assert.True((path :> IPath).TryBeginFrame(&span))
+        f.AsSpan().CopyTo span
+        path.CommitFrameDeferred()
+    Assert.Equal(40 * 1087, path.PendingTxBytes)
+    (path :> IPath).Attach(CollectOwner() :> IPathOwner)
+    group.Add(path :> IPathIo)
+    group.Start()
+    // The peer does not read, so the socket blocks and encoded bytes stay in encBuf.
+    let blocked = waitUntil 5000 (fun () -> path.WouldBlockCount > 0L)
+    Thread.Sleep 50
+    let pendingWhileBlocked = path.PendingTxBytes
+    let unsentWhileBlocked = (path :> IPath).UnsentBytes
+    // Now read everything on the peer and decode it.
+    let got = ResizeArray<byte>()
+    lb.FrameLength <- 1
+    let want = outFrames.Length * 1087
+    let stop = Environment.TickCount64 + 15000L
+    while got.Count < want && Environment.TickCount64 < stop do
+        lb.Receive() |> ignore
+        let mutable f = Span<byte>.Empty
+        while lb.TryTakeFrame(&f) do got.Add f.[0]
+        Thread.Sleep 1
+    lb.FrameLength <- 1087
+    let drained = waitUntil 5000 (fun () -> path.PendingTxBytes = 0)
+    group.Stop()
+    (path :> IPath).Close()
+    (channel :> IDisposable).Dispose()
+    Assert.True(blocked, "send never blocked")
+    // EncodeRun retires ring slots as soon as it encodes them, so while the socket is blocked
+    // most of the batch sits encoded in encBuf: anything above the frames still in the ring
+    // can only come from encBuf accounting.
+    Assert.True(pendingWhileBlocked > 8 * 1087, sprintf "PendingTxBytes ignored encoded bytes waiting in encBuf (%d)" pendingWhileBlocked)
+    Assert.True(unsentWhileBlocked >= pendingWhileBlocked, "UnsentBytes ignored encoded bytes waiting in encBuf")
+    Assert.True(drained, "pending bytes never drained")
+    Assert.False lb.WrapperFailed
+    Assert.Equal<byte[]>(Array.concat outFrames, got.ToArray())
+    lb.Close()
+
+let ``async video path decodes wire bytes left pending when receive resumes after backpressure`` () =
+    let a, b = socketPair ()
+    use a = a
+    use b = b
+    let sender = PathLink(a.Client, SocketTuning.probe ())
+    sender.EnableVideo()
+    sender.Queue(ReadOnlySpan(HttpVideo.requestHead "video.example"))
+    let boot = pattern 1087 64
+    sender.Queue(ReadOnlySpan boot)
+    while not sender.TxIdle do sender.Send() |> ignore
+    let lb = serverVideoLinkSent b.Client
+    let group = new AsyncPollerGroup(1)
+    let channel = new RxChannel()
+    let path = AsyncPathLink.TakeOver(lb, group, channel, 16)
+    (path :> IPath).Attach(CollectOwner() :> IPathOwner)
+    // Fill the channel to its limit so the path pauses receiving.
+    let filler = System.Buffers.ArrayPool<byte>.Shared.Rent 8
+    let mutable filled = 0
+    while channel.TryEnqueue(RxFrame(0us, System.Buffers.ArrayPool<byte>.Shared.Rent 8, 0, false, 0UL)) do filled <- filled + 1
+    System.Buffers.ArrayPool<byte>.Shared.Return filler
+    Assert.False channel.HasSpace
+    group.Add(path :> IPathIo)
+    group.Start()
+    // Send more frames than fit in the decoded buffer while paused/backpressured.
+    let frames = [| for i in 1 .. 120 -> pattern 1087 (150 + i % 100) |]
+    let writer = Thread(fun () ->
+        for f in frames do
+            sender.Queue(ReadOnlySpan f)
+            while not sender.TxIdle do sender.Send() |> ignore)
+    writer.Start()
+    Thread.Sleep 500
+    // Release the channel: the paused path must resume and deliver everything.
+    let sink = CollectOwner()
+    let got = ResizeArray<byte[]>()
+    let stop = Environment.TickCount64 + 20000L
+    while got.Count < 1 + frames.Length && Environment.TickCount64 < stop do
+        sink.Frames.Clear()
+        channel.Drain(sink :> IPathOwner) |> ignore
+        for fr in sink.Frames do
+            if fr.Length = 1087 then got.Add fr
+        Thread.Sleep 5
+    writer.Join 5000 |> ignore
+    group.Stop()
+    (path :> IPath).Close()
+    (channel :> IDisposable).Dispose()
+    Assert.Equal(1 + frames.Length, got.Count)
+    Assert.Equal<byte[]>(boot, got.[0])
+    for i in 0 .. frames.Length - 1 do Assert.Equal<byte[]>(frames.[i], got.[i + 1])
+    sender.Close()

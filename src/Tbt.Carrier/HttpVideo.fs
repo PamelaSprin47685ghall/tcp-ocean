@@ -51,12 +51,29 @@ let MaxChunkPayload = 16384
 [<Literal>]
 let ShapingBytes = 16384
 
-/// Upper bound on encoded bytes for n inner bytes: prologue, per-packet
-/// overhead, length prefixes, null packets, chunk framing and slack.
+/// Longest chunk-size line (hex size, optional extension, CRLF) the decoder accepts.
+[<Literal>]
+let MaxChunkHeaderLength = 128
+
+/// Largest number of bytes reserved before a chunk payload for its size line.
+/// The size is written as minimal lowercase hex (no leading zeros) on close.
+[<Literal>]
+let private MaxChunkHeaderReserve = 6
+
+/// Upper bound on the bytes one Encode call plus its Finish write for n inner bytes.
+///
+/// Worst case, while shaping: a data packet carries at least 16 inner bytes when the
+/// run is split (an unsplit packet carries up to 182), so at most n / 16 + 1 data
+/// packets; at most one null packet follows each data packet; at most 2 leading null
+/// packets; the prologue adds PAT, PMT and at most 3 null packets. Every packet may
+/// sit in its own chunk, and a chunk costs at most 4 hex digits + CRLF before and
+/// CRLF after (8 bytes). With n clamped to [0, Int32.MaxValue / 64] this is
+/// 392 * (n / 16) + 2040 bytes, far below Int32.MaxValue.
 let encodedBound (n: int) =
-    // Shaping may carry as few as 16 inner bytes per packet and add null packets.
-    let packets = n / 16 + n / 184 + 4
-    2 * PacketSize + packets * PacketSize + 8 * PacketSize + (packets / 2 + 2) * 8 + 64
+    let n = max 0 (min n (Int32.MaxValue / 64))
+    let dataPackets = n / 16 + 1
+    let packets = dataPackets + dataPackets + 2 + 5 + 3
+    packets * (PacketSize + 8) + 16
 
 /// Request head of the video wrapper. Ends with CRLF CRLF, at most 1024 bytes.
 let requestHead (host: string) =
@@ -142,41 +159,65 @@ type Encoder() =
     // Open chunk: payload bytes written but chunk not closed yet.
     let mutable chunkOpen = false
     let mutable chunkStart = 0 // index of first payload byte in output
+    let mutable chunkReserve = MaxChunkHeaderReserve // bytes reserved before chunkStart
     let mutable chunkTarget = 0 // planned payload bytes of the open chunk
     // Bytes of output at the end of the last Encode call (for coalescing decisions).
 
-    member private _.PlanChunkTarget() =
-        if innerSeen < ShapingBytes then randomBetween 1 12 * PacketSize
+    member private _.Shaping = innerSeen < ShapingBytes
+
+    member private this.PlanChunkTarget() =
+        if this.Shaping then randomBetween 1 12 * PacketSize
         else MaxChunkPayload
 
     member private this.OpenChunk(dst: byte[], pos: int) =
-        // Reserve 4 hex digits + CRLF; rewritten to the real size on close.
-        chunkStart <- pos + 6
+        // Reserve room for the size line + CRLF; the real minimal hex size is
+        // written on close and the payload moves left over unused reserve bytes.
+        // Shaping chunks hold at most 12 packets (plus one closing packet), so
+        // 3 hex digits + CRLF always suffice; bulk chunks are bounded by
+        // MaxChunkPayload + one packet, so 4 digits + CRLF suffice.
+        chunkReserve <- if this.Shaping then 5 else MaxChunkHeaderReserve
+        chunkStart <- pos + chunkReserve
         chunkOpen <- true
         chunkTarget <- this.PlanChunkTarget()
-        pos + 6
+        chunkStart
 
-    member private _.CloseChunk(dst: byte[], pos: int) =
+    /// Close the open chunk. Returns the new end position and, in shift, how many
+    /// bytes the chunk moved left (0 when nothing was closed).
+    member private _.CloseChunk(dst: byte[], pos: int, shift: byref<int>) =
+        shift <- 0
         if chunkOpen then
             let size = pos - chunkStart
-            let hdr = chunkStart - 6
+            let digits =
+                if size < 0x10 then 1
+                elif size < 0x100 then 2
+                elif size < 0x1000 then 3
+                else 4
+            let headerLen = digits + 2
+            let unused = chunkReserve - headerLen
+            if unused > 0 then
+                Buffer.BlockCopy(dst, chunkStart, dst, chunkStart - unused, size)
+                chunkStart <- chunkStart - unused
+                shift <- unused
+            let p = pos - unused
+            let hdr = chunkStart - headerLen
             let digit (d: int) = if d < 10 then byte (48 + d) else byte (87 + d)
-            dst.[hdr] <- digit ((size >>> 12) &&& 15)
-            dst.[hdr + 1] <- digit ((size >>> 8) &&& 15)
-            dst.[hdr + 2] <- digit ((size >>> 4) &&& 15)
-            dst.[hdr + 3] <- digit (size &&& 15)
-            dst.[hdr + 4] <- 13uy
-            dst.[hdr + 5] <- 10uy
-            dst.[pos] <- 13uy
-            dst.[pos + 1] <- 10uy
+            for k in 0 .. digits - 1 do
+                dst.[hdr + k] <- digit ((size >>> (4 * (digits - 1 - k))) &&& 15)
+            dst.[hdr + digits] <- 13uy
+            dst.[hdr + digits + 1] <- 10uy
+            dst.[p] <- 13uy
+            dst.[p + 1] <- 10uy
             chunkOpen <- false
-            pos + 2
+            p + 2
         else pos
 
     /// Append one whole packet already written at pos; returns new pos.
     member private this.EndPacket(dst: byte[], pos: int) =
         let p = pos + PacketSize
-        if p - chunkStart >= chunkTarget then this.CloseChunk(dst, p) else p
+        if p - chunkStart >= chunkTarget then
+            let mutable shift = 0
+            this.CloseChunk(dst, p, &shift)
+        else p
 
     member private this.WriteNull(dst: byte[], pos: int) =
         let mutable p = pos
@@ -222,11 +263,13 @@ type Encoder() =
     /// new packets join it (small writes merged). Returns bytes written to dst.
     member this.Encode(inner: ReadOnlySpan<byte>, dst: byte[], start: int, coalesce: bool) =
         let mutable p = start
-        let shaping = innerSeen < ShapingBytes
+        let shaping = this.Shaping
         if not started then
             started <- true
             p <- this.WritePrologue(dst, p)
-        if not coalesce && chunkOpen then p <- this.CloseChunk(dst, p)
+        if not coalesce && chunkOpen then
+            let mutable shift = 0
+            p <- this.CloseChunk(dst, p, &shift)
         if shaping then
             for _ in 1 .. randomBetween 0 2 do
                 p <- this.WriteNull(dst, p)
@@ -237,19 +280,27 @@ type Encoder() =
             off <- off + taken
             if shaping && off < inner.Length && randomBetween 0 5 = 0 then
                 pos <- this.WriteNull(dst, pos)
-        innerSeen <- innerSeen + inner.Length
+        // Saturate: a 32-bit counter would wrap after 2 GiB on one path and
+        // fall back into shaping mode.
+        if innerSeen < ShapingBytes then
+            innerSeen <- int (min (int64 ShapingBytes) (int64 innerSeen + int64 inner.Length))
         // Close the chunk unless coalescing may continue it: shaping keeps small
         // chunks, bulk closes at the call end only when the chunk is large.
-        if not coalesce then pos <- this.CloseChunk(dst, pos)
+        if not coalesce then
+            let mutable shift = 0
+            pos <- this.CloseChunk(dst, pos, &shift)
         pos - start
 
     /// Close an open chunk (call before the bytes must be parseable by the peer
     /// and nothing more will be coalesced: always safe, costs one chunk frame).
     member this.Finish(dst: byte[], start: int) =
-        let p = this.CloseChunk(dst, start)
+        let mutable shift = 0
+        let p = this.CloseChunk(dst, start, &shift)
         p - start
 
     member _.ChunkOpen = chunkOpen
+    /// Inner bytes counted so far, saturated at ShapingBytes (diagnostics/tests).
+    member _.InnerSeen = innerSeen
 
 /// Per-direction decoder state of one path.
 [<Sealed>]
@@ -265,6 +316,8 @@ type Decoder() =
     let mutable sizeValue = 0
     let mutable sawDigit = false
     let mutable inExt = false
+    let mutable sawCr = false // CR of the chunk-size line seen, LF expected next
+    let mutable lineLen = 0 // bytes of the current chunk-size line, CRLF included
     let mutable failed = false
     let mutable sawPat = false
 
@@ -317,11 +370,13 @@ type Decoder() =
                         i <- i + 1
                 else
                     let b = input.[i]
-                    if b = 13uy then
-                        if not sawDigit then failed <- true; go <- false
-                        else i <- i + 1
-                    elif b = 10uy then
-                        if not sawDigit then failed <- true; go <- false
+                    lineLen <- lineLen + 1
+                    if lineLen > MaxChunkHeaderLength then
+                        // Unbounded extensions would let a peer hold the decoder forever.
+                        failed <- true
+                        go <- false
+                    elif sawCr then
+                        if b <> 10uy then failed <- true; go <- false
                         else
                             i <- i + 1
                             chunkLeft <- sizeValue
@@ -329,11 +384,22 @@ type Decoder() =
                             sizeValue <- 0
                             sawDigit <- false
                             inExt <- false
+                            sawCr <- false
+                            lineLen <- 0
                             if chunkLeft = 0 then
                                 // Terminating chunk: the stream never ends normally.
                                 failed <- true
                                 go <- false
                             else inChunk <- true
+                    elif b = 13uy then
+                        if not sawDigit then failed <- true; go <- false
+                        else
+                            sawCr <- true
+                            i <- i + 1
+                    elif b = 10uy then
+                        // Bare LF: chunk lines end with CRLF only.
+                        failed <- true
+                        go <- false
                     elif inExt then i <- i + 1
                     elif b = 59uy then inExt <- true; i <- i + 1
                     else
@@ -350,7 +416,10 @@ type Decoder() =
                             i <- i + 1
             else
                 // Inside chunk payload: assemble packets.
-                if o + MaxPacketPayload > outLimit && packetLen = PacketSize - 1 then
+                // A completed packet may yield up to MaxPacketPayload bytes, whatever
+                // part of it is already assembled: never start/continue a packet
+                // unless that much output room is guaranteed.
+                if o + MaxPacketPayload > outLimit then
                     go <- false
                 else
                     let n = min (PacketSize - packetLen) (min chunkLeft (input.Length - i))

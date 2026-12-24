@@ -490,7 +490,8 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                             channel: RxChannel, rx: byte[], rxStart0: int, rxEnd0: int, slots: int,
                             initialTx: byte[] | null, initialStart: int, initialEnd: int, initialFrameLength: int,
                             video: bool, wrapperIn: HttpVideo.Decoder | null, wrapperOut: HttpVideo.Encoder | null,
-                            initialRaw: int, initialWire: byte[] | null) =
+                            initialWireStart: int, initialWireEnd: int, initialWire: byte[] | null,
+                            initialWrapFailed: bool) =
     static let bufferLength = 65536
     let slotCount = if slots < 1 then 16 else slots
     // The session frame is about 1.3 KiB at the default MSS; 2 KiB per slot.
@@ -510,13 +511,24 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     // HTTP video-stream wrapper. With the wrapper, rxBuf holds decoded inner bytes
     // and wireBuf the raw bytes read from the socket not yet decoded.
     let mutable wireBuf: byte[] | null = initialWire
-    let mutable wireStart = 0
-    let mutable wireEnd = initialRaw
-    let mutable wrapFailed = false
+    let mutable wireStart = initialWireStart
+    let mutable wireEnd = initialWireEnd
+    // Wire bytes are pending but decoding stopped only because the decoded buffer
+    // had no room; set by DrainWrapper, consumed by HasRunnableRx so an incomplete
+    // packet waiting for more socket bytes never spins the IO thread.
+    let mutable wireWaitsForRoom = false
+    let mutable wrapFailed =
+        initialWrapFailed
+        || (match wrapperIn with
+            | null -> false
+            | d -> d.Failed)
     // Encoded output waiting for the socket, and how far it was sent.
     let mutable encBuf: byte[] | null = if video then ArrayPool<byte>.Shared.Rent (bufferLength * 4) else null
     let mutable encLen = 0
     let mutable encSent = 0
+    // encLen - encSent, written by the IO thread and read by the session thread
+    // for backpressure accounting (encoded bytes not yet handed to the kernel).
+    let mutable encPending = 0
     // Set by the owner when the channel has no space; cleared only when it resumes.
     let mutable rxPaused = false
     // Only the IO thread advances this offset; the final buffer reference owns cleanup.
@@ -660,23 +672,24 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     /// The source link must not be used again.
     static member TakeOver(link: PathLink, group: AsyncPollerGroup, channel: RxChannel, slots: int) =
         group.RegisterRxChannel(channel)
-        let struct (socket, rx, rxStart, rxEnd, probe, tx, txStart, txEnd, video, wrapperIn, wrapperOut, rawLeft) = link.Detach()
+        let struct (socket, rx, rxStart, rxEnd, probe, tx, txStart, txEnd, video, wrapperIn, wrapperOut, dec, decStart, decEnd, wrapFailed) = link.Detach()
         // The session thread never blocks on a socket: the IO thread must get
         // WouldBlock back instead of sleeping inside Send/Receive with the
         // whole path group behind it.
         try socket.Blocking <- false with _ -> ()
         let path =
             if video then
-                // Split [raw undecoded wire bytes][decoded inner bytes] into two buffers.
-                let wire = ArrayPool<byte>.Shared.Rent bufferLength
-                Buffer.BlockCopy(rx, rxStart, wire, 0, rawLeft)
-                let decLen = rxEnd - rxStart - rawLeft
-                Buffer.BlockCopy(rx, rxStart + rawLeft, rx, 0, decLen)
-                AsyncPathLink(socket, probe, group, channel, rx, 0, decLen, slots, tx, txStart, txEnd, link.FrameLength,
-                              true, wrapperIn, wrapperOut, rawLeft, wire)
+                // Zero-copy handover: rx holds the undecoded wire bytes, dec the decoded inner bytes.
+                let wire = rx
+                let decoded =
+                    match dec with
+                    | null -> ArrayPool<byte>.Shared.Rent bufferLength
+                    | d -> d
+                AsyncPathLink(socket, probe, group, channel, decoded, decStart, decEnd, slots, tx, txStart, txEnd, link.FrameLength,
+                              true, wrapperIn, wrapperOut, rxStart, rxEnd, wire, wrapFailed)
             else
                 AsyncPathLink(socket, probe, group, channel, rx, rxStart, rxEnd, slots, tx, txStart, txEnd, link.FrameLength,
-                              false, wrapperIn, wrapperOut, 0, null)
+                              false, wrapperIn, wrapperOut, 0, 0, null, false)
         path.Id <- link.PathId
         path.Incarnation <- link.Incarnation
         path
@@ -703,8 +716,11 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                     Buffer.BlockCopy(decBuf, rxStart, decBuf, 0, rxEnd - rxStart)
                     rxEnd <- rxEnd - rxStart
                     rxStart <- 0
-                if bufferLength - rxEnd <= HttpVideo.MaxPacketPayload then go <- false
+                if bufferLength - rxEnd <= HttpVideo.MaxPacketPayload then
+                    wireWaitsForRoom <- true
+                    go <- false
                 else
+                    wireWaitsForRoom <- false
                     let struct (used, produced) =
                         decoder.Decode(ReadOnlySpan(wBuf, wireStart, wireEnd - wireStart), decBuf, rxEnd, bufferLength)
                     wireStart <- wireStart + used
@@ -712,7 +728,22 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                     if decoder.Failed then
                         wrapFailed <- true
                         go <- false
-                    elif used = 0 then go <- false
+                    elif used = 0 && produced = 0 then go <- false
+
+    /// Decode whatever wire bytes are still pending and queue the frames they
+    /// complete, until neither step makes progress. Runs on the IO thread (or on
+    /// the session thread in Attach, before the IO thread owns the path).
+    member private this.DrainPendingWire(ioThread: bool) =
+        let mutable progress = true
+        while progress && not rxPaused && not wrapFailed && Volatile.Read(&alive) = 1 do
+            let wireBefore = wireEnd - wireStart
+            let rxBefore = rxEnd - rxStart
+            this.DrainWrapper()
+            if wrapFailed then this.FailSocket()
+            else
+                this.QueueFrames ioThread
+                progress <- (wireEnd - wireStart) <> wireBefore || (rxEnd - rxStart) <> rxBefore
+        if wrapFailed then this.FailSocket()
 
     member private this.ReceiveInto() =
         if video then this.ReceiveIntoWrapped()
@@ -1015,17 +1046,33 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                     if encSent >= encLen then
                         encSent <- 0
                         encLen <- 0
+                        Volatile.Write(&encPending, 0)
                         true
-                    else false
+                    else
+                        Volatile.Write(&encPending, encLen - encSent)
+                        false
+
+    /// Make sure encBuf holds at least the needed bytes. Only called when encBuf is fully sent.
+    member private _.EnsureEnc(need: int) =
+        match encBuf with
+        | null -> ()
+        | e ->
+            if e.Length < need then
+                let bigger = ArrayPool<byte>.Shared.Rent (max need (2 * e.Length))
+                encBuf <- bigger
+                ArrayPool<byte>.Shared.Return e
 
     /// Wrapper TX: encode one contiguous run of inner frames into encBuf.
-    member private _.EncodeRun(src: byte[], offset: int, length: int) =
+    member private this.EncodeRun(src: byte[], offset: int, length: int) =
+        // The previous encoded run is fully sent before a new one is encoded.
+        this.EnsureEnc(HttpVideo.encodedBound length)
         match encBuf, wrapperOut with
         | null, _ | _, null -> ()
         | e, encoder ->
             let n = encoder.Encode(ReadOnlySpan(src, offset, length), e, 0, true)
             encLen <- n + encoder.Finish(e, n)
             encSent <- 0
+            Volatile.Write(&encPending, encLen)
 
     member private this.PumpTxWrapped(progress: byref<bool>) =
         let mutable go = true
@@ -1055,7 +1102,9 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             else go <- false
 
     member private this.PumpTx() =
-        if Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0 && this.PumpBootstrap() && video then
+        // The bootstrap is pumped once; both the wrapped and the plain branch need it done first.
+        if Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0 && this.PumpBootstrap() then
+          if video then
             let mutable progress = false
             this.PumpTxWrapped(&progress)
             if progress then channel.Wake()
@@ -1063,7 +1112,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                && pending (Volatile.Read(&txHead)) (Volatile.Read(&txTail)) < max 1 (slotCount / 2) then
                 Volatile.Write(&txFullWait, 0)
                 channel.Wake()
-        elif Volatile.Read(&alive) = 1 && Volatile.Read(&txBlocked) = 0 && this.PumpBootstrap() then
+          else
             let mutable go = true
             let mutable progress = false
             while go && (urgentTail <> Volatile.Read(&urgentHead) || txTail <> Volatile.Read(&txHead)) do
@@ -1091,9 +1140,13 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             Volatile.Write(&txBlocked, 0)
             this.PumpTx()
         if Volatile.Read(&alive) = 1 then
+            if video && wrapFailed then this.FailSocket()
             if rxPaused && channel.HasSpace then
                 rxPaused <- false
                 this.QueueFrames true
+                // Wire bytes left undecoded while paused (decoded buffer was full)
+                // must be decoded now, even if the socket has nothing new to read.
+                if video then this.DrainPendingWire true
             if not rxPaused && poller.IsReadable socket then
                 let mutable more = true
                 let mutable rounds = 0
@@ -1134,7 +1187,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
     /// Frames committed to the ring but not yet handed to the kernel, in bytes.
     member _.PendingTxBytes =
         let bootstrap = if isNull (Volatile.Read(&bootstrapTx)) then 0 else max 0 (initialEnd - Volatile.Read(&bootstrapStart))
-        bootstrap + (pendingSnapshot () + urgentPendingSnapshot ()) * frameLength
+        bootstrap + (pendingSnapshot () + urgentPendingSnapshot ()) * frameLength + Volatile.Read(&encPending)
 
     member private this.FailSocket() =
         if Interlocked.Exchange(&alive, 0) = 1 then
@@ -1181,7 +1234,15 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
                 // stuck until the 1 s timeout.
                 if Volatile.Read(&txBlocked) = 1 then poller.WatchWrite socket
         member this.PumpRx(poller) = this.PumpRx poller
-        member _.HasRunnableRx = Volatile.Read(&alive) = 1 && rxPaused && channel.HasSpace
+        member _.HasRunnableRx =
+            Volatile.Read(&alive) = 1
+            && ((rxPaused && channel.HasSpace)
+                || (video && wrapFailed)
+                || (video
+                    && not rxPaused
+                    && wireWaitsForRoom
+                    // Room is judged after the compaction DrainWrapper performs.
+                    && bufferLength - (rxEnd - rxStart) > HttpVideo.MaxPacketPayload))
         member this.PumpTx() = this.PumpTx()
         member _.HasPendingTx =
             Volatile.Read(&alive) = 1
@@ -1205,7 +1266,9 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
         member _.Alive = Volatile.Read(&alive) = 1
         // The receive path reaches the session through the channel and PumpRx, never through
         // a stored owner reference, so Attach only publishes what already arrived.
-        member this.Attach(_pathOwner: IPathOwner) = this.QueueFrames false
+        member this.Attach(_pathOwner: IPathOwner) =
+            this.QueueFrames false
+            if video then this.DrainPendingWire false
         member _.Backlog with set _ = ()
         member _.Watch(_, _) = ()
         member _.Receive(_) = ()
@@ -1217,7 +1280,7 @@ type AsyncPathLink private (socket: Socket, probe: INotSentProbe, group: AsyncPo
             // refusals — 95.4 % of all admitted attempts — while the session thread spun at
             // full speed. The ring is part of the path's backlog, so it is part of this number.
             let bootstrap = if isNull (Volatile.Read(&bootstrapTx)) then 0 else max 0 (initialEnd - Volatile.Read(&bootstrapStart))
-            let queued = bootstrap + (pendingSnapshot () + urgentPendingSnapshot ()) * frameLength
+            let queued = bootstrap + (pendingSnapshot () + urgentPendingSnapshot ()) * frameLength + Volatile.Read(&encPending)
             let kernel = try probe.NotSent socket with _ -> 0
             if kernel < 0 then kernel else kernel + queued
         /// The tx ring is the queue: ask it before admitting, not after. Complete for this

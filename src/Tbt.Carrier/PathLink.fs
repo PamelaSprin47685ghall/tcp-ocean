@@ -111,6 +111,11 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
         | b ->
             if b.Length < n then
                 let bigger = ArrayPool<byte>.Shared.Rent (max n (2 * b.Length))
+                // Keep the bytes that are queued but not yet sent.
+                let pending = txEnd - txStart
+                if pending > 0 then Buffer.BlockCopy(b, txStart, bigger, 0, pending)
+                txStart <- 0
+                txEnd <- max 0 pending
                 ArrayPool<byte>.Shared.Return b
                 tx <- bigger
 
@@ -359,45 +364,38 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
 
     /// Hand the socket and the bytes already read to an async IO thread. The
     /// link must not be used afterwards; the receiver owns the socket and rx buffer.
+    /// Wrapper paths hand over the undecoded wire bytes (rx buffer, rxStart..rxEnd)
+    /// and the already decoded inner bytes (dec buffer, decStart..decEnd) separately,
+    /// without copying, plus both codec states and the wrapper failure state.
     member this.Detach() =
         if detached then invalidOp "path already detached"
         match rx with
         | null -> invalidOp "path already closed"
         | rxBuf ->
+            // Decode first: a failure here is reported through wrapperFailed.
+            if video then this.DrainWrapper()
             detached <- true
             alive <- false
             headDone <- true
             rx <- null
             let pendingTx = tx
             tx <- null
-            // Wrapper paths hand the async owner the decoded inner bytes behind the
-            // still-undecoded wire bytes, plus both codec states.
-            let mutable rxOut = rxBuf
-            let mutable rsOut = rxStart
-            let mutable reOut = rxEnd
-            let mutable rawLeftOut = 0
+            let mutable decOut: byte[] | null = null
+            let mutable dsOut = 0
+            let mutable deOut = 0
             if video then
-                this.DrainWrapper()
-                let rawLeft = rxEnd - rxStart
-                let decLeft = decEnd - decStart
-                Buffer.BlockCopy(rxBuf, rxStart, rxBuf, 0, rawLeft)
-                match dec with
-                | null -> ()
-                | d ->
-                    Buffer.BlockCopy(d, decStart, rxBuf, rawLeft, decLeft)
-                    ArrayPool<byte>.Shared.Return d
-                    dec <- null
-                rxOut <- rxBuf
-                rsOut <- 0
-                reOut <- rawLeft + decLeft
-                rawLeftOut <- rawLeft
+                decOut <- dec
+                dec <- null
+                dsOut <- decStart
+                deOut <- decEnd
+            let wrapFailedOut = wrapperFailed
             if txStart = txEnd then
                 match pendingTx with
                 | null -> ()
                 | b -> ArrayPool<byte>.Shared.Return b
-                struct (socket, rxOut, rsOut, reOut, probe, null, 0, 0, video, wrapperIn, wrapperOut, rawLeftOut)
+                struct (socket, rxBuf, rxStart, rxEnd, probe, null, 0, 0, video, wrapperIn, wrapperOut, decOut, dsOut, deOut, wrapFailedOut)
             else
-                struct (socket, rxOut, rsOut, reOut, probe, pendingTx, txStart, txEnd, video, wrapperIn, wrapperOut, rawLeftOut)
+                struct (socket, rxBuf, rxStart, rxEnd, probe, pendingTx, txStart, txEnd, video, wrapperIn, wrapperOut, decOut, dsOut, deOut, wrapFailedOut)
 
     /// Drain up to `budget` frames (decrementing `budget`); returns true when more
     /// buffered frames remain or the socket hit the budget while readable.
@@ -416,12 +414,13 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
                 while budget > 0 && alive && this.TryTakeFrame(&f) do
                     owner.OnFrame(this.PathId, f) |> ignore
                     budget <- budget - 1
-                if r = IoResult.Closed && (rxEnd - rxStart) < this.FrameLength then closed <- true
+                // Buffered means a whole frame is ready: in video mode that is the decoded buffer.
+                if r = IoResult.Closed && not this.HasBufferedFrame then closed <- true
             if closed then
                 this.Close()
                 false
             else
-                alive && ((rxEnd - rxStart) >= this.FrameLength || (budget = 0 && poller.IsReadable socket))
+                alive && (this.HasBufferedFrame || (budget = 0 && poller.IsReadable socket))
 
     interface IPath with
         member this.PathId with get () = this.PathId and set v = this.PathId <- v
@@ -473,12 +472,19 @@ type PathLink(socket: Socket, probe: INotSentProbe) =
                 | null, _ | _, null -> ()
                 | txBuf, encoder ->
                     let frame = ArrayPool<byte>.Shared.Rent this.FrameLength
-                    Buffer.BlockCopy(txBuf, 0, frame, 0, this.FrameLength)
-                    txStart <- 0
-                    txEnd <- 0
-                    let n = encoder.Encode(ReadOnlySpan(frame, 0, this.FrameLength), txBuf, 0, true)
-                    txEnd <- n + encoder.Finish(txBuf, n)
-                    ArrayPool<byte>.Shared.Return frame
+                    try
+                        Buffer.BlockCopy(txBuf, 0, frame, 0, this.FrameLength)
+                        txStart <- 0
+                        txEnd <- 0
+                        // Shaping can expand one frame well past the current tx buffer.
+                        this.EnsureTx(HttpVideo.encodedBound this.FrameLength)
+                        match tx with
+                        | null -> ()
+                        | dst ->
+                            let n = encoder.Encode(ReadOnlySpan(frame, 0, this.FrameLength), dst, 0, true)
+                            txEnd <- n + encoder.Finish(dst, n)
+                    finally
+                        ArrayPool<byte>.Shared.Return frame
             else txEnd <- this.FrameLength
             if this.Send() = IoResult.Closed then this.Close()
 
