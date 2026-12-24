@@ -32,7 +32,7 @@ let private tryExtractBootstrapReply (link: PathLink) (failed: byref<bool>) : by
 /// Preserve bytes received after the reply in the same PathLink. Before a
 /// successful handoff we own both the socket and any pooled PathLink buffers.
 let private tcpBootstrapAsync (server: IPEndPoint) (head: byte[]) (boot: byte[])
-                              windowClamp notsentLowat userTimeoutMs (ct: CancellationToken) =
+                              windowClamp notsentLowat userTimeoutMs video (ct: CancellationToken) =
     task {
         let socket = new Socket(server.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
         let mutable pending = ValueNone
@@ -42,6 +42,7 @@ let private tcpBootstrapAsync (server: IPEndPoint) (head: byte[]) (boot: byte[])
             SocketTuning.fastOpenConnect socket
             do! socket.ConnectAsync(server, ct)
             let link = PathLink(socket, SocketTuning.probe ())
+            if video then link.EnableVideo()
             pending <- ValueSome link
             link.Queue(ReadOnlySpan head)
             link.Queue(ReadOnlySpan boot)
@@ -107,7 +108,11 @@ let private runCore (o: Options) =
     if hopPorts.Length = 0 then failUsage "--server-ports needs at least one port"
     let servers = hopPorts |> Array.map (fun port -> IPEndPoint(server.Address, port))
     let host = if o.Has "host" then o.Text "host" else server.Address.ToString()
-    let head = if carrierUdp then Array.empty else requestHead host
+    let video = httpWrapperVideo o
+    let head =
+        if carrierUdp then Array.empty
+        elif video then HttpVideo.requestHead host
+        else requestHead host
     if head.Length > MaxHeadLength then failUsage "--host exceeds the bootstrap head limit"
     let listenAt = endpoint (o.Text "listen")
     let psks = readPsks (o.Text "psk-file")
@@ -201,7 +206,7 @@ let private runCore (o: Options) =
                 ct.ThrowIfCancellationRequested()
                 let! reply =
                     if carrierUdp then udpBootstrapAsync server boot ct
-                    else tcpBootstrapAsync server head boot windowClamp notsentLowat userTimeoutMs ct
+                    else tcpBootstrapAsync server head boot windowClamp notsentLowat userTimeoutMs video ct
                 return Ok reply
             with
             | :? OperationCanceledException when ct.IsCancellationRequested -> return Error "bootstrap timed out"

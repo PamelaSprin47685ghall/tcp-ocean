@@ -270,6 +270,7 @@ type private Entry(carrier: SessionCarrier, maxPaths: int, admission: JoinAdmiss
 
 let private runCore (o: Options) =
     validateServerOptions o
+    let serverVideoDetect = httpWrapperVideo o
     markFromOptions o
     let profileName = o.ProfileName
     let drainMs = shutdownDrainMs o 5000
@@ -497,7 +498,7 @@ let private runCore (o: Options) =
         poller.Wake())
 
     let kernelReply (link: PathLink) (frame: byte[]) =
-        link.Queue(ReadOnlySpan responseHead)
+        link.Queue(ReadOnlySpan(if link.VideoEnabled then HttpVideo.responseHead else responseHead))
         link.Queue(ReadOnlySpan frame)
         link.Send() |> ignore
 
@@ -580,7 +581,7 @@ let private runCore (o: Options) =
             let queueReply (path: IPath) (frame: byte[]) =
                 match path with
                 | :? PathLink as l ->
-                    l.Queue(ReadOnlySpan responseHead)
+                    l.Queue(ReadOnlySpan(if l.VideoEnabled then HttpVideo.responseHead else responseHead))
                     l.Queue(ReadOnlySpan frame)
                 | _ -> invalidOp "async JOIN requires a kernel path"
             // A session gets its own epoll set and thread when the mode is on and
@@ -850,7 +851,9 @@ let private runCore (o: Options) =
                     | s ->
                         SocketTuning.pathWith(s, windowClamp, notsentLowat, userTimeoutMs)
                         s.Blocking <- false
-                        pending.Add(Pending(PathLink(s, probe), now))
+                        let accepted = PathLink(s, probe)
+                        accepted.AllowVideoDetect <- serverVideoDetect
+                        pending.Add(Pending(accepted, now))
                         acceptedThisRound <- true
         match tun with
         | null -> ()

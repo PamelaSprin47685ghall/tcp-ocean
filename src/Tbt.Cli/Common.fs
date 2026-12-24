@@ -392,9 +392,18 @@ let clientAllowedKeys : Set<string> =
           "io-threads"; "stats-s"; "stats-file"; "notsent-lowat"
           "user-timeout-ms"; "tx-slots"; "gate-pass2"; "uplink-pace"; "tuple-mbit"
           "flow-window-mib"; "credit-pool-mib"; "policed-passthrough"
-          "new-repair"; "repair-clock"; "suites"; "x25519" ]
+          "new-repair"; "repair-clock"; "suites"; "x25519"; "http-wrapper" ]
 
 /// Every switch the server role understands; see `clientAllowedKeys`.
+/// Outer HTTP wrapper of kernel TCP paths. Default "video": the HTTP video-stream
+/// wrapper (HttpVideo). "legacy": the plain POST /upload octet-stream head and
+/// unwrapped frames, for peers older than this change.
+let httpWrapperVideo (o: Options) =
+    match o.TextOr("http-wrapper", "video").Trim().ToLowerInvariant() with
+    | "video" -> true
+    | "legacy" -> false
+    | other -> failUsage ("option --http-wrapper must be video or legacy; got: " + other)
+
 let serverAllowedKeys : Set<string> =
     set [ "help"; "config"; "profile"; "check"; "shutdown-drain-ms"
           "listen"; "listen-ports"; "target"; "psk-file"; "tun"; "tun-listen"
@@ -404,7 +413,7 @@ let serverAllowedKeys : Set<string> =
           "tun-drain"; "tun-recv-budget"; "tun-recv-yield-us"; "tun-sndbuf"; "tun-txqueuelen"
           "notsent-lowat"; "user-timeout-ms"; "tx-slots"; "io-threads"
           "stats-s"; "stats-file"; "flow-window-mib"; "credit-pool-mib"
-          "policed-passthrough"; "new-repair"; "repair-clock"; "suites"; "x25519" ]
+          "policed-passthrough"; "new-repair"; "repair-clock"; "suites"; "x25519"; "http-wrapper" ]
 
 let validateClientOptions (o: Options) = o.ValidateRoleKeys "client" clientAllowedKeys
 let validateServerOptions (o: Options) = o.ValidateRoleKeys "server" serverAllowedKeys
@@ -416,8 +425,8 @@ let usageText =
     + "  tbtun server --target HOST:PORT --psk-file FILE (--listen ADDR:PORT | --tun NAME --tun-listen ADDR:PORT) [options]\n"
     + "  tbtun --version            print this build's version label\n"
     + "  Configuration: --config FILE (key=value or key value; CLI > config > profile > default), --profile default|production|low-mem, --check (validate only), --shutdown-drain-ms 100..60000\n"
-    + "  Client: --paths 4 --server-ports PORTS --host HOST --mss 1448 --window 1024 --window-clamp 600000 --carrier kernel|udp --codec window|legacy --mark MARK --min-active-paths N --no-path-cap-s 90 --no-path-exit-ms 3000 --path-refresh-s 60 --path-refresh-per-tick 1 --path-refresh-idle-per-tick N --path-refresh-tick-ms 1000 --path-refresh-inflight 12 --path-refresh-jitter-pct 0 --path-refresh-mode degraded|blind --path-rotate-s 60 --join-concurrency 32 --rtt-ms N --loss FLOAT --io-threads N --stats-s 0 --stats-file PATH --notsent-lowat N --user-timeout-ms 30000 --tx-slots 64 --gate-pass2 262144 --uplink-pace 0|1 --tuple-mbit 0 --flow-window-mib 8 --credit-pool-mib 32 --policed-passthrough 0|1 --new-repair 0|1 --repair-clock srtt|minrtt --suites SUITES --x25519\n"
-    + "  Server: --listen-ports PORTS --max-paths 64 --max-sessions 32 --max-pending 64 --no-path-grace-s 105 --min-active-paths N --mss 1448 --window 1024 --window-clamp 600000 --carrier kernel|udp --codec window|legacy --mark MARK --pace 0|1 --cc-nudge-s 0 --cc-nudge-pick degraded|worst|oldest --cc-nudge-via ALG --gate-pass2 262144 --tun-drain adaptive|full|main --tun-recv-budget N --tun-recv-yield-us N --tun-sndbuf N --tun-txqueuelen 20000 --notsent-lowat N --user-timeout-ms 30000 --tx-slots 64 --io-threads N --stats-s 0 --stats-file PATH --flow-window-mib 8 --credit-pool-mib 32 --policed-passthrough 0|1 --new-repair 0|1 --repair-clock srtt|minrtt --suites SUITES --x25519\n"
+    + "  Client: --paths 4 --server-ports PORTS --host HOST --mss 1448 --window 1024 --window-clamp 600000 --carrier kernel|udp --codec window|legacy --mark MARK --min-active-paths N --no-path-cap-s 90 --no-path-exit-ms 3000 --path-refresh-s 60 --path-refresh-per-tick 1 --path-refresh-idle-per-tick N --path-refresh-tick-ms 1000 --path-refresh-inflight 12 --path-refresh-jitter-pct 0 --path-refresh-mode degraded|blind --path-rotate-s 60 --join-concurrency 32 --rtt-ms N --loss FLOAT --io-threads N --stats-s 0 --stats-file PATH --notsent-lowat N --user-timeout-ms 30000 --tx-slots 64 --gate-pass2 262144 --uplink-pace 0|1 --tuple-mbit 0 --flow-window-mib 8 --credit-pool-mib 32 --policed-passthrough 0|1 --new-repair 0|1 --repair-clock srtt|minrtt --suites SUITES --x25519 --http-wrapper video|legacy\n"
+    + "  Server: --listen-ports PORTS --max-paths 64 --max-sessions 32 --max-pending 64 --no-path-grace-s 105 --min-active-paths N --mss 1448 --window 1024 --window-clamp 600000 --carrier kernel|udp --codec window|legacy --mark MARK --pace 0|1 --cc-nudge-s 0 --cc-nudge-pick degraded|worst|oldest --cc-nudge-via ALG --gate-pass2 262144 --tun-drain adaptive|full|main --tun-recv-budget N --tun-recv-yield-us N --tun-sndbuf N --tun-txqueuelen 20000 --notsent-lowat N --user-timeout-ms 30000 --tx-slots 64 --io-threads N --stats-s 0 --stats-file PATH --flow-window-mib 8 --credit-pool-mib 32 --policed-passthrough 0|1 --new-repair 0|1 --repair-clock srtt|minrtt --suites SUITES --x25519 --http-wrapper video|legacy\n"
     + "  Environment: TBTUN_ASYNC_MODE TBTUN_SO_MARK TBTUN_TCP_CONGESTION TBTUN_PREOPEN TBTUN_FEC_ADAPTIVE TBTUN_RHO TBT_TRACE\n"
 
 /// host:port, or [IPv6]:port. Literal addresses keep their family. A host name
