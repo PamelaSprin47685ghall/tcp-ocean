@@ -3,6 +3,15 @@
 本文件记录 TBTun 的重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。完整历史见 `git log` 与 `docs/DECISIONS.md`，本文件不追溯全部早期实验提交。
 
+## [Unreleased]
+
+### 新增
+
+- HTTP 视频流外壳（`Tbt.Carrier/HttpVideo`，内核 TCP 路径默认开启）：每条路径的 HTTP/1.1 头改为 `POST /live/news24.ts` 请求与 `200 OK` 响应，`Content-Type: video/mp2t`，附带常见浏览器头；全双工 chunked 保持不变。外层 chunk 的负载是合法的 MPEG-TS 流（PAT、PMT、PID 0x0101 数据分组、PID 0x1FFF 空分组）。
+- 尺寸特征规避：握手阶段（前 16 KiB 内层字节）随机拆分数据分组、随机插入空分组、随机选择外层 chunk 大小；同一批发送的多个帧合并编码；稳态按大 chunk 打包以保持吞吐，不引入定时等待。
+- 兼容：服务端按请求行自动识别，旧客户端的 `POST /upload` 仍按原格式应答。客户端 `--http-wrapper legacy` 恢复旧格式；服务端 `--http-wrapper legacy` 拒绝视频外壳。新客户端不能连接旧服务端，升级时先升级服务端。实验性 TUN 服务端载体与 NativeLib 客户端仍使用旧格式，需配合 `--http-wrapper legacy` 的客户端 / 支持旧格式的服务端。
+- 视频外壳审查修复：解码输出边界检查覆盖所有分组长度；`encodedBound` 按 shaping 最坏情况重算，异步 `encBuf` 与同步 `CommitFrame` 编码前按上界扩容；`EnsureTx` 扩容时保留未发送字节；`Detach` 分别零拷贝移交未解码与已解码缓冲并传递外壳失败状态；`ReceiveBudgeted` 在视频模式下检查已解码缓冲；异步路径在背压恢复和 `Attach` 后继续解码 `wireBuf` 残留；`innerSeen` 饱和不再回绕；`PendingTxBytes`/`UnsentBytes` 计入 `encBuf` 未发送字节；chunk 扩展长度上限 128 字节并严格校验 CRLF；chunk 长度行改为无前导零的最短小写十六进制。
+
 ## [0.3.1] - 2026-12-20
 
 端到端低时延优化版本：在不退化窗口编码、多路径调度与吞吐公平性的前提下，消除发送、传输与接收全链路上的结构性排队延迟。

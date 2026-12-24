@@ -12,6 +12,7 @@
          depend only on Tbt.Carrier.Core, so they sit flat ahead of the paths rather than
          chained behind them. -->
     <Compile Include="CarrierFormat.fs" />
+    <Compile Include="HttpVideo.fs" />
     <Compile Include="SessionAccounting.fs" />
     <Compile Include="PathSet.fs" />
     <Compile Include="PathLink.fs" />
